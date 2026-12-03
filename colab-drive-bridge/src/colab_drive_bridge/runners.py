@@ -57,14 +57,26 @@ def run_rclone(args: list[str], *, rclone_conf: Path | None = None, capture: boo
     return run_local(cmd, capture=capture)
 
 
-def colab_exec_python(session: str, code: str, *, capture: bool = True) -> subprocess.CompletedProcess[str]:
+def colab_exec_python(
+    session: str,
+    code: str,
+    *,
+    capture: bool = True,
+    timeout: int = 1800,
+) -> subprocess.CompletedProcess[str]:
     """Execute Python code on a Colab session via `colab exec -s <session>` stdin."""
     ensure_binary("colab", "Install with: uv tool install google-colab-cli")
-    cmd = ["colab", "exec", "-s", session]
+    cmd = ["colab", "exec", "-s", session, "--timeout", str(timeout)]
     return run_local(cmd, capture=capture, input_text=code)
 
 
-def colab_exec_bash(session: str, script: str, *, capture: bool = True) -> subprocess.CompletedProcess[str]:
+def colab_exec_bash(
+    session: str,
+    script: str,
+    *,
+    capture: bool = True,
+    timeout: int = 1800,
+) -> subprocess.CompletedProcess[str]:
     """Run a bash script on a Colab VM safely through Python subprocess (preserves exit codes)."""
     payload = base64.b64encode(script.encode("utf-8")).decode("ascii")
     py_code = (
@@ -74,10 +86,10 @@ def colab_exec_bash(session: str, script: str, *, capture: bool = True) -> subpr
         "if proc.returncode != 0:\n"
         "    sys.exit(proc.returncode)\n"
     )
-    return colab_exec_python(session, py_code, capture=capture)
+    return colab_exec_python(session, py_code, capture=capture, timeout=timeout)
 
 
-def colab_exec_json(session: str, py_code: str) -> Any:
+def colab_exec_json(session: str, py_code: str, *, timeout: int = 120) -> Any:
     """Run Python code on Colab that prints a single JSON object after a sentinel marker."""
     marker = "__BRIDGE_JSON__"
     wrapped = (
@@ -85,7 +97,7 @@ def colab_exec_json(session: str, py_code: str) -> Any:
         f"{py_code}\n"
         f"print({marker!r} + _json.dumps(_result, ensure_ascii=False))\n"
     )
-    proc = colab_exec_python(session, wrapped, capture=True)
+    proc = colab_exec_python(session, wrapped, capture=True, timeout=timeout)
     for line in reversed(proc.stdout.splitlines()):
         if marker in line:
             raw = line.split(marker, 1)[1]

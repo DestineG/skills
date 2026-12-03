@@ -82,3 +82,18 @@ uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridg
 - Never run SQLite or Python `.venv` directly over a FUSE-mounted Google Drive; always `unpack` onto Colab local SSD (`/content/...`).
 - Always verify `rclone.conf` exists locally before calling `bootstrap` or `drive` commands.
 - Always call `finish` (or `colab stop -s <name>`) once backup is confirmed so idle VMs do not burn compute units.
+- For large model downloads (zero local traffic & minimal compute units), download and `push` to Drive on a cheap CPU VM (`colab new -s prep`), then `pull` onto a GPU VM over Google's internal network.
+
+## Performance Tip: Dedicated Google Drive `client_id`
+If `rclone` warns `This remote uses rclone's shared Google Drive client_id`, it is sharing rclone's global public API quota pool (slow metadata calls, timeouts, throttled transfers; retiring in 2026). Configure a free personal Desktop App `client_id` once:
+1. Open [Google Cloud Console](https://console.cloud.google.com/), enable **Google Drive API** (`apis/library/drive.googleapis.com`).
+2. Under **Google Auth Platform → Audience**, choose **External** and add your Gmail to **Test users** (or publish the app to avoid 7-day test token expiry).
+3. Under **Clients → Create Client**, pick **Desktop app** and copy `Client ID` + `Client Secret`.
+4. Update local `rclone.conf`, re-authorize, and verify:
+   ```powershell
+   rclone config update gdrive client_id "<CLIENT_ID>" client_secret "<CLIENT_SECRET>"
+   rclone config reconnect gdrive:
+   rclone lsd gdrive:
+   ```
+   *(Windows proxy note: if `reconnect` hangs after `Got code` or later fails with `unauthorized_client`, set `$env:HTTP_PROXY` / `$env:HTTPS_PROXY` to your local proxy in PowerShell before running `rclone config reconnect gdrive:` so rclone can reach `oauth2.googleapis.com` to save the new token.)*
+5. Re-run `colab-drive-bridge bootstrap -s <session>` on any already-running VM so it picks up the updated `rclone.conf`.

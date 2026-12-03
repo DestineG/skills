@@ -327,6 +327,7 @@ def pack(
     note: Annotated[str, typer.Option("--note", help="Optional description saved in meta.json")] = "",
     exclude: Annotated[list[str], typer.Option("--exclude", help="Tar exclude patterns")] = [],
     zstd_level: Annotated[int, typer.Option("--level", help="zstd compression level (1-9, default 3)")] = 3,
+    stream: Annotated[bool, typer.Option("--stream", help="Stream directly via rclone rcat instead of staging to /tmp (uses less VM disk, less resilient to API blips)")] = False,
     remote: Annotated[Optional[str], typer.Option("--remote", "-r")] = None,
     root: Annotated[Optional[str], typer.Option("--root")] = None,
 ) -> None:
@@ -354,6 +355,16 @@ def pack(
     }
     meta_json = json.dumps(meta, indent=2, ensure_ascii=False)
 
+    if stream:
+        upload_block = f"""tar {exclude_args} -C {quote_sh(parent_dir)} -cf - {quote_sh(base_name)} \\
+  | zstd -T0 -{zstd_level} -q \\
+  | rclone rcat {quote_sh(snap_dir + '/archive.tar.zst')}
+rclone copy "$TMP_DIR" {quote_sh(snap_dir)}"""
+    else:
+        upload_block = f"""tar {exclude_args} -C {quote_sh(parent_dir)} -cf - {quote_sh(base_name)} \\
+  | zstd -T0 -{zstd_level} -q -o "$TMP_DIR/archive.tar.zst"
+rclone copy "$TMP_DIR" {quote_sh(snap_dir)} --transfers 4 --drive-chunk-size 64M --stats 15s --stats-one-line"""
+
     script = f"""
 set -euo pipefail
 if [ ! -e {quote_sh(src_clean)} ]; then
@@ -369,10 +380,7 @@ if [ -x {quote_sh(src_clean + '/bin/pip')} ]; then
   {quote_sh(src_clean + '/bin/pip')} freeze > "$TMP_DIR/requirements.txt" || true
 fi
 rclone mkdir {quote_sh(snap_dir)}
-tar {exclude_args} -C {quote_sh(parent_dir)} -cf - {quote_sh(base_name)} \
-  | zstd -T0 -{zstd_level} -q \
-  | rclone rcat {quote_sh(snap_dir + '/archive.tar.zst')}
-rclone copy "$TMP_DIR" {quote_sh(snap_dir)}
+{upload_block}
 rm -rf "$TMP_DIR"
 echo "PACK_OK: {snap_dir}"
 """
@@ -520,7 +528,7 @@ def vm_info(
         session,
         (
             "import platform, shutil, subprocess\n"
-            "gpu = subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total,memory.used', '--format=csv,noheader'], capture_output=True, text=True).stdout.strip()\n"
+            "gpu = subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total,memory.used', '--format=csv,noheader'], capture_output=True, text=True).stdout.strip() if shutil.which('nvidia-smi') else ''\n"
             "disk = shutil.disk_usage('/content')\n"
             "_result = {'python': platform.python_version(), 'gpu': gpu or 'CPU', 'disk_total': disk.total, 'disk_free': disk.free}\n"
         ),

@@ -1,0 +1,58 @@
+{
+  "default_profile": "casdao",
+  "profiles": {
+    "casdao": {
+      "base_url": "http://127.0.0.1:8080/v1",
+      "api_key": "sk-strata-REPLACE_ME",
+      "model": "",
+      "timeout": 300,
+      "ssh": {
+        "host": "u3ssh.casdao.com",
+        "port": 55492,
+        "user": "root",
+        "remote_host": "127.0.0.1",
+        "remote_port": 8080,
+        "local_port": 8080,
+        "identity_file": "C:/Users/YOUR_USER/.ssh/id_ed25519"
+      },
+      "service": {
+        "strata_bin": "/root/.local/bin/strata",
+        "model_path": "/strata/models/Qwen3.8/IQ3_S",
+        "context": "256k",
+        "kv": "int8",
+        "gpu": "0",
+        "drafting": "dflash2",
+        "port": 8080,
+        "extra_args": [
+          "--vision", "off",
+          "--tune", "skip",
+          "--access", "lan",
+          "--set", "ple-io=direct",
+          "--set", "resident-experts=true"
+        ]
+      }
+    },
+    "545server4": {
+      "base_url": "http://127.0.0.1:8081/v1",
+      "api_key": "REPLACE_ME",
+      "model": "",
+      "timeout": 300,
+      "ssh": {
+        "host": "545server4",
+        "remote_host": "127.0.0.1",
+        "remote_port": 8080,
+        "local_port": 8081
+      },
+      "service": {
+        "strata_bin": "/home/sixfunny/.local/bin/strata",
+        "model_path": "/strata/models/Qwen3.8/IQ3_S",
+        "context": "128k",
+        "kv": "int8",
+        "gpu": "0,1",
+        "drafting": "dflash2",
+        "port": 8080,
+        "extra_args": ["--split-engine", "auto", "--vision", "off", "--tune", "skip", "--access", "lan"]
+      }
+    }
+  }
+}
