@@ -16,6 +16,7 @@ from colab_ml_runner.hardware import (
 from colab_ml_runner.plan import ExperimentPlan
 from colab_ml_runner.stages import default_state_root
 from colab_ml_runner.state import parse_iso_utc
+from colab_ml_runner.telemetry import summarize_telemetry, telemetry_path
 
 # Conservative fallback queue wait P50/P90 (minutes) when no local history exists
 _DEFAULT_QUEUE_MIN: dict[str, tuple[float, float]] = {
@@ -127,6 +128,8 @@ def collect_historical_stats(state_root: Path) -> dict[str, Any]:
         rate_summary[gpu_name] = round(sum(rates) / len(rates), 2) if rates else spec.rate_cu_per_hr
 
     return {
+        "source": "runs_fallback",
+        "hint": "Run 'colab-ml-runner telemetry backfill' to initialize persistent sliding-window telemetry.",
         "runs_scanned": runs_scanned,
         "queue_wait_min": queue_summary,
         "rates_cu_per_hr": rate_summary,
@@ -177,7 +180,10 @@ def generate_advice(
 ) -> dict[str, Any]:
     """Generate 2-3 structured GPU selection option cards for `colab-ml-runner advise <plan.toml> --json`."""
     root = state_root or default_state_root()
-    hist = collect_historical_stats(root)
+    if telemetry_path(root).is_file():
+        hist = summarize_telemetry(root)
+    else:
+        hist = collect_historical_stats(root)
     queue_stats = hist["queue_wait_min"]
     rates = hist["rates_cu_per_hr"]
 

@@ -34,9 +34,11 @@ uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner resume
 uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner verify <output_dir> --json
 uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner verify --drive <run_id> --json
 
-# 7. Sweep expired orphan sessions or inspect CU ledger
+# 7. Sweep expired orphan sessions, inspect CU ledger, or manage billing/queue telemetry
 uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner sweep --json
 uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner ledger <run_key> --json
+uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner telemetry backfill --json
+uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner telemetry show --json
 ```
 
 ---
@@ -50,7 +52,7 @@ uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner ledger
 1. **自动采集上下文（不打扰用户）**
    - **工作负载**：各阶段类型（预训练 / SFT / RL / Eval）、参数量 $N$、步数/tokens、`seq_len`/batch、ckpt 与数据集体积（核算本地 200 GB SSD 余量）。
    - **脚本能力**：通过读取脚本或 `--help` 确认是否支持 FP8、是否依赖 FA3（如 `window_pattern=SSSL`）、是否支持 `resume`、是否响应 `$MLR_STOP_FILE`、是否自动调 micro-batch。
-   - **经济与排队**：执行 `colab-operator usage --json` 获取账户余额与实时费率；结合 [references/gpu_catalog.md](references/gpu_catalog.md)、历史 ledger 排队分布（P50/P90）或运行 `colab-ml-runner advise plan.toml --json` 汇总估算。
+   - **经济与排队**：执行 `colab-operator usage --json` 获取账户余额与实时费率；结合 [references/gpu_catalog.md](references/gpu_catalog.md) 或运行 `colab-ml-runner advise plan.toml --json` 汇总估算（优先读取 `~/.colab-ml-runner/telemetry.jsonl` 滑动窗口统计，可用 `telemetry show --json` 查看）。
    - **硬约束自动推导**：需要 BF16 → 自动排除 T4；显存需求 > 24 GB → 自动排除 L4；无需询问用户。
 
 2. **生成 2–3 张带数字的方案卡（省钱 / 均衡 / 最快）**
@@ -73,6 +75,14 @@ uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner ledger
 5. **运行期零成本再协商（`AWAITING_DECISION`, Exit `10`）**
    - 当等待耐心耗尽且 `on_exhausted = "ask"` 时，编排器不会判 `FAILED`，而是进入 `AWAITING_DECISION` 并以 **Exit `10`** 退出。此时未持有任何 GPU，**等待成本为 0 CU**。
    - Agent 收到后台进程结束通知后，向用户确认是否换卡或继续等，随后执行 `colab-ml-runner resume <run_key> --gpu-override <GPU> --json` 恢复运行（override 记入 `run_state.json` 历史，不改变 `plan.toml` 的 SHA256）。
+
+### 计费与排队滑动窗口遥测（`telemetry.jsonl`）
+- **独立持久化**：`~/.colab-ml-runner/telemetry.jsonl` 与 `runs/` 彻底解耦（不入 git，清理旧 `runs/` 目录后 `advise` 依然保留完整计费与排队记忆；写入为 best-effort 原子更新，失败绝不中断主流程）。
+- **双策略滑动窗口（30 天）**：
+  - **计费费率 (`CU/hr`)**：排除 `contaminated=true` 的并发污染会话，取最近至多 10 条洁净结算样本的中位数（`n >= 1` 即生效；无洁净结算时回退 `official_rate_per_hr`，再回退静态先验），快速收敛 Colab 调价。
+  - **排队时长 (`P50/P90`)**：按有效等待扣除分层 `unlock_s`；优先使用本地时段桶（`day` 08:00–19:59 / `night` 20:00–07:59，需 `n >= 8`），否则退回全天（`n >= 3`），并在 `timeout_rate >= 0.2` 时以超时等待中位数对 P90 兜底防幸存者偏差。
+  - **配额与保底**：每 GPU 保留 30 天内 ≤50 条非删失 + ≤25 条超时删失记录，并保底保留最近 3 条非删失与 5 条洁净计费记录（超 30 天动态标为 `window_stale`），防止冷门卡（如 H100）失忆。
+- **常用命令**：首次启用或迁移后运行 `colab-ml-runner telemetry backfill --json` 从历史 `runs/` 幂等回填；日常用 `colab-ml-runner telemetry show --json` 查看各卡费率来源（`rate_source`）、排队来源（`queue_source`）与超时率；`advise --json` 会优先读取 `telemetry.jsonl`（若不存在则纯只读回退扫 `runs/`）。
 
 ### 短评测换卡铁律
 > **短评测（< 1h）默认 `switch_policy = "reuse-if-compatible"`，直接留在当前 GPU 执行，严禁盲目释放训练卡再排队换 L4。**

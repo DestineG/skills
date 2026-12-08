@@ -30,7 +30,8 @@ from colab_ml_runner.ledger import CULedger, settle_usage
 from colab_ml_runner.manifest import verify_output_dir
 from colab_ml_runner.plan import ExperimentPlan, load_plan, render_default_plan_toml
 from colab_ml_runner.stages import RunOrchestrator, default_state_root, sweep_orphans
-from colab_ml_runner.state import TERMINAL_STATES, RunState, StateStore, utc_now_iso
+from colab_ml_runner.state import TERMINAL_STATES, RunState, StateStore, parse_iso_utc, utc_now_iso
+from colab_ml_runner.telemetry import backfill_telemetry, safe_upsert_telemetry, summarize_telemetry
 
 app = typer.Typer(
     name="colab-ml-runner",
@@ -38,6 +39,13 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
+telemetry_app = typer.Typer(
+    name="telemetry",
+    help="Manage persistent sliding-window billing & queue telemetry (telemetry.jsonl).",
+    no_args_is_help=True,
+    add_completion=False,
+)
+app.add_typer(telemetry_app, name="telemetry")
 
 
 def _execute(
@@ -375,15 +383,58 @@ def cmd_abort(
                     own_sessions=0,
                     note=f"manual abort settled={settled.get('settled')} waited_s={settled.get('waited_s')}",
                 )
+                att_record: dict[str, Any] | None = None
                 for att in state.data.get("attempts") or []:
                     if att.get("attempt") == att_num:
                         att["released_at"] = utc_now_iso()
                         att["cu_after"] = settled.get("balance")
                         att["end_reason"] = "aborted"
+                        att_record = att
                 cu_summary = ledger.summarize_total()
                 if cu_summary.get("consumed") is not None:
                     state.data["cu"]["consumed_total"] = cu_summary["consumed"]
                     state.data["cu"]["consumed_prior_attempts"] = cu_summary["consumed"]
+
+                # Telemetry Hook 5: best-effort settled billing record on manual abort
+                if gpu:
+                    root = state_dir or default_state_root()
+                    lg_att = next((a for a in ledger.summarize_attempts() if int(a["attempt"]) == int(att_num)), {})
+                    gpu_hours = lg_att.get("wall_hours")
+                    if gpu_hours is None and att_record and att_record.get("acquired_at") and att_record.get("released_at"):
+                        try:
+                            gpu_hours = round(
+                                max(
+                                    0.0,
+                                    (parse_iso_utc(att_record["released_at"]) - parse_iso_utc(att_record["acquired_at"])).total_seconds(),
+                                )
+                                / 3600.0,
+                                6,
+                            )
+                        except ValueError:
+                            gpu_hours = None
+                    cu_burned = lg_att.get("consumed")
+                    if cu_burned is None and att_record and att_record.get("cu_before") is not None and settled.get("balance") is not None:
+                        cu_burned = round(max(0.0, float(att_record["cu_before"]) - float(settled["balance"])), 4)
+                    cu_per_hr = lg_att.get("actual_cu_per_hr")
+                    if cu_per_hr is None and cu_burned is not None and gpu_hours and float(gpu_hours) > 0:
+                        cu_per_hr = round(float(cu_burned) / float(gpu_hours), 4)
+                    safe_upsert_telemetry(
+                        root,
+                        {
+                            "ts": (att_record.get("acquired_at") if att_record else None) or utc_now_iso(),
+                            "run_key": run_key,
+                            "attempt": att_num,
+                            "gpu": gpu,
+                            "nvidia_smi": att_record.get("nvidia_smi_name") if att_record else None,
+                            "gpu_hours": gpu_hours,
+                            "cu_burned": cu_burned,
+                            "cu_per_hr": cu_per_hr,
+                            "official_rate_per_hr": lg_att.get("official_rate_per_hr") or (att_record.get("official_rate_per_hr") if att_record else None),
+                            "settled": bool(settled.get("settled", True)),
+                            "contaminated": bool(ledger.contaminated or state.data["cu"].get("contaminated")),
+                            "outcome": "aborted",
+                        },
+                    )
         if state.state not in TERMINAL_STATES:
             if state.state != RunState.TEARDOWN and state.state != RunState.AWAITING_DECISION:
                 state.transition(RunState.TEARDOWN, note="abort requested")
@@ -502,6 +553,37 @@ def cmd_ledger(
         }
 
     _execute("ledger", as_json, verbose, _run)
+
+
+@telemetry_app.command("backfill")
+def cmd_telemetry_backfill(
+    state_dir: Path | None = typer.Option(None, "--state-dir", help="Override local state directory."),
+    as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+) -> None:
+    """Scan existing runs/* (including archived) and idempotently import into telemetry.jsonl."""
+
+    def _run() -> dict[str, Any]:
+        root = state_dir or default_state_root()
+        return backfill_telemetry(root)
+
+    _execute("telemetry.backfill", as_json, verbose, _run)
+
+
+@telemetry_app.command("show")
+def cmd_telemetry_show(
+    state_dir: Path | None = typer.Option(None, "--state-dir", help="Override local state directory."),
+    bucket: str | None = typer.Option(None, "--bucket", help="Optional local time bucket override (day | night)."),
+    as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+) -> None:
+    """Show current sliding-window billing rates and queue P50/P90 from telemetry.jsonl."""
+
+    def _run() -> dict[str, Any]:
+        root = state_dir or default_state_root()
+        return summarize_telemetry(root, bucket=bucket)
+
+    _execute("telemetry.show", as_json, verbose, _run)
 
 
 if __name__ == "__main__":

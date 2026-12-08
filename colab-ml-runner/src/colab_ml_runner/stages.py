@@ -25,7 +25,7 @@ from colab_ml_runner.guards import make_run_id, make_run_key, redact_text_secret
 from colab_ml_runner.hardware import filter_compatible_gpus, resolve_gpu_spec
 from colab_ml_runner.ledger import CULedger, settle_usage
 from colab_ml_runner.plan import ExperimentPlan, GpuProfileSpec, StepSegment
-from colab_ml_runner.state import TERMINAL_STATES, HeartbeatHandle, RunState, StateStore, utc_now_iso
+from colab_ml_runner.state import TERMINAL_STATES, HeartbeatHandle, RunState, StateStore, parse_iso_utc, utc_now_iso
 from colab_ml_runner.steps import (
     VM_CKPT_DIR,
     VM_CODE_DIR,
@@ -35,6 +35,7 @@ from colab_ml_runner.steps import (
     StepExecutor,
     _retry_control,
 )
+from colab_ml_runner.telemetry import safe_upsert_telemetry
 
 REMOTE_MLR_STEP_PATH = Path(__file__).resolve().parent / "remote" / "mlr_step.py"
 _CKPT_STEP_RE = re.compile(
@@ -1024,13 +1025,56 @@ class RunOrchestrator:
                 own_sessions=0,
                 note=f"settled={settled.get('settled')} waited_s={settled.get('waited_s')}",
             )
+            att_record: dict[str, Any] | None = None
             for att in state.data.get("attempts", []):
                 if att["attempt"] == attempt_num:
                     att["released_at"] = utc_now_iso()
                     att["cu_after"] = settled.get("balance")
                     att["end_reason"] = final_state.value.lower()
+                    att_record = att
             # B5: Solidify prior_attempts upon attempt completion
             state.data["cu"]["consumed_prior_attempts"] = float(state.data["cu"].get("consumed_total") or 0.0)
+
+            # Telemetry Hook 4: best-effort settled billing record (never interrupts teardown)
+            if gpu:
+                lg_att = next((a for a in ledger.summarize_attempts() if int(a["attempt"]) == int(attempt_num)), {})
+                gpu_hours = lg_att.get("wall_hours")
+                if gpu_hours is None and att_record and att_record.get("acquired_at") and att_record.get("released_at"):
+                    try:
+                        gpu_hours = round(
+                            max(
+                                0.0,
+                                (parse_iso_utc(att_record["released_at"]) - parse_iso_utc(att_record["acquired_at"])).total_seconds(),
+                            )
+                            / 3600.0,
+                            6,
+                        )
+                    except ValueError:
+                        gpu_hours = None
+                cu_burned = lg_att.get("consumed")
+                if cu_burned is None and att_record and att_record.get("cu_before") is not None and settled.get("balance") is not None:
+                    cu_burned = round(max(0.0, float(att_record["cu_before"]) - float(settled["balance"])), 4)
+                cu_per_hr = lg_att.get("actual_cu_per_hr")
+                if cu_per_hr is None and cu_burned is not None and gpu_hours and float(gpu_hours) > 0:
+                    cu_per_hr = round(float(cu_burned) / float(gpu_hours), 4)
+                official_rate = lg_att.get("official_rate_per_hr") or (att_record.get("official_rate_per_hr") if att_record else None)
+                safe_upsert_telemetry(
+                    self.state_root,
+                    {
+                        "ts": (att_record.get("acquired_at") if att_record else None) or utc_now_iso(),
+                        "run_key": state.run_key,
+                        "attempt": attempt_num,
+                        "gpu": gpu,
+                        "nvidia_smi": att_record.get("nvidia_smi_name") if att_record else None,
+                        "gpu_hours": gpu_hours,
+                        "cu_burned": cu_burned,
+                        "cu_per_hr": cu_per_hr,
+                        "official_rate_per_hr": official_rate,
+                        "settled": bool(settled.get("settled", False)),
+                        "contaminated": bool(ledger.contaminated or state.data["cu"].get("contaminated")),
+                        "outcome": final_state.value.lower(),
+                    },
+                )
 
         state.data["teardown"]["done"] = True
         state.data["teardown"]["verified_at"] = utc_now_iso()
@@ -1208,7 +1252,7 @@ class RunOrchestrator:
             except RunnerError:
                 pass
         if session:
-            _retry_control(
+            stop_res = _retry_control(
                 lambda: self.operator.stop(session, verify=True),
                 label=f"{end_reason}.stop({session})",
                 max_attempts=3,
@@ -1217,12 +1261,61 @@ class RunOrchestrator:
                 status_callback=self.status_callback,
             )
             executor.reset_session_state()
+            att_record: dict[str, Any] | None = None
             for att in state.data["attempts"]:
                 if att["attempt"] == attempt_num:
                     att["released_at"] = utc_now_iso()
                     att["end_reason"] = end_reason
+                    att_record = att
             state.data["cu"]["consumed_prior_attempts"] = float(state.data["cu"].get("consumed_total") or 0.0)
             state.save()
+
+            # Telemetry Hook 3: best-effort update on preempted / session_rotate / planned_handover / incompatible_gpu
+            if att_record and att_record.get("gpu"):
+                gpu_hours: float | None = None
+                if att_record.get("acquired_at") and att_record.get("released_at"):
+                    try:
+                        gpu_hours = round(
+                            max(
+                                0.0,
+                                (parse_iso_utc(att_record["released_at"]) - parse_iso_utc(att_record["acquired_at"])).total_seconds(),
+                            )
+                            / 3600.0,
+                            6,
+                        )
+                    except ValueError:
+                        gpu_hours = None
+                usage_after = (stop_res or {}).get("usage_after") or {}
+                cu_after = usage_after.get("balance")
+                cu_burned: float | None = None
+                cu_per_hr: float | None = None
+                settled_flag = False
+                if (
+                    cu_after is not None
+                    and float(usage_after.get("rate_per_hr") or 0.0) == 0.0
+                    and att_record.get("cu_before") is not None
+                ):
+                    cu_burned = round(max(0.0, float(att_record["cu_before"]) - float(cu_after)), 4)
+                    if gpu_hours and gpu_hours > 0:
+                        cu_per_hr = round(cu_burned / gpu_hours, 4)
+                    settled_flag = True
+                safe_upsert_telemetry(
+                    self.state_root,
+                    {
+                        "ts": att_record.get("acquired_at") or utc_now_iso(),
+                        "run_key": state.run_key,
+                        "attempt": attempt_num,
+                        "gpu": att_record["gpu"],
+                        "nvidia_smi": att_record.get("nvidia_smi_name"),
+                        "gpu_hours": gpu_hours,
+                        "cu_burned": cu_burned,
+                        "cu_per_hr": cu_per_hr,
+                        "official_rate_per_hr": att_record.get("official_rate_per_hr"),
+                        "settled": settled_flag,
+                        "contaminated": bool(state.data["cu"].get("contaminated")),
+                        "outcome": end_reason,
+                    },
+                )
 
     def run(
         self,
@@ -1597,10 +1690,38 @@ class RunOrchestrator:
                     if unlock_map:
                         acq_kwargs["unlock"] = unlock_map
 
+                    acquire_start_mono = self.clock_fn()
                     try:
                         acq = self.operator.acquire(**acq_kwargs)
                     except RunnerError as exc:
                         if exc.exit_code == ExitCode.WAIT_TIMEOUT or exc.error_class == ErrorClass.WAIT_TIMEOUT:
+                            # Telemetry Hook 2: censored timeout records for each unlocked candidate waited >=60s
+                            elapsed_s = (
+                                float(exc.details["waited_s"])
+                                if isinstance(exc.details, dict) and exc.details.get("waited_s") is not None
+                                else max(0.0, self.clock_fn() - acquire_start_mono)
+                            )
+                            now_to = utc_now_iso()
+                            for cand_gpu in candidate_gpus:
+                                u_s = float(unlock_map.get(cand_gpu, 0.0)) * 60.0
+                                unlocked_wait_s = max(0.0, elapsed_s - u_s)
+                                if unlocked_wait_s >= 60.0:
+                                    safe_upsert_telemetry(
+                                        self.state_root,
+                                        {
+                                            "ts": now_to,
+                                            "run_key": state.run_key,
+                                            "attempt": active_attempt,
+                                            "gpu": cand_gpu,
+                                            "requested_gpus": list(candidate_gpus),
+                                            "unlock_s": u_s,
+                                            "queue_wait_s": round(unlocked_wait_s, 1),
+                                            "censored": True,
+                                            "settled": False,
+                                            "contaminated": False,
+                                            "outcome": "timeout",
+                                        },
+                                    )
                             if profile.on_exhausted == "ask":
                                 decision_info = {
                                     "profile": profile.name,
@@ -1695,6 +1816,37 @@ class RunOrchestrator:
                         rate_per_hr=rate_after_acq,
                         active_assignments=usage_after_acq.get("active_assignments"),
                         own_sessions=1,
+                    )
+
+                    # Telemetry Hook 1: best-effort queue wait & official rate record (deducting unlock_s)
+                    total_wait_s = (
+                        float(acq["waited_s"])
+                        if acq.get("waited_s") is not None
+                        else max(0.0, attempt_start_mono - acquire_start_mono)
+                    )
+                    gpu_unlock_s = float(unlock_map.get(active_gpu, 0.0)) * 60.0
+                    eff_queue_wait_s = max(0.0, total_wait_s - gpu_unlock_s)
+                    active_assign = usage_after_acq.get("active_assignments")
+                    acq_contaminated = bool(
+                        ledger.contaminated or (active_assign is not None and int(active_assign) > 1)
+                    )
+                    safe_upsert_telemetry(
+                        self.state_root,
+                        {
+                            "ts": acq_ts,
+                            "run_key": state.run_key,
+                            "attempt": active_attempt,
+                            "gpu": active_gpu,
+                            "nvidia_smi": acq.get("nvidia_smi_name"),
+                            "requested_gpus": list(candidate_gpus),
+                            "unlock_s": gpu_unlock_s,
+                            "queue_wait_s": round(eff_queue_wait_s, 1),
+                            "censored": False,
+                            "official_rate_per_hr": rate_after_acq if (rate_after_acq and float(rate_after_acq) > 0) else None,
+                            "settled": False,
+                            "contaminated": acq_contaminated,
+                            "outcome": "acquired",
+                        },
                     )
 
                     # PROVISIONING
