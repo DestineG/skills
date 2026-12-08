@@ -1,0 +1,227 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://colab-ml-runner/schemas/run_state.schema.json",
+  "title": "Colab ML Runner Run State",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_key",
+    "task",
+    "commit",
+    "plan_sha256",
+    "state",
+    "state_history",
+    "config",
+    "stage0",
+    "attempts",
+    "current",
+    "steps",
+    "cu",
+    "teardown",
+    "lock"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "run_key": { "type": "string", "minLength": 1 },
+    "task": { "type": "string", "minLength": 1 },
+    "commit": {
+      "type": "object",
+      "required": ["sha", "short", "branch", "dirty", "patch_sha256"],
+      "additionalProperties": false,
+      "properties": {
+        "sha": { "type": "string", "minLength": 7 },
+        "short": { "type": "string", "minLength": 7, "maxLength": 12 },
+        "branch": { "type": "string", "minLength": 1 },
+        "dirty": { "type": "boolean" },
+        "patch_sha256": { "type": ["string", "null"] }
+      }
+    },
+    "plan_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "state": {
+      "type": "string",
+      "enum": [
+        "INIT",
+        "PREFLIGHT",
+        "STAGE0",
+        "ACQUIRING",
+        "AWAITING_DECISION",
+        "PROVISIONING",
+        "RUNNING",
+        "PREEMPTED",
+        "COLLECTING",
+        "TEARDOWN",
+        "DONE",
+        "FAILED",
+        "ABORTED"
+      ]
+    },
+    "state_history": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["state", "ts", "note"],
+        "additionalProperties": false,
+        "properties": {
+          "state": { "type": "string" },
+          "ts": { "type": "string" },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "config": {
+      "type": "object",
+      "required": ["gpu_priority", "cu_budget", "max_gpu_hours"],
+      "additionalProperties": true,
+      "properties": {
+        "gpu_priority": { "type": "array", "items": { "type": "string" } },
+        "cu_budget": { "type": "number" },
+        "max_gpu_hours": { "type": "number" }
+      }
+    },
+    "stage0": {
+      "type": "object",
+      "required": ["status", "session", "code_snapshot", "inputs"],
+      "additionalProperties": false,
+      "properties": {
+        "status": { "type": "string", "enum": ["pending", "running", "done", "skipped", "failed"] },
+        "session": { "type": ["string", "null"] },
+        "code_snapshot": {
+          "type": ["object", "null"],
+          "required": ["drive_path", "sha256"],
+          "properties": {
+            "drive_path": { "type": "string" },
+            "sha256": { "type": "string" }
+          }
+        },
+        "inputs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["id", "revision_sha", "drive_path", "bytes"],
+            "properties": {
+              "id": { "type": "string" },
+              "revision_sha": { "type": "string" },
+              "drive_path": { "type": "string" },
+              "bytes": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "attempts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "attempt",
+          "session",
+          "gpu",
+          "acquired_at",
+          "released_at",
+          "end_reason",
+          "cu_before",
+          "cu_after",
+          "official_rate_per_hr"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "attempt": { "type": "integer", "minimum": 1 },
+          "session": { "type": "string" },
+          "gpu": { "type": "string" },
+          "nvidia_smi_name": { "type": ["string", "null"] },
+          "acquired_at": { "type": "string" },
+          "released_at": { "type": ["string", "null"] },
+          "end_reason": { "type": ["string", "null"] },
+          "cu_before": { "type": ["number", "null"] },
+          "cu_after": { "type": ["number", "null"] },
+          "official_rate_per_hr": { "type": ["number", "null"] }
+        }
+      }
+    },
+    "current": {
+      "type": ["object", "null"],
+      "required": ["attempt", "session", "gpu", "run_id"],
+      "additionalProperties": true,
+      "properties": {
+        "attempt": { "type": "integer", "minimum": 1 },
+        "session": { "type": "string" },
+        "gpu": { "type": "string" },
+        "run_id": { "type": "string" },
+        "active_job": { "type": ["string", "null"] },
+        "active_step": { "type": ["string", "null"] }
+      }
+    },
+    "steps": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["status", "attempts", "last_error", "gpu", "marker"],
+        "additionalProperties": true,
+        "properties": {
+          "status": { "type": "string", "enum": ["pending", "running", "done", "failed", "stopped"] },
+          "attempts": { "type": "integer", "minimum": 0 },
+          "last_error": { "type": ["string", "null"] },
+          "gpu": { "type": ["string", "null"] },
+          "marker": { "type": ["string", "null"] },
+          "run_id": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "cu": {
+      "type": "object",
+      "required": ["budget", "consumed_total", "tripped"],
+      "additionalProperties": true,
+      "properties": {
+        "budget": { "type": "number" },
+        "consumed_total": { "type": "number" },
+        "tripped": { "type": "boolean" },
+        "contaminated": { "type": "boolean" }
+      }
+    },
+    "teardown": {
+      "type": "object",
+      "required": ["required", "done", "verified_at"],
+      "additionalProperties": true,
+      "properties": {
+        "required": { "type": "boolean" },
+        "done": { "type": "boolean" },
+        "verified_at": { "type": ["string", "null"] },
+        "collected": { "type": "boolean" }
+      }
+    },
+    "lock": {
+      "type": "object",
+      "required": ["pid", "host", "heartbeat_at"],
+      "additionalProperties": false,
+      "properties": {
+        "pid": { "type": ["integer", "null"] },
+        "host": { "type": ["string", "null"] },
+        "heartbeat_at": { "type": ["string", "null"] }
+      }
+    },
+    "gpu_history": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "numerics_lock": {
+      "type": ["object", "null"],
+      "additionalProperties": true
+    },
+    "gpu_overrides": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "excluded_gpus": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "awaiting_decision": {
+      "type": ["object", "null"],
+      "additionalProperties": true
+    }
+  }
+}

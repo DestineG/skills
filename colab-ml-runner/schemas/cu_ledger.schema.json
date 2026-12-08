@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://colab-ml-runner/schemas/cu_ledger.schema.json",
+  "title": "Colab ML Runner CU Ledger Event",
+  "type": "object",
+  "required": [
+    "ts",
+    "run_key",
+    "attempt",
+    "event",
+    "session",
+    "gpu",
+    "balance",
+    "rate_per_hr",
+    "active_assignments",
+    "note"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "ts": { "type": "string", "minLength": 1 },
+    "run_key": { "type": "string", "minLength": 1 },
+    "attempt": { "type": "integer", "minimum": 0 },
+    "event": {
+      "type": "string",
+      "enum": [
+        "preflight",
+        "stage0_start",
+        "stage0_end",
+        "acquire_start",
+        "acquired",
+        "step_start",
+        "step_end",
+        "budget_check",
+        "budget_trip",
+        "teardown_start",
+        "stopped",
+        "settled"
+      ]
+    },
+    "session": { "type": ["string", "null"] },
+    "gpu": { "type": ["string", "null"] },
+    "balance": { "type": ["number", "null"] },
+    "rate_per_hr": { "type": ["number", "null"] },
+    "active_assignments": { "type": ["integer", "null"], "minimum": 0 },
+    "contaminated": { "type": "boolean" },
+    "note": { "type": "string" }
+  }
+}

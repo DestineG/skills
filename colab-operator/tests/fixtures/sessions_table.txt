@@ -1,0 +1,5 @@
+[colab] Checking active sessions...
+[mlr-bench-a1] m-s-abc123def | Hardware: H100 | Shape: Standard | Variant: GPU
+[mlr-stale-a0] m-s-xyz789ghi | Hardware: A100 | Shape: High-RAM | Variant: GPU
+[prep-bench] m-s-cpu456jkl | Hardware: CPU | Shape: Standard | Variant: DEFAULT
+[?] m-s-orph999mno | Hardware: T4 | Shape: Standard | Variant: GPU

@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://colab-ml-runner/schemas/step_marker.schema.json",
+  "title": "Colab ML Runner Step Marker",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "step_id",
+    "status",
+    "attempt",
+    "gpu",
+    "session",
+    "started_at",
+    "ended_at",
+    "exit_code",
+    "duration_s",
+    "io_policy",
+    "io_quiet_verified",
+    "resumed_from_ckpt",
+    "env",
+    "outputs",
+    "log"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "step_id": { "type": "string", "minLength": 1 },
+    "status": { "type": "string", "enum": ["done", "failed", "stopped"] },
+    "attempt": { "type": "integer", "minimum": 1 },
+    "gpu": { "type": "string", "minLength": 1 },
+    "session": { "type": "string", "minLength": 1 },
+    "started_at": { "type": "string" },
+    "ended_at": { "type": "string" },
+    "exit_code": { "type": "integer" },
+    "duration_s": { "type": "number", "minimum": 0 },
+    "io_policy": { "type": "string", "enum": ["quiet", "overlap"] },
+    "io_quiet_verified": { "type": "boolean" },
+    "resumed_from_ckpt": { "type": ["string", "null"] },
+    "env": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "outputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "bytes", "sha256"],
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string" },
+          "bytes": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    },
+    "log": { "type": "string" }
+  }
+}

@@ -1,0 +1,40 @@
+task = "llm-bench"
+gpu_priority = ["H100", "G4", "A100"]
+cu_budget = 60
+max_gpu_hours = 6
+high_mem = false
+env_snapshot = "py312-torch"
+requirements_file = "requirements.lock"
+venv_path = "/content/.venv"
+
+[[inputs]]
+alias = "llama8b"
+kind = "model"
+id = "meta-llama/Llama-3.1-8B"
+revision = "main"
+
+[[inputs]]
+alias = "qwen7b"
+kind = "model"
+id = "Qwen/Qwen2.5-7B"
+revision = "main"
+
+[[steps]]
+id = "train"
+kind = "train"
+io = "overlap"
+resumable = true
+max_retries = 2
+timeout_min = 240
+cmd = "python train.py --model $MLR_INPUT_llama8b --out $MLR_OUT --ckpt $MLR_CKPT_DIR"
+prefetch = ["qwen7b"]
+
+[[steps]]
+id = "bench-latency-llama8b"
+kind = "bench_latency"
+io = "quiet"
+resumable = false
+max_retries = 1
+timeout_min = 60
+inputs = ["qwen7b"]
+cmd = "python bench.py --model $MLR_INPUT_qwen7b --out $MLR_OUT/results/latency.json"

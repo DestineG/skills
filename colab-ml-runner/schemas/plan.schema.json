@@ -1,0 +1,262 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://colab-ml-runner/schemas/plan.schema.json",
+  "title": "Colab ML Runner Experiment Plan",
+  "type": "object",
+  "required": ["task", "cu_budget", "max_gpu_hours", "steps"],
+  "additionalProperties": false,
+  "properties": {
+    "task": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
+    },
+    "gpu_priority": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "enum": ["T4", "L4", "G4", "A100", "H100"]
+      }
+    },
+    "cu_budget": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "max_gpu_hours": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "high_mem": {
+      "type": "boolean",
+      "default": false
+    },
+    "max_rate": {
+      "type": ["number", "null"],
+      "exclusiveMinimum": 0
+    },
+    "env_snapshot": {
+      "type": ["string", "null"]
+    },
+    "requirements_file": {
+      "type": ["string", "null"]
+    },
+    "venv_path": {
+      "type": ["string", "null"],
+      "default": null
+    },
+    "session_max_hours": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "default": 23.3
+    },
+    "ckpt_watch_mode": {
+      "type": "string",
+      "enum": ["copy", "mirror"],
+      "default": "mirror"
+    },
+    "ckpt_watch_bwlimit": {
+      "type": ["string", "null"],
+      "default": "25M"
+    },
+    "requires": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bf16": { "type": "boolean", "default": false },
+        "fp8": { "type": "boolean", "default": false },
+        "fa3": { "type": "boolean", "default": false },
+        "min_vram_gb": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "min_sm": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "gpu": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profiles": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["tiers"],
+            "additionalProperties": false,
+            "properties": {
+              "tiers": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "required": ["gpus"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "gpus": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {
+                        "type": "string",
+                        "enum": ["T4", "L4", "G4", "A100", "H100"]
+                      }
+                    },
+                    "from_min": {
+                      "type": "number",
+                      "minimum": 0,
+                      "default": 0
+                    }
+                  }
+                }
+              },
+              "max_wait_min": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "default": 240
+              },
+              "on_exhausted": {
+                "type": "string",
+                "enum": ["ask", "wait", "fail"],
+                "default": "fail"
+              }
+            }
+          }
+        }
+      }
+    },
+    "numerics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "precision": {
+          "type": "string",
+          "enum": ["bf16", "fp8", "fp16", "fp32", "auto-pin"],
+          "default": "auto-pin"
+        },
+        "window_pattern": {
+          "type": ["string", "null"]
+        },
+        "allow_change": {
+          "type": "string",
+          "enum": ["never", "eval_only", "warn"],
+          "default": "never"
+        }
+      }
+    },
+    "meta": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "gpu_decision": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "object",
+        "required": ["alias", "kind", "id"],
+        "additionalProperties": false,
+        "properties": {
+          "alias": {
+            "type": "string",
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["model", "dataset", "artifact"]
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "revision": {
+            "type": "string",
+            "default": "main"
+          },
+          "drive_path": {
+            "type": ["string", "null"]
+          }
+        }
+      }
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "io", "cmd"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["train", "eval", "bench_latency", "bench_throughput", "preprocess", "custom"]
+          },
+          "io": {
+            "type": "string",
+            "enum": ["quiet", "overlap"]
+          },
+          "cmd": {
+            "type": "string",
+            "minLength": 1
+          },
+          "resumable": {
+            "type": "boolean",
+            "default": false
+          },
+          "max_retries": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 1
+          },
+          "timeout_min": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 120
+          },
+          "prefetch": {
+            "type": "array",
+            "items": { "type": "string" },
+            "default": []
+          },
+          "inputs": {
+            "type": "array",
+            "items": { "type": "string" },
+            "default": []
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "default": {}
+          },
+          "env_from_local": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "default": []
+          },
+          "rerun_on_new_vm": {
+            "type": "boolean",
+            "default": false
+          },
+          "stop_grace_s": {
+            "type": ["integer", "null"],
+            "minimum": 0
+          },
+          "gpu_profile": {
+            "type": ["string", "null"]
+          },
+          "switch_policy": {
+            "type": "string",
+            "enum": ["reuse-if-compatible", "cheapest-est"],
+            "default": "reuse-if-compatible"
+          }
+        }
+      }
+    }
+  }
+}

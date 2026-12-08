@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://colab-ml-runner/schemas/manifest.schema.json",
+  "title": "Colab ML Runner Output Manifest",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_id",
+    "run_key",
+    "task",
+    "status",
+    "created_at",
+    "finished_at",
+    "commit",
+    "gpu",
+    "env",
+    "inputs",
+    "steps",
+    "cu",
+    "files",
+    "reproduce"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "run_id": { "type": "string", "minLength": 1 },
+    "run_key": { "type": "string", "minLength": 1 },
+    "task": { "type": "string", "minLength": 1 },
+    "status": { "type": "string", "enum": ["done", "failed", "aborted"] },
+    "created_at": { "type": "string" },
+    "finished_at": { "type": "string" },
+    "commit": {
+      "type": "object",
+      "required": ["sha", "branch", "dirty", "patch_sha256", "code_snapshot_sha256"],
+      "additionalProperties": false,
+      "properties": {
+        "sha": { "type": "string" },
+        "branch": { "type": "string" },
+        "dirty": { "type": "boolean" },
+        "patch_sha256": { "type": ["string", "null"] },
+        "code_snapshot_sha256": { "type": ["string", "null"] }
+      }
+    },
+    "gpu": {
+      "type": "object",
+      "required": ["requested_priority", "acquired", "nvidia_smi_name", "driver", "cuda", "gpu_history"],
+      "additionalProperties": false,
+      "properties": {
+        "requested_priority": { "type": "array", "items": { "type": "string" } },
+        "acquired": { "type": "string" },
+        "nvidia_smi_name": { "type": ["string", "null"] },
+        "driver": { "type": ["string", "null"] },
+        "cuda": { "type": ["string", "null"] },
+        "gpu_history": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "env": {
+      "type": "object",
+      "required": ["python", "torch", "transformers", "pip_freeze_sha256", "snapshot", "offline"],
+      "additionalProperties": true,
+      "properties": {
+        "python": { "type": ["string", "null"] },
+        "torch": { "type": ["string", "null"] },
+        "transformers": { "type": ["string", "null"] },
+        "pip_freeze_sha256": { "type": ["string", "null"] },
+        "snapshot": { "type": ["string", "null"] },
+        "offline": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["alias", "id", "revision_sha", "drive_path", "tree_sha256"],
+        "additionalProperties": false,
+        "properties": {
+          "alias": { "type": "string" },
+          "id": { "type": "string" },
+          "revision_sha": { "type": "string" },
+          "drive_path": { "type": "string" },
+          "tree_sha256": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "status", "attempts", "io_policy", "io_quiet_verified"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string" },
+          "status": { "type": "string" },
+          "attempts": { "type": "integer", "minimum": 0 },
+          "io_policy": { "type": "string", "enum": ["quiet", "overlap"] },
+          "io_quiet_verified": { "type": "boolean" }
+        }
+      }
+    },
+    "cu": {
+      "type": "object",
+      "required": [
+        "before",
+        "after",
+        "consumed",
+        "wall_hours",
+        "official_rate_per_hr",
+        "actual_cu_per_hr",
+        "delta_pct",
+        "contaminated"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "before": { "type": ["number", "null"] },
+        "after": { "type": ["number", "null"] },
+        "consumed": { "type": ["number", "null"] },
+        "wall_hours": { "type": ["number", "null"] },
+        "official_rate_per_hr": { "type": ["number", "null"] },
+        "actual_cu_per_hr": { "type": ["number", "null"] },
+        "delta_pct": { "type": ["number", "null"] },
+        "contaminated": { "type": "boolean" }
+      }
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "bytes", "sha256"],
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string" },
+          "bytes": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    },
+    "reproduce": {
+      "type": "object",
+      "required": ["plan", "commands"],
+      "additionalProperties": false,
+      "properties": {
+        "plan": { "type": "string" },
+        "commands": { "type": "string" }
+      }
+    },
+    "numerics_lock": {
+      "type": ["object", "null"],
+      "additionalProperties": true
+    },
+    "gpu_decision": {
+      "type": ["object", "null"],
+      "additionalProperties": true
+    },
+    "attempts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    }
+  }
+}

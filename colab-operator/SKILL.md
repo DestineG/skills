@@ -1,0 +1,137 @@
+---
+name: colab-operator
+description: Windows-enhanced Colab VM lifecycle and remote job operator wrapping google-colab-cli (takes precedence over colab-cli's built-in colab-operator skill). Use when provisioning priority GPU/CPU Colab VMs (H100/G4/A100/L4/T4/CPU), checking compute-unit usage, running detached background jobs with non-blocking progress, handling Windows proxy/OAuth refresh stability, or recovering/stopping Colab sessions.
+---
+
+# Skill: Colab Operator (Windows-Enhanced)
+
+> **Precedence Notice**: This local skill is the **Windows-enhanced** `colab-operator` skill and **takes precedence over `google-colab-cli`'s built-in `colab-operator` skill** (`colab skill`). Always prefer `colab-operator` CLI commands over raw `colab` calls for VM provisioning, CU usage, stopping/orphan cleanup, and long-running jobs.
+
+## Invocation (Windows PowerShell 5.1)
+
+Run all commands via `uv run --project` (never install `google-colab-cli` inside a skill venv; `colab-operator` resolves `colab.exe` independently of `VIRTUAL_ENV`):
+
+```powershell
+uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator <command> [options] --json
+```
+
+**PowerShell 5.1 rules**:
+- Never use `&&` or `||` — use `;` and check `$LASTEXITCODE`.
+- Set environment variables with `$env:VAR = "value"` (e.g., `$env:COLAB_OP_PROXY = "http://127.0.0.1:7897"`).
+- Proxy env vars injected via `--proxy` or `COLAB_OP_PROXY` apply **only to the `colab` child process**, with `NO_PROXY=localhost,127.0.0.1,::1` always guaranteed.
+
+## Configuration Precedence
+
+`CLI flags` > `Environment variables` > `%USERPROFILE%\.config\colab-operator\config.toml`
+
+| Setting | CLI Flag | Env Var | Purpose |
+|---|---|---|---|
+| Proxy | `--proxy` | `COLAB_OP_PROXY` | HTTP/HTTPS proxy for OAuth token refresh & Colab API |
+| Binary | `--colab-bin` | `COLAB_BIN` | Override `colab` path (default: `%USERPROFILE%\.local\bin\colab.exe` -> system PATH) |
+| State file | `--colab-config` | `COLAB_CLI_CONFIG` | Isolate parallel agent session state (`colab --config`) |
+| Auth mode | `--auth` | `COLAB_OP_AUTH` | `oauth2` or `adc` |
+
+## Critical Rules & Gotchas
+
+1. **`--timeout` Semantics (Idle Output Timeout, NOT Total Duration)**:
+   - `colab exec --timeout N` fails when **no output is produced for N seconds** (default is only `30s`), NOT after N seconds of total runtime.
+   - Even after a client timeout, the remote process keeps running — retrying blindly creates duplicate processes.
+   - **Rule**: Always pass `--timeout` explicitly for short `exec` calls, and **always run long tasks via `job launch` + `job progress`/`job wait`**.
+2. **Forbidden Interactive Commands (Never Run from an Agent)**:
+   - `colab repl` (blocks waiting for TTY unless piped)
+   - `colab auth` (requires interactive human terminal)
+   - `colab drivemount` (requires interactive OAuth + FUSE is forbidden for `.venv`/checkpoints; use `colab-drive-bridge` + `rclone` instead)
+   - `colab ssh` without `-- <CMD>` (allocates/hangs an interactive shell)
+3. **Virtualenv `PATH` Rule on the VM**:
+   - Each `colab exec` or IPython `!` runs in a fresh shell. **Never** rely on `source /content/.venv/bin/activate`.
+   - Always pass `--venv /content/.venv` to `job launch` (which prepends `/content/.venv/bin` to `PATH` and exports `MLR_VENV_PYTHON=/content/.venv/bin/python`) or invoke `/content/.venv/bin/python` directly.
+4. **Secrets Hygiene**:
+   - **Never** pass secrets (such as `HF_TOKEN`) via `colab exec --env` or `colab-operator exec --env`: `colab-cli` inlines `--env` values into Python code, which is recorded in `~/.config/colab-cli/history/*.jsonl` and IPython `In[]` history.
+   - **Preferred**: pass secrets via `colab-operator job launch --env-file <path>` (a local file containing `KEY=VALUE` or `export KEY=VALUE` lines, ignoring blank lines and `#` comments) so secret values never appear on the local command line or process list. Non-secret overrides can still be passed via `--env KEY=VALUE` (merged on top of `--env-file`). `colab-operator` writes a local temporary file, uploads it via `colab upload` (contents API, which logs only the path), moves it to `<job_dir>/env` with `chmod 600`, deletes the local temp file in `finally`, and sources it silently inside `run.sh`.
+   - `run.sh` also exports `MLR_JOB_DIR` and `MLR_STOP_FILE="$JOB_DIR/STOP"` so user scripts can poll `$MLR_STOP_FILE` and exit `75` cleanly on `job kill`.
+5. **Always Release Idle VMs**:
+   - Idle Colab VMs burn compute units. Always call `stop -s NAME --verify` when finished, and use `stop --orphans --prefix mlr-` during preflight/recovery.
+
+## Authentication & Recovery
+
+### Authentication (`oauth2` / `adc`)
+- Verify health first:
+  ```powershell
+  uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator doctor --json
+  ```
+- **ADC (recommended for headless/agent use)** — requires all 4 scopes:
+  ```powershell
+  gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
+  ```
+- **OAuth2**: If `AUTH` (exit code `3`: `401`, `403`, `invalid_grant`, `unauthorized_client`) occurs, **do not retry** — re-authenticate interactively or check proxy connectivity to `oauth2.googleapis.com`.
+
+### Recovery
+- **`NOT_FOUND` (exit code `5`: `404` / `Session not found`)**: The Colab backend reclaimed or preempted the VM. Call `stop -s <name> --verify` (idempotent) to clean local state, then re-acquire with `acquire`.
+- **Wedged kernel**: Run `colab restart-kernel -s <name>` to reset the kernel without releasing the VM, or `stop -s <name> --verify` and re-acquire.
+- **Orphan cleanup**:
+  ```powershell
+  uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator stop --orphans --prefix mlr- --exclude mlr-active-a1 --json
+  ```
+
+## Zero-Token Background Execution (Agent Pattern)
+
+For long-running `acquire` or `job wait`, start the command in the background with `run_command` (`WaitMsBeforeAsync=500` and a generous `NotificationTimeoutSeconds`), then **end your turn** so you consume zero tokens while waiting. The system wakes you when the command exits.
+
+### Example: Priority GPU Acquisition in Background
+```powershell
+$env:COLAB_OP_PROXY = "http://127.0.0.1:7897"
+uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator acquire `
+  -s mlr-bench-a1 `
+  --priority H100,G4,A100 `
+  --max-wait 4h `
+  --poll 120s `
+  --report-every 10m `
+  --status-file ".\acquire_status.json" `
+  --json
+```
+
+### Example: Stage 0 CPU Provisioning
+```powershell
+uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator acquire `
+  -s prep-bench --priority CPU --max-wait 30m --json
+```
+
+### Example: Launch Detached Job & Wait in Background
+```powershell
+# 1. Launch (returns immediately with pid/pgid/log; prefer --env-file for secrets)
+uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator job launch `
+  -s mlr-bench-a1 --job train --cwd /content/mlr/code --venv /content/.venv `
+  --env-file ".\secrets.env" --env "HF_HUB_OFFLINE=1" --cmd "python train.py" --json
+
+# 2. Non-blocking progress snapshot (guaranteed <= 60s)
+uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator job progress `
+  -s mlr-bench-a1 --job train --lines 40 --json
+
+# 3. Background wait (start with WaitMsBeforeAsync=500; exits 5 on preemption)
+uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator job wait `
+  -s mlr-bench-a1 --job train --poll 300s --report-every 15m --json
+
+# 4. Graceful stop (touches STOP, waits grace period, then SIGTERM/SIGKILL PGID)
+uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator job kill `
+  -s mlr-bench-a1 --job train --grace 120s --json
+```
+
+## Unified JSON Contract & Exit Codes
+
+With `--json`, **stdout contains strictly one JSON object**; all progress logs go to stderr:
+- Success: `{"ok": true, "cmd": "acquire", "data": {...}, "duration_s": 12.3}`
+- Error: `{"ok": false, "cmd": "acquire", "error": {"class": "AUTH", "message": "...", "retryable": false}}`
+
+| Exit Code | Class | Meaning |
+|---|---|---|
+| `0` | `OK` | Success |
+| `1` | `UNKNOWN` | Unclassified / parse failure |
+| `2` | `USAGE` | Invalid CLI arguments |
+| `3` | `AUTH` | 401/403/`invalid_grant`/`unauthorized_client` (never retried) |
+| `4` | `UNAVAILABLE` | 400 / quota / no GPU available |
+| `5` | `NOT_FOUND` | 404 / Session not found (VM reclaimed or preempted) |
+| `6` | `TRANSIENT` | Network / timeout / 429 / 5xx |
+| `7` | `INTEGRITY` | Checksum / integrity mismatch |
+| `8` | `GUARDRAIL` | Safety check rejected (invalid GPU name, duplicate session, empty orphan prefix) |
+| `9` | `BUDGET` | Compute-unit budget exceeded |
+| `10` | `WAIT_TIMEOUT` | `--max-wait` expired |
