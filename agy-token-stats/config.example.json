@@ -1,0 +1,22 @@
+{
+  "timezone": "Asia/Shanghai",
+  "ultra_start": "2026-12-03T08:54:53+08:00",
+  "billing_day": 3,
+  "data_root": "~/.gemini/antigravity",
+  "groups": {
+    "official": [
+      "gemini-*"
+    ],
+    "third_party": [
+      "claude-*",
+      "gpt-*",
+      "o1-*",
+      "o3-*"
+    ]
+  },
+  "aliases": {
+    "gemini-4-neon-medium": "Gemini 4 Neon (Medium)",
+    "gemini-4-hydrogen-tiered-high": "Gemini 4 Hydrogen (High)",
+    "claude-opus-5-5-high": "Claude Opus 5.5 (High)"
+  }
+}
