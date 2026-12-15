@@ -81,6 +81,53 @@ def test_p0_1_select_ckpt_entries_keeps_latest_two_and_non_step_files() -> None:
     assert total_bytes == 2600
 
 
+def test_p0_1_select_ckpt_entries_always_keeps_all_best_weights_plus_latest_two() -> None:
+    """3-seed preemption safeguard: always preserve all `*_best.pt` / `*_best.*` weights alongside latest 2 ckpts."""
+    entries = [
+        # 3-seed best checkpoints (both plain and matching _CKPT_STEP_RE via model_/ckpt_/step_ dirs)
+        {"Path": "stage1b_seed42_best.pt", "Size": 1000, "IsDir": False},
+        {"Path": "stage1b_seed43_best.pt", "Size": 1100, "IsDir": False},
+        {"Path": "stage1b_seed44_best.pt", "Size": 1200, "IsDir": False},
+        {"Path": "model_42_best.pt", "Size": 500, "IsDir": False},
+        {"Path": "model_43_best.pt", "Size": 500, "IsDir": False},
+        {"Path": "model_44_best.pt", "Size": 500, "IsDir": False},
+        {"Path": "step_00100/ckpt_00100_best.safetensors", "Size": 400, "IsDir": False},
+        {"Path": "ckpt_00050/best.pt", "Size": 300, "IsDir": False},
+        # Incomplete .tmp best file must still be excluded
+        {"Path": "stage1b_seed44_best.pt.tmp", "Size": 9999, "IsDir": False},
+        # Regular step checkpoints: only latest 2 (step 300 & 400) should be retained
+        {"Path": "ckpt_00100.pt", "Size": 200, "IsDir": False},
+        {"Path": "ckpt_00200.pt", "Size": 200, "IsDir": False},
+        {"Path": "ckpt_00300.pt", "Size": 250, "IsDir": False},
+        {"Path": "ckpt_00400.pt", "Size": 350, "IsDir": False},
+        # Latest symlink/file without step number stays preserved too
+        {"Path": "stage1b_seed44_latest.pt", "Size": 600, "IsDir": False},
+    ]
+    selected, total_bytes = _select_ckpt_entries(entries, keep_latest=2)
+
+    # All best checkpoints preserved regardless of count or _CKPT_STEP_RE match
+    for must_keep in (
+        "stage1b_seed42_best.pt",
+        "stage1b_seed43_best.pt",
+        "stage1b_seed44_best.pt",
+        "model_42_best.pt",
+        "model_43_best.pt",
+        "model_44_best.pt",
+        "step_00100/ckpt_00100_best.safetensors",
+        "ckpt_00050/best.pt",
+        "stage1b_seed44_latest.pt",
+        "ckpt_00300.pt",
+        "ckpt_00400.pt",
+    ):
+        assert must_keep in selected, f"expected {must_keep} in selected"
+
+    # Older regular step checkpoints and .tmp files still excluded
+    assert "ckpt_00100.pt" not in selected
+    assert "ckpt_00200.pt" not in selected
+    assert "stage1b_seed44_best.pt.tmp" not in selected
+    assert total_bytes == (1000 + 1100 + 1200 + 500 + 500 + 500 + 400 + 300 + 600 + 250 + 350)
+
+
 def test_p0_1_ckpt_restore_disk_check_and_rerun_on_new_vm(tmp_path: Path) -> None:
     plan = parse_plan_dict(
         {

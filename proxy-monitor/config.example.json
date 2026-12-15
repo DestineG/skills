@@ -1,0 +1,17 @@
+{
+  "proxy_url": "http://127.0.0.1:7890",
+  "timezone": "Asia/Shanghai",
+  "peak_window": "20:00-23:30",
+  "tick_interval_sec": 300,
+  "ip_check_interval_sec": 900,
+  "slow_stream_interval_sec": 1800,
+  "idle_test_interval_sec": 3600,
+  "speed_hours": [10, 15, 21],
+  "speed_slot_tolerance_min": 20,
+  "daily_cap_mb_global": 100,
+  "daily_cap_mb_per_source": 45,
+  "forbidden_countries": ["HK", "CN", "MO"],
+  "min_active_hours": 24,
+  "min_peak_windows": 2,
+  "sleep_gap_threshold_sec": 420
+}

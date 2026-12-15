@@ -25,13 +25,39 @@ from colab_ml_runner.errors import (
     make_error_payload,
     make_success_payload,
 )
-from colab_ml_runner.guards import validate_gpu_priority
+from colab_ml_runner.guards import make_run_key, validate_gpu_priority
+from colab_ml_runner.handoff import (
+    HANDOFF_POLICIES,
+    is_session_owned_by_other_live_run,
+    parse_handoff_window_min,
+)
+from colab_ml_runner.hot_patch import (
+    HOLD_POLICIES,
+    MAX_HOLD_TIMEOUT_MIN,
+    prepare_and_submit_patch,
+    submit_release,
+)
 from colab_ml_runner.ledger import CULedger, settle_usage
 from colab_ml_runner.manifest import verify_output_dir
-from colab_ml_runner.plan import ExperimentPlan, load_plan, render_default_plan_toml
+from colab_ml_runner.observability import (
+    RunObserver,
+    diagnose_all,
+    diagnose_run,
+    log_cli_error,
+    parse_duration_s,
+)
+from colab_ml_runner.plan import ExperimentPlan, collect_plan_warnings, load_plan, render_default_plan_toml
 from colab_ml_runner.stages import RunOrchestrator, default_state_root, sweep_orphans
-from colab_ml_runner.state import TERMINAL_STATES, RunState, StateStore, parse_iso_utc, utc_now_iso
+from colab_ml_runner.state import (
+    TERMINAL_STATES,
+    RunState,
+    StateStore,
+    parse_iso_utc,
+    resolve_colab_config,
+    utc_now_iso,
+)
 from colab_ml_runner.telemetry import backfill_telemetry, safe_upsert_telemetry, summarize_telemetry
+from colab_ml_runner.wait_event import DEFAULT_UNTIL, parse_until, parse_until_alert, wait_for_state
 
 app = typer.Typer(
     name="colab-ml-runner",
@@ -53,6 +79,8 @@ def _execute(
     as_json: bool,
     verbose: bool,
     fn: Callable[[], dict[str, Any]],
+    *,
+    state_dir: Path | None = None,
 ) -> None:
     t0 = time.monotonic()
     try:
@@ -65,6 +93,8 @@ def _execute(
     except typer.Exit:
         raise
     except RunnerError as exc:
+        if not getattr(exc, "_mlr_logged_to_run", False):
+            log_cli_error(state_dir or default_state_root(), cmd=cmd_name, exc=exc, argv=sys.argv)
         if as_json:
             emit_json(make_error_payload(cmd_name, exc.error_class, exc.message, exc.retryable, data=exc.details or None))
         else:
@@ -75,6 +105,8 @@ def _execute(
             traceback.print_exc(file=sys.stderr)
         raise typer.Exit(code=int(exc.exit_code))
     except Exception as exc:
+        if not getattr(exc, "_mlr_logged_to_run", False):
+            log_cli_error(state_dir or default_state_root(), cmd=cmd_name, exc=exc, argv=sys.argv)
         if as_json:
             emit_json(make_error_payload(cmd_name, ErrorClass.UNKNOWN, str(exc), False))
         else:
@@ -89,6 +121,16 @@ def _execute(
 def _state_path_for(run_key: str, state_dir: Path | None = None) -> Path:
     root = state_dir or default_state_root()
     return root / "runs" / run_key / "run_state.json"
+
+
+def _resolve_cli_colab_config(
+    colab_config: str | None,
+    state_data: dict[str, Any] | None = None,
+) -> str | None:
+    resolved, note = resolve_colab_config(colab_config, state_data)
+    if note:
+        sys.stderr.write(note + "\n")
+    return resolved
 
 
 @app.command("init")
@@ -126,6 +168,10 @@ def cmd_validate(
 
     def _run() -> dict[str, Any]:
         plan = load_plan(plan_path)
+        warnings = collect_plan_warnings(plan)
+        if not as_json:
+            for w in warnings:
+                sys.stderr.write(f"[WARN:{w['code']}] {w['message']}\n")
         return {
             "valid": True,
             "task": plan.task,
@@ -133,6 +179,7 @@ def cmd_validate(
             "steps": len(plan.steps),
             "inputs": len(plan.inputs),
             "gpu_priority": list(plan.gpu_priority),
+            "warnings": warnings,
         }
 
     _execute("validate", as_json, verbose, _run)
@@ -148,7 +195,42 @@ def cmd_run(
     create_branch: bool = typer.Option(False, "--create-branch", help="Auto-create exp/<task>-<yyyymmdd> branch."),
     push_branch: bool = typer.Option(False, "--push-branch", help="Opt-in push of exp/* branch after owner check."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Run preflight checks only without provisioning VMs."),
+    skip_local_smoke: bool = typer.Option(
+        False,
+        "--skip-local-smoke",
+        help="Skip the plan's [smoke].local_cmd PREFLIGHT check (recorded in run_state.json and the CU ledger).",
+    ),
+    on_step_fail: str | None = typer.Option(
+        None,
+        "--on-step-fail",
+        help="Override failure policy ('teardown' | 'hold'). 'hold' requires an active wait-event listener.",
+    ),
+    hold_timeout_min: float | None = typer.Option(
+        None,
+        "--hold-timeout-min",
+        help="Override max hold window in minutes (hard-capped at 15 min).",
+    ),
+    on_done: str | None = typer.Option(
+        None,
+        "--on-done",
+        help="Override post-COLLECTING VM policy ('teardown' | 'handoff').",
+    ),
+    handoff_window: str | None = typer.Option(
+        None,
+        "--handoff-window",
+        help="Hold warm VM in HANDOFF_WAIT after DONE for up to this window (e.g. '10m', '300s', '10'; cap 15m; implies --on-done handoff).",
+    ),
+    reuse_vm_from: str | None = typer.Option(
+        None,
+        "--reuse-vm-from",
+        help="Reuse the live warm GPU VM handed off by <run_key> (pre-queue while running or claim in HANDOFF_WAIT).",
+    ),
     report_every: str = typer.Option("15m", "--report-every", help="Progress log interval."),
+    colab_config: str | None = typer.Option(
+        None,
+        "--colab-config",
+        help="Path to isolated colab-cli config JSON (overrides $COLAB_CLI_CONFIG; persisted in run_state.json).",
+    ),
     state_dir: Path | None = typer.Option(None, "--state-dir", help="Override local state directory."),
     as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
@@ -157,20 +239,72 @@ def cmd_run(
 
     def _run() -> dict[str, Any]:
         plan = load_plan(plan_path)
-        if gpu_priority or cu_budget is not None or max_gpu_hours is not None:
+        if (
+            gpu_priority
+            or cu_budget is not None
+            or max_gpu_hours is not None
+            or on_step_fail is not None
+            or hold_timeout_min is not None
+            or on_done is not None
+            or handoff_window is not None
+        ):
             gpus = tuple(validate_gpu_priority(gpu_priority.split(","))) if gpu_priority else plan.gpu_priority
+            eff_on_fail = plan.on_step_fail
+            if on_step_fail is not None:
+                eff_on_fail = on_step_fail.strip().lower()
+                if eff_on_fail not in HOLD_POLICIES:
+                    raise RunnerError(
+                        ErrorClass.USAGE,
+                        f"Invalid --on-step-fail {on_step_fail!r}; expected one of {', '.join(HOLD_POLICIES)}.",
+                        exit_code=ExitCode.USAGE,
+                    )
+            eff_hold_min = plan.hold_timeout_min
+            if hold_timeout_min is not None:
+                if hold_timeout_min <= 0 or hold_timeout_min > MAX_HOLD_TIMEOUT_MIN:
+                    raise RunnerError(
+                        ErrorClass.USAGE,
+                        f"Invalid --hold-timeout-min {hold_timeout_min}; must be in (0, {MAX_HOLD_TIMEOUT_MIN}].",
+                        exit_code=ExitCode.USAGE,
+                    )
+                eff_hold_min = float(hold_timeout_min)
+            eff_on_done = plan.on_done
+            if on_done is not None:
+                eff_on_done = on_done.strip().lower()
+                if eff_on_done not in HANDOFF_POLICIES:
+                    raise RunnerError(
+                        ErrorClass.USAGE,
+                        f"Invalid --on-done {on_done!r}; expected one of {', '.join(HANDOFF_POLICIES)}.",
+                        exit_code=ExitCode.USAGE,
+                    )
+            eff_handoff_min = plan.handoff_timeout_min
+            if handoff_window is not None:
+                eff_handoff_min = parse_handoff_window_min(handoff_window)
+                if on_done is not None and eff_on_done == "teardown":
+                    raise RunnerError(
+                        ErrorClass.USAGE,
+                        "Cannot combine --on-done teardown with --handoff-window.",
+                        exit_code=ExitCode.USAGE,
+                    )
+                eff_on_done = "handoff"
             plan = dataclasses.replace(
                 plan,
                 gpu_priority=gpus,
                 cu_budget=cu_budget if cu_budget is not None else plan.cu_budget,
                 max_gpu_hours=max_gpu_hours if max_gpu_hours is not None else plan.max_gpu_hours,
+                on_step_fail=eff_on_fail,
+                hold_timeout_min=eff_hold_min,
+                on_done=eff_on_done,
+                handoff_timeout_min=eff_handoff_min,
             )
 
+        report_every_s = parse_duration_s(report_every)
+        eff_colab_cfg = _resolve_cli_colab_config(colab_config)
         orch = RunOrchestrator(
-            operator=OperatorAdapter(),
-            bridge=BridgeAdapter(),
+            operator=OperatorAdapter(colab_config=eff_colab_cfg),
+            bridge=BridgeAdapter(colab_config=eff_colab_cfg, backend=plan.transfer_backend),
             git=GitAdapter(),
             state_root=state_dir,
+            report_every_s=report_every_s,
             status_callback=lambda msg: sys.stderr.write(msg + "\n"),
         )
         return orch.run(
@@ -179,9 +313,11 @@ def cmd_run(
             create_branch=create_branch,
             push_branch=push_branch,
             dry_run=dry_run,
+            skip_local_smoke=skip_local_smoke,
+            reuse_vm_from=reuse_vm_from,
         )
 
-    _execute("run", as_json, verbose, _run)
+    _execute("run", as_json, verbose, _run, state_dir=state_dir)
 
 
 @app.command("resume")
@@ -194,6 +330,12 @@ def cmd_resume(
         help="Override GPU priority (comma-separated, e.g. A100 or G4,A100) without modifying plan SHA.",
     ),
     force: bool = typer.Option(False, "--force", help="Override an active lock held by another process."),
+    report_every: str = typer.Option("15m", "--report-every", help="Progress log interval."),
+    colab_config: str | None = typer.Option(
+        None,
+        "--colab-config",
+        help="Override colab-cli config JSON (defaults to run's persisted colab_config).",
+    ),
     state_dir: Path | None = typer.Option(None, "--state-dir", help="Override local state directory."),
     as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
@@ -208,16 +350,20 @@ def cmd_resume(
         p_path = plan_path or (sp.parent / "plan.toml")
         plan = load_plan(p_path)
         override_list = validate_gpu_priority(gpu_override.split(",")) if gpu_override else None
+        report_every_s = parse_duration_s(report_every)
+        eff_colab_cfg = _resolve_cli_colab_config(colab_config, state.data)
+        eff_backend = plan.transfer_backend or (state.data.get("config") or {}).get("transfer_backend")
         orch = RunOrchestrator(
-            operator=OperatorAdapter(),
-            bridge=BridgeAdapter(),
+            operator=OperatorAdapter(colab_config=eff_colab_cfg),
+            bridge=BridgeAdapter(colab_config=eff_colab_cfg, backend=eff_backend),
             git=GitAdapter(),
             state_root=state_dir,
+            report_every_s=report_every_s,
             status_callback=lambda msg: sys.stderr.write(msg + "\n"),
         )
         return orch.run(plan, resume_state=state, force_resume=force, gpu_override=override_list)
 
-    _execute("resume", as_json, verbose, _run)
+    _execute("resume", as_json, verbose, _run, state_dir=state_dir)
 
 
 @app.command("skip-step")
@@ -244,7 +390,7 @@ def cmd_skip_step(
             "cooperative_sentinel_written": True,
         }
 
-    _execute("skip-step", as_json, verbose, _run)
+    _execute("skip-step", as_json, verbose, _run, state_dir=state_dir)
 
 
 @app.command("advise")
@@ -260,13 +406,18 @@ def cmd_advise(
         plan = load_plan(plan_path)
         return generate_advice(plan, state_root=state_dir)
 
-    _execute("advise", as_json, verbose, _run)
+    _execute("advise", as_json, verbose, _run, state_dir=state_dir)
 
 
 @app.command("status")
 def cmd_status(
     run_key: str = typer.Argument(..., help="Run key (<task>-<commit12>)."),
     remote: bool = typer.Option(False, "--remote", help="Also query live remote job progress via operator."),
+    colab_config: str | None = typer.Option(
+        None,
+        "--colab-config",
+        help="Override colab-cli config JSON for --remote (defaults to run's persisted colab_config).",
+    ),
     state_dir: Path | None = typer.Option(None, "--state-dir", help="Override local state directory."),
     as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
@@ -278,23 +429,219 @@ def cmd_status(
         if not sp.is_file():
             raise RunnerError(ErrorClass.NOT_FOUND, f"Run state not found for '{run_key}'", exit_code=ExitCode.NOT_FOUND)
         state = StateStore.load(sp)
+        cfg = state.data.get("config") or {}
+        cu_st = state.data.get("cu") if isinstance(state.data.get("cu"), dict) else {}
+        cu_view = {
+            **cu_st,
+            "mode": cu_st.get("mode", "per_vm"),
+            "cu_own_est": cu_st.get("consumed_own_est", cu_st.get("consumed_total")),
+            "account_delta": cu_st.get("account_delta_total"),
+            "rate_source": cu_st.get("rate_source"),
+            "active_assignments": cu_st.get("last_active_assignments"),
+            "last_balance": cu_st.get("last_balance"),
+            "last_api_rate_per_hr": cu_st.get("last_api_rate_per_hr"),
+            "untracked_vm_burn_active": bool(cu_st.get("untracked_vm_burn_active", False)),
+            "untracked_vm_burn_warnings": int(cu_st.get("untracked_vm_burn_warnings") or 0),
+        }
         out: dict[str, Any] = {
             "run_key": state.run_key,
             "state": state.state.value,
             "current": state.data.get("current"),
             "steps": state.data.get("steps"),
-            "cu": state.data.get("cu"),
+            "cu": cu_view,
             "teardown": state.data.get("teardown"),
             "gpu_history": state.data.get("gpu_history", []),
+            "hold": state.data.get("hold"),
+            "handoff": state.data.get("handoff"),
+            "reused_vm_from": state.data.get("reused_vm_from"),
+            "handed_off_to": state.data.get("handed_off_to"),
+            "code_revisions": state.data.get("code_revisions"),
+            "mixed_code_revisions": bool(state.data.get("mixed_code_revisions", False)),
+            "colab_config": cfg.get("colab_config"),
+            "colab_config_name": cfg.get("colab_config_name"),
         }
         if remote:
             cur = state.data.get("current") or {}
             if cur.get("session") and cur.get("active_job"):
-                op = OperatorAdapter()
+                eff_colab_cfg = _resolve_cli_colab_config(colab_config, state.data)
+                op = OperatorAdapter(colab_config=eff_colab_cfg)
                 out["remote_progress"] = op.job_progress(session=cur["session"], job=cur["active_job"])
         return out
 
-    _execute("status", as_json, verbose, _run)
+    _execute("status", as_json, verbose, _run, state_dir=state_dir)
+
+
+@app.command("wait-event")
+def cmd_wait_event(
+    run_key: str | None = typer.Argument(None, help="Run key (<task>-<commit12>). Optional when --plan is given."),
+    plan_path: Path | None = typer.Option(
+        None, "--plan", help="Derive run_key from plan.task + current git HEAD (same rule as `run`)."
+    ),
+    until: str = typer.Option(
+        ",".join(DEFAULT_UNTIL),
+        "--until",
+        help="Comma-separated states to wake on. Terminal states (DONE/FAILED/ABORTED) always end the wait.",
+    ),
+    until_alert: str | None = typer.Option(
+        None,
+        "--until-alert",
+        help="Comma-separated health alert codes to wake on without stopping GPU (cpu_stall,gpu_idle_chatty,ram_high,all).",
+    ),
+    after_alert_seq: int = typer.Option(
+        0,
+        "--after-alert-seq",
+        help="Only wake on --until-alert entries with seq > this value (pass previous alert_seq to resume watching).",
+    ),
+    timeout: str = typer.Option("0", "--timeout", help="Max wait (e.g. 30m, 6h); 0 = no limit (exit 10 on timeout)."),
+    poll: str = typer.Option("2s", "--poll", help="Polling interval for run_state.json."),
+    appear_timeout: str = typer.Option(
+        "120s", "--appear-timeout", help="How long to wait for run_state.json to appear (exit 5 after)."
+    ),
+    require_change: bool = typer.Option(
+        False,
+        "--require-change",
+        help="Ignore the state seen at start until it changes (use when re-running a run_key with a stale terminal state).",
+    ),
+    state_dir: Path | None = typer.Option(None, "--state-dir", help="Override local state directory."),
+    as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+) -> None:
+    """Block (read-only, never touches the GPU) until a run reaches --until or ends, then exit to wake the caller.
+
+    While waiting it refreshes a listener heartbeat under <state_dir>/listeners/<run_key>/ so the runner can
+    tell that an agent/human is watching.
+    """
+
+    def _run() -> dict[str, Any]:
+        key = run_key
+        if not key:
+            if plan_path is None:
+                raise RunnerError(ErrorClass.USAGE, "Provide RUN_KEY or --plan.", exit_code=ExitCode.USAGE)
+            plan = load_plan(plan_path)
+            key = make_run_key(plan.task, GitAdapter().head_sha()[:12])
+        until_states = parse_until(until)
+        until_alerts = parse_until_alert(until_alert)
+        root = state_dir or default_state_root()
+        return wait_for_state(
+            _state_path_for(key, state_dir),
+            run_key=key,
+            state_root=root,
+            until=until_states,
+            until_alert=until_alerts,
+            after_alert_seq=after_alert_seq,
+            timeout_s=parse_duration_s(timeout),
+            poll_s=parse_duration_s(poll),
+            appear_timeout_s=parse_duration_s(appear_timeout),
+            require_change=require_change,
+        )
+
+    _execute("wait-event", as_json, verbose, _run, state_dir=state_dir)
+
+
+@app.command("patch")
+def cmd_patch(
+    run_key: str = typer.Argument(..., help="Run key (<task>-<commit12>) currently in HOLDING state."),
+    test_cmd: str = typer.Option(
+        ...,
+        "--test-cmd",
+        help="Gate 1 required local test command (must exit 0; command & output SHA256 recorded in code_revisions).",
+    ),
+    smoke_cmd: str | None = typer.Option(
+        None,
+        "--smoke-cmd",
+        help="Gate 1 local smoke command (defaults to plan [smoke].local_cmd; required if plan has none).",
+    ),
+    test_timeout_min: float = typer.Option(15.0, "--test-timeout-min", help="Local test verification timeout (min)."),
+    smoke_timeout_min: float | None = typer.Option(
+        None, "--smoke-timeout-min", help="Local smoke verification timeout (min; defaults to plan [smoke].local_timeout_min)."
+    ),
+    from_step: str | None = typer.Option(
+        None,
+        "--from-step",
+        help="Optional step ID to reset and re-run from (defaults to the failed step).",
+    ),
+    allow_mixed_revisions: bool = typer.Option(
+        False,
+        "--allow-mixed-revisions",
+        help="Gate 4 override: allow keeping done steps whose code_paths overlap the patch diff (marks mixed_code_revisions=true).",
+    ),
+    allow_config_change: bool = typer.Option(
+        False,
+        "--allow-config-change",
+        help="Gate 5 override: allow config file changes (configs/*.yaml etc.) and record in manifest.",
+    ),
+    i_know: bool = typer.Option(
+        False,
+        "--i-know",
+        help="Gate 1 override: acknowledge relaxation patterns (e.g. strict=False, except: pass) in diff and record in manifest.",
+    ),
+    wait: str = typer.Option(
+        "120s",
+        "--wait",
+        help="Wait up to this duration for the runner to accept/reject the patch (0 = return immediately after submitting).",
+    ),
+    plan_path: Path | None = typer.Option(None, "--plan", help="Optional plan.toml path (defaults to run dir copy)."),
+    repo_dir: Path | None = typer.Option(None, "--repo-dir", help="Git repository directory (defaults to cwd)."),
+    colab_config: str | None = typer.Option(
+        None,
+        "--colab-config",
+        help="Override colab-cli config JSON (defaults to run's persisted colab_config).",
+    ),
+    state_dir: Path | None = typer.Option(None, "--state-dir", help="Override local state directory."),
+    as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+) -> None:
+    """Validate Commit-Only hot-patch gates locally, upload new code tar to Drive, and write PATCH_REQUEST.json.
+
+    Never touches the Colab VM directly; the live runner in HOLDING claims and applies the request atomically.
+    """
+
+    def _run() -> dict[str, Any]:
+        root = state_dir or default_state_root()
+        sp = _state_path_for(run_key, state_dir)
+        if not sp.is_file():
+            raise RunnerError(ErrorClass.NOT_FOUND, f"Run state not found for '{run_key}'", exit_code=ExitCode.NOT_FOUND)
+        state = StateStore.load(sp)
+        p_path = plan_path or (sp.parent / "plan.toml")
+        plan = load_plan(p_path)
+        eff_colab_cfg = _resolve_cli_colab_config(colab_config, state.data)
+        eff_backend = plan.transfer_backend or (state.data.get("config") or {}).get("transfer_backend")
+        return prepare_and_submit_patch(
+            run_key=run_key,
+            state_root=root,
+            git=GitAdapter(repo_dir=repo_dir),
+            bridge=BridgeAdapter(colab_config=eff_colab_cfg, backend=eff_backend),
+            plan=plan,
+            test_cmd=test_cmd,
+            smoke_cmd=smoke_cmd,
+            test_timeout_min=test_timeout_min,
+            smoke_timeout_min=smoke_timeout_min,
+            from_step=from_step,
+            allow_mixed_revisions=allow_mixed_revisions,
+            allow_config_change=allow_config_change,
+            i_know=i_know,
+            plan_source_path=plan_path,
+            wait_timeout_s=parse_duration_s(wait),
+        )
+
+    _execute("patch", as_json, verbose, _run, state_dir=state_dir)
+
+
+@app.command("release")
+def cmd_release(
+    run_key: str = typer.Argument(..., help="Run key (<task>-<commit12>) currently in HOLDING or HANDOFF_WAIT state."),
+    reason: str = typer.Option("user_release", "--reason", help="Optional release reason recorded in run_state & ledger."),
+    state_dir: Path | None = typer.Option(None, "--state-dir", help="Override local state directory."),
+    as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+) -> None:
+    """Request immediate GPU release for a run in HOLDING or HANDOFF_WAIT (writes RELEASE_REQUEST.json; never touches GPU directly)."""
+
+    def _run() -> dict[str, Any]:
+        root = state_dir or default_state_root()
+        return submit_release(run_key=run_key, state_root=root, reason=reason)
+
+    _execute("release", as_json, verbose, _run, state_dir=state_dir)
 
 
 @app.command("abort")
@@ -302,6 +649,11 @@ def cmd_abort(
     run_key: str = typer.Argument(..., help="Run key (<task>-<commit12>)."),
     grace: str = typer.Option("120s", "--grace", help="Grace period before force-stopping active job."),
     force: bool = typer.Option(False, "--force", help="Force immediate destructive abort even if a live runner holds a fresh lock."),
+    colab_config: str | None = typer.Option(
+        None,
+        "--colab-config",
+        help="Override colab-cli config JSON (defaults to run's persisted colab_config).",
+    ),
     state_dir: Path | None = typer.Option(None, "--state-dir", help="Override local state directory."),
     as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
@@ -330,18 +682,31 @@ def cmd_abort(
                     details={"abort_file": str(abort_file), "cooperative_sentinel_written": True},
                 ) from exc
 
-        op = OperatorAdapter()
+        eff_colab_cfg = _resolve_cli_colab_config(colab_config, state.data)
+        op = OperatorAdapter(colab_config=eff_colab_cfg)
         ledger = CULedger(sp.parent / "cu_ledger.jsonl", run_key)
+        abort_obs = RunObserver(run_key=run_key, state_root=state_dir or default_state_root())
+        abort_obs.bind_run_dir(sp.parent, run_key=run_key, is_resume=False)
         cur = state.data.get("current") or {}
         sess = cur.get("session")
+        root_abort = state_dir or default_state_root()
+        handed_to = state.data.get("handed_off_to") or (state.data.get("teardown") or {}).get("handed_off_to")
+        if sess and (
+            handed_to
+            or is_session_owned_by_other_live_run(root_abort, session=sess, exclude_run_key=run_key)
+        ):
+            # Never stop a VM that has already been handed off to another live run
+            sess = None
         job = cur.get("active_job")
         att_num = int(cur.get("attempt") or 0)
         gpu = cur.get("gpu")
         if sess and job:
             try:
                 op.job_kill(session=sess, job=job, grace=grace)
-            except RunnerError:
-                pass
+            except RunnerError as exc:
+                abort_obs.record_swallowed_error(
+                    "cli.abort_job_kill", exc, fallback="proceed_stop_session", meta={"job": job, "session": sess}
+                )
         if sess:
             stop_res = op.stop(sess, verify=True)
             usage_after = stop_res.get("usage_after") or {}
@@ -369,7 +734,10 @@ def cmd_abort(
                             min_stable_s=30.0,
                             max_wait_s=180.0,
                         )
-                    except RunnerError:
+                    except RunnerError as exc:
+                        abort_obs.record_swallowed_error(
+                            "cli.abort_settle_usage", exc, fallback="skip_settled_ledger", meta={"session": sess}
+                        )
                         settled = None
             if settled is not None:
                 ledger.append(
@@ -392,8 +760,31 @@ def cmd_abort(
                         att_record = att
                 cu_summary = ledger.summarize_total()
                 if cu_summary.get("consumed") is not None:
-                    state.data["cu"]["consumed_total"] = cu_summary["consumed"]
-                    state.data["cu"]["consumed_prior_attempts"] = cu_summary["consumed"]
+                    cu_d = state.data["cu"]
+                    cu_d["account_delta_total"] = cu_summary["consumed"]
+                    cu_d["account_delta_prior_attempts"] = cu_summary["consumed"]
+                    cu_mode = str(cu_d.get("mode") or "per_vm")
+                    is_contam = bool(
+                        ledger.contaminated
+                        or cu_d.get("contaminated")
+                        or cu_d.get("current_attempt_contaminated")
+                    )
+                    if cu_mode == "strict_account" or not is_contam:
+                        cu_d["consumed_total"] = cu_summary["consumed"]
+                        cu_d["consumed_prior_attempts"] = cu_summary["consumed"]
+                        if not is_contam:
+                            cu_d["consumed_own_est"] = cu_summary["consumed"]
+                    else:
+                        # Preserve concurrent per-VM attributed CU instead of overwriting with raw account delta!
+                        frozen_own = float(
+                            cu_d.get("consumed_own_est")
+                            if cu_d.get("consumed_own_est") is not None
+                            else (cu_d.get("consumed_total") or 0.0)
+                        )
+                        cu_d["consumed_total"] = frozen_own
+                        cu_d["consumed_prior_attempts"] = frozen_own
+                        cu_d["current_attempt_integrated_cu"] = 0.0
+                        cu_d["current_attempt_contaminated"] = False
 
                 # Telemetry Hook 5: best-effort settled billing record on manual abort
                 if gpu:
@@ -449,13 +840,18 @@ def cmd_abort(
             "cu": ledger.summarize_total(),
         }
 
-    _execute("abort", as_json, verbose, _run)
+    _execute("abort", as_json, verbose, _run, state_dir=state_dir)
 
 
 @app.command("teardown")
 def cmd_teardown(
     run_key: str | None = typer.Argument(None, help="Run key to tear down (omit when using --orphans)."),
     orphans: bool = typer.Option(False, "--orphans", help="Sweep expired orphan mlr-*/prep-* sessions."),
+    colab_config: str | None = typer.Option(
+        None,
+        "--colab-config",
+        help="Override colab-cli config JSON (defaults to run's persisted colab_config when <run_key> is given).",
+    ),
     state_dir: Path | None = typer.Option(None, "--state-dir", help="Override local state directory."),
     as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
@@ -463,29 +859,50 @@ def cmd_teardown(
     """Idempotent fallback teardown for a run or orphan sweep."""
 
     def _run() -> dict[str, Any]:
-        op = OperatorAdapter()
         if orphans:
-            return sweep_orphans(operator=op, state_root=state_dir)
+            eff_colab_cfg = _resolve_cli_colab_config(colab_config)
+            return sweep_orphans(operator=OperatorAdapter(colab_config=eff_colab_cfg), state_root=state_dir)
         if not run_key:
             raise RunnerError(ErrorClass.USAGE, "Provide <run_key> or --orphans.", exit_code=ExitCode.USAGE)
         sp = _state_path_for(run_key, state_dir)
         if not sp.is_file():
             raise RunnerError(ErrorClass.NOT_FOUND, f"Run state not found for '{run_key}'", exit_code=ExitCode.NOT_FOUND)
         state = StateStore.load(sp)
+        eff_colab_cfg = _resolve_cli_colab_config(colab_config, state.data)
+        op = OperatorAdapter(colab_config=eff_colab_cfg)
         cur = state.data.get("current") or {}
         sess = cur.get("session")
-        stop_res = op.stop(sess, verify=True) if sess else {"stopped": True, "verified": True}
+        root_td = state_dir or default_state_root()
+        handed_to = state.data.get("handed_off_to") or (state.data.get("teardown") or {}).get("handed_off_to")
+        live_owner = (
+            is_session_owned_by_other_live_run(root_td, session=sess, exclude_run_key=run_key)
+            if sess
+            else None
+        )
+        if sess and (handed_to or live_owner):
+            stop_res = {
+                "stopped": False,
+                "verified": True,
+                "skipped_handed_off_to": str(handed_to or live_owner),
+            }
+        else:
+            stop_res = op.stop(sess, verify=True) if sess else {"stopped": True, "verified": True}
         state.data["teardown"]["done"] = bool(stop_res.get("verified", True))
         if state.state == RunState.TEARDOWN and state.data["teardown"]["done"]:
             state.transition(RunState.FAILED, note="manual teardown completed")
         state.release_lock()
         return {"run_key": run_key, "state": state.state.value, "stop": stop_res}
 
-    _execute("teardown", as_json, verbose, _run)
+    _execute("teardown", as_json, verbose, _run, state_dir=state_dir)
 
 
 @app.command("sweep")
 def cmd_sweep(
+    colab_config: str | None = typer.Option(
+        None,
+        "--colab-config",
+        help="Path to isolated colab-cli config JSON (overrides $COLAB_CLI_CONFIG).",
+    ),
     state_dir: Path | None = typer.Option(None, "--state-dir", help="Override local state directory."),
     as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
@@ -493,9 +910,10 @@ def cmd_sweep(
     """Sweep orphan `mlr-*` and `prep-*` sessions whose run locks have expired."""
 
     def _run() -> dict[str, Any]:
-        return sweep_orphans(operator=OperatorAdapter(), state_root=state_dir)
+        eff_colab_cfg = _resolve_cli_colab_config(colab_config)
+        return sweep_orphans(operator=OperatorAdapter(colab_config=eff_colab_cfg), state_root=state_dir)
 
-    _execute("sweep", as_json, verbose, _run)
+    _execute("sweep", as_json, verbose, _run, state_dir=state_dir)
 
 
 @app.command("verify")
@@ -552,7 +970,39 @@ def cmd_ledger(
             "event_count": len(ledger.read_events()),
         }
 
-    _execute("ledger", as_json, verbose, _run)
+    _execute("ledger", as_json, verbose, _run, state_dir=state_dir)
+
+
+@app.command("diagnose")
+def cmd_diagnose(
+    run_key: str | None = typer.Argument(None, help="Run key (<task>-<commit12>) to diagnose (omit with --all)."),
+    all_runs: bool = typer.Option(False, "--all", help="Aggregate diagnostics across recent runs (including archived)."),
+    last: int = typer.Option(10, "--last", min=1, help="Number of most recent runs to aggregate with --all."),
+    state_dir: Path | None = typer.Option(None, "--state-dir", help="Override local state directory."),
+    as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+) -> None:
+    """Offline (0 network, 0 CU) diagnostic summary for a single run or cross-run aggregation (--all)."""
+
+    def _run() -> dict[str, Any]:
+        root = state_dir or default_state_root()
+        if all_runs and run_key:
+            raise RunnerError(
+                ErrorClass.USAGE,
+                "Specify either <run_key> or --all, not both.",
+                exit_code=ExitCode.USAGE,
+            )
+        if all_runs:
+            return diagnose_all(root, last=last)
+        if not run_key:
+            raise RunnerError(
+                ErrorClass.USAGE,
+                "Provide <run_key> or --all.",
+                exit_code=ExitCode.USAGE,
+            )
+        return diagnose_run(root / "runs" / run_key)
+
+    _execute("diagnose", as_json, verbose, _run, state_dir=state_dir)
 
 
 @telemetry_app.command("backfill")
@@ -567,7 +1017,7 @@ def cmd_telemetry_backfill(
         root = state_dir or default_state_root()
         return backfill_telemetry(root)
 
-    _execute("telemetry.backfill", as_json, verbose, _run)
+    _execute("telemetry.backfill", as_json, verbose, _run, state_dir=state_dir)
 
 
 @telemetry_app.command("show")
@@ -583,7 +1033,7 @@ def cmd_telemetry_show(
         root = state_dir or default_state_root()
         return summarize_telemetry(root, bucket=bucket)
 
-    _execute("telemetry.show", as_json, verbose, _run)
+    _execute("telemetry.show", as_json, verbose, _run, state_dir=state_dir)
 
 
 if __name__ == "__main__":

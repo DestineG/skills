@@ -5,10 +5,46 @@ from __future__ import annotations
 import base64
 import json
 import posixpath
+import re
 import shlex
 from typing import Iterable
 
 from colab_drive_bridge import __version__
+
+VM_DRIVE_API_SCRIPT = "/tmp/cdb/drive_api.py"
+VM_DRIVE_OAUTH_JSON = "/tmp/cdb/drive_oauth.json"
+VM_DRIVE_TOKEN_CACHE = "/tmp/cdb/drive_token.json"
+VM_DRIVE_TOKEN_LOCK = "/tmp/cdb/drive_token.lock"
+STAGED_DRIVE_API_SCRIPT = "/tmp/cdb_drive_api.py"
+STAGED_DRIVE_OAUTH_JSON = "/tmp/cdb_drive_oauth.json"
+
+
+def _resolve_drive_api_chunk_mb(drive_chunk_size: str) -> int:
+    """Translate rclone-style chunk size string (e.g. '32M', '128M') to MiB for drive-api (default 32)."""
+    raw = (drive_chunk_size or "").strip().upper()
+    if not raw or raw == "128M":
+        return 32
+    m = re.fullmatch(r"(\d+)\s*([KMG])?I?B?", raw)
+    if not m:
+        return 32
+    val = int(m.group(1))
+    unit = m.group(2) or "M"
+    if unit == "G":
+        mb = val * 1024
+    elif unit == "K":
+        mb = max(1, val // 1024)
+    else:
+        mb = val
+    return max(1, min(mb, 256))
+
+
+def render_cleanup_oauth_script() -> str:
+    """Render best-effort cleanup of VM-side Drive OAuth credentials and token cache."""
+    return (
+        "set -uo pipefail\n"
+        f"rm -f {quote_sh(VM_DRIVE_OAUTH_JSON)} {quote_sh(STAGED_DRIVE_OAUTH_JSON)} "
+        f"{quote_sh(VM_DRIVE_TOKEN_CACHE)} {quote_sh(VM_DRIVE_TOKEN_LOCK)}\n"
+    )
 
 
 def quote_sh(value: str) -> str:
@@ -53,8 +89,10 @@ def wrap_bash_in_python(script: str, *, heartbeat_s: int = 20) -> str:
         "try:\n"
         "    proc = subprocess.Popen(\n"
         "        ['bash', '-euo', 'pipefail', script_path],\n"
+        "        stdin=subprocess.DEVNULL,\n"
         "        stdout=subprocess.PIPE,\n"
         "        stderr=subprocess.STDOUT,\n"
+        "        close_fds=True,\n"
         "        text=True,\n"
         "        bufsize=1,\n"
         "        encoding='utf-8',\n"
@@ -82,12 +120,67 @@ def render_bootstrap_script(
     hub_dirs: list[str],
     staged_conf_path: str = "/tmp/cdb_rclone.conf",
     conf_only: bool = False,
+    backend: str = "rclone",
+    staged_script_path: str = STAGED_DRIVE_API_SCRIPT,
+    expected_script_sha256: str | None = None,
 ) -> str:
     """Render the VM bootstrap script.
 
-    Expects `rclone.conf` to have been uploaded beforehand via `colab upload`
-    to `staged_conf_path`, so credentials never appear in `colab exec` history.
+    - `backend="rclone"`: expects `rclone.conf` uploaded to `staged_conf_path`, installs `zstd` + `rclone`,
+      and verifies `rclone about`.
+    - `backend="drive-api"`: NEVER installs or runs `rclone` on the VM! Moves uploaded `drive_oauth.json`
+      (`chmod 600` strictly under `/tmp/cdb/`) and `drive_api.py` (`chmod 700`), ensures `zstd` if missing,
+      and verifies Drive access via `python3 /tmp/cdb/drive_api.py about`.
     """
+    if backend not in ("rclone", "drive-api"):
+        raise ValueError(f"Invalid backend {backend!r}; expected 'rclone' or 'drive-api'.")
+
+    if backend == "drive-api":
+        staged_oauth = STAGED_DRIVE_OAUTH_JSON if staged_conf_path == "/tmp/cdb_rclone.conf" else staged_conf_path
+        lines = [
+            "set -euo pipefail",
+            "mkdir -p /tmp/cdb",
+            "chmod 700 /tmp/cdb",
+            f"if [ ! -f {quote_sh(staged_oauth)} ]; then",
+            f"  echo 'Uploaded drive_oauth.json not found at {staged_oauth}' >&2",
+            "  exit 1",
+            "fi",
+            f"mv -f {quote_sh(staged_oauth)} {quote_sh(VM_DRIVE_OAUTH_JSON)}",
+            f"chmod 600 {quote_sh(VM_DRIVE_OAUTH_JSON)}",
+            f"if [ -f {quote_sh(staged_script_path)} ]; then",
+            f"  mv -f {quote_sh(staged_script_path)} {quote_sh(VM_DRIVE_API_SCRIPT)}",
+            f"  chmod 700 {quote_sh(VM_DRIVE_API_SCRIPT)}",
+            "fi",
+            f"if [ ! -f {quote_sh(VM_DRIVE_API_SCRIPT)} ]; then",
+            f"  echo 'drive_api.py not found at {VM_DRIVE_API_SCRIPT}' >&2",
+            "  exit 1",
+            "fi",
+        ]
+        if expected_script_sha256:
+            lines.extend(
+                [
+                    f"_ACTUAL_API_SHA=$(sha256sum {quote_sh(VM_DRIVE_API_SCRIPT)} | awk '{{print $1}}')",
+                    f'if [ "$_ACTUAL_API_SHA" != {quote_sh(expected_script_sha256)} ]; then',
+                    f'  echo "INTEGRITY_ERROR: drive_api.py sha256 mismatch expected={expected_script_sha256} actual=$_ACTUAL_API_SHA" >&2',
+                    "  exit 7",
+                    "fi",
+                ]
+            )
+        if not conf_only:
+            lines.extend(
+                [
+                    "if ! command -v zstd >/dev/null 2>&1; then",
+                    "  apt-get update -qq && apt-get install -y -qq zstd >/dev/null",
+                    "fi",
+                ]
+            )
+        lines.append(f"python3 {quote_sh(VM_DRIVE_API_SCRIPT)} about >/dev/null")
+        if not conf_only:
+            for d in hub_dirs:
+                lines.append(f"python3 {quote_sh(VM_DRIVE_API_SCRIPT)} mkdir {quote_sh(d)} >/dev/null")
+        lines.append('echo "BOOTSTRAP_OK"')
+        return "\n".join(lines) + "\n"
+
     lines = [
         "set -euo pipefail",
         "mkdir -p /root/.config/rclone",
@@ -132,8 +225,66 @@ def render_transfer_script(
     checksum: bool = False,
     dry_run: bool = False,
     exclude: Iterable[str] = (),
+    backend: str = "rclone",
 ) -> str:
-    """Render a push or pull rclone bash script."""
+    """Render a push or pull transfer bash script (`rclone` or pure-Python `drive-api`)."""
+    if backend not in ("rclone", "drive-api"):
+        raise ValueError(f"Invalid backend {backend!r}; expected 'rclone' or 'drive-api'.")
+
+    if backend == "drive-api":
+        is_pull = bool(re.match(r"^[A-Za-z0-9_-]+:", src))
+        # Pull (read-only Drive downloads) scales safely up to 16 workers (CLI default --transfers=8);
+        # uploads (put/sync-copy) stay capped at 4 to avoid Drive write QPS throttling and chunk RAM bloat.
+        workers = max(1, min(int(transfers), 16 if is_pull else 4))
+        chunk_mb = _resolve_drive_api_chunk_mb(drive_chunk_size)
+        if is_pull:
+            cmd_parts = [
+                "python3",
+                VM_DRIVE_API_SCRIPT,
+                "get",
+                src,
+                dest,
+                f"--workers={workers}",
+            ]
+            if op == "sync":
+                cmd_parts.append("--mirror")
+        elif op == "sync":
+            cmd_parts = [
+                "python3",
+                VM_DRIVE_API_SCRIPT,
+                "sync-copy",
+                src,
+                dest,
+                "--mode=mirror",
+                "--max-delete=1000000",
+                f"--workers={workers}",
+                f"--chunk-mb={chunk_mb}",
+            ]
+        else:
+            cmd_parts = [
+                "python3",
+                VM_DRIVE_API_SCRIPT,
+                "put",
+                src,
+                dest,
+                "--into-dir",
+                f"--workers={workers}",
+                f"--chunk-mb={chunk_mb}",
+            ]
+        if checksum:
+            cmd_parts.append("--checksum")
+        if dry_run:
+            cmd_parts.append("--dry-run")
+        for pat in exclude:
+            cmd_parts.extend(["--exclude", pat])
+
+        cmd_str = " ".join(quote_sh(p) for p in cmd_parts)
+        lines = ["set -euo pipefail"]
+        if mkdir_dest:
+            lines.append(f"mkdir -p {quote_sh(dest)}")
+        lines.append(cmd_str)
+        return "\n".join(lines) + "\n"
+
     flags = [
         f"--transfers={transfers}",
         f"--checkers={checkers}",
@@ -188,6 +339,8 @@ def render_background_job_script(
     wrapper = (
         "#!/usr/bin/env bash\n"
         "set +e\n"
+        "trap '' HUP\n"
+        f"exec </dev/null >> {quote_sh(job_dir + '/log')} 2>&1\n"
         f"bash -euo pipefail {quote_sh(job_dir + '/run.sh')}\n"
         "rc=$?\n"
         f"echo \"$rc\" > {quote_sh(job_dir + '/exit_code')}\n"
@@ -216,6 +369,7 @@ def render_background_job_script(
         f"printf '%s' {quote_sh(meta_b64)} | base64 -d > \"$JOB_DIR/meta.json\"",
         'setsid bash "$JOB_DIR/wrapper.sh" </dev/null > "$JOB_DIR/log" 2>&1 &',
         "PGID=$!",
+        'disown "$PGID" 2>/dev/null || true',
         'echo "$PGID" > "$JOB_DIR/pgid"',
         f'echo "JOB_STARTED tag={tag} pgid=$PGID log=$JOB_DIR/log"',
     ]
@@ -236,51 +390,96 @@ def render_watch_start_script(
     max_delete: int = 20,
     min_age: str | None = None,
     bwlimit: str | None = None,
+    backend: str = "rclone",
 ) -> str:
     """Render a process-group-managed background watcher script (B1, B2, P0-3, P0-5).
 
-    - `mode="copy"` (default): append-only `rclone copy`.
-    - `mode="mirror"`: `rclone sync` with `--max-delete=<max_delete>` safety cap,
+    - `mode="copy"` (default): append-only sync (`rclone copy` or `drive_api.py sync-copy --mode=copy`).
+    - `mode="mirror"`: mirror sync with `--max-delete=<max_delete>` safety cap,
       `--min-age=<min_age or '30s'>` (short enough to avoid delaying new ckpt uploads while
-      still skipping actively-written files), and an empty-source guard that skips `sync`
+      still skipping actively-written files), and an empty-source guard that skips sync
       with a warning if `src` contains no non-temporary regular files (preventing an empty
       new-VM directory from wiping remote Drive checkpoints).
-    - Runs `rclone` under `nice -n 10 ionice -c2 -n7` when available (graceful fallback
+    - Runs under `nice -n 10 ionice -c2 -n7` when available (graceful fallback
       with zero side effects) and optional `--bwlimit` to protect the Jupyter control channel.
     """
     if mode not in ("copy", "mirror"):
         raise ValueError(f"Invalid watch mode {mode!r}; expected 'copy' or 'mirror'.")
     if max_delete < 0:
         raise ValueError(f"max_delete must be non-negative, got {max_delete}.")
+    if backend not in ("rclone", "drive-api"):
+        raise ValueError(f"Invalid backend {backend!r}; expected 'rclone' or 'drive-api'.")
 
     default_excludes = ("*.tmp", "*.partial", "*.lock")
     all_excludes = list(default_excludes) + [p for p in exclude if p not in default_excludes]
-
-    rclone_op = "sync" if mode == "mirror" else "copy"
     effective_min_age = min_age if min_age is not None else ("30s" if mode == "mirror" else None)
 
-    rclone_cmd = [
-        "rclone",
-        rclone_op,
-        src,
-        target,
-        f"--transfers={transfers}",
-        f"--checkers={checkers}",
-        f"--drive-chunk-size={drive_chunk_size}",
-        "--retries=5",
-        "--low-level-retries=20",
-        "--fast-list",
-    ]
-    if mode == "mirror":
-        rclone_cmd.append(f"--max-delete={int(max_delete)}")
-    if effective_min_age:
-        rclone_cmd.append(f"--min-age={effective_min_age}")
-    if bwlimit:
-        rclone_cmd.append(f"--bwlimit={bwlimit}")
-    for pat in all_excludes:
-        rclone_cmd.append(f"--exclude={pat}")
+    if backend == "drive-api":
+        workers = max(1, min(int(transfers), 4))
+        chunk_mb = _resolve_drive_api_chunk_mb(drive_chunk_size)
+        sync_cmd = [
+            "python3",
+            VM_DRIVE_API_SCRIPT,
+            "sync-copy",
+            src,
+            target,
+            f"--mode={mode}",
+            f"--workers={workers}",
+            f"--chunk-mb={chunk_mb}",
+        ]
+        if mode == "mirror":
+            sync_cmd.append(f"--max-delete={int(max_delete)}")
+        if effective_min_age:
+            sync_cmd.append(f"--min-age={effective_min_age}")
+        if bwlimit:
+            sync_cmd.append(f"--bwlimit={bwlimit}")
+        for pat in all_excludes:
+            sync_cmd.extend(["--exclude", pat])
+        sync_line = " ".join(quote_sh(p) for p in sync_cmd)
+        runner_fn = "_run_sync"
+    else:
+        rclone_op = "sync" if mode == "mirror" else "copy"
+        rclone_cmd = [
+            "rclone",
+            rclone_op,
+            src,
+            target,
+            f"--transfers={transfers}",
+            f"--checkers={checkers}",
+            f"--drive-chunk-size={drive_chunk_size}",
+            "--retries=5",
+            "--low-level-retries=20",
+            "--fast-list",
+        ]
+        if mode == "mirror":
+            rclone_cmd.append(f"--max-delete={int(max_delete)}")
+        if effective_min_age:
+            rclone_cmd.append(f"--min-age={effective_min_age}")
+        if bwlimit:
+            rclone_cmd.append(f"--bwlimit={bwlimit}")
+        for pat in all_excludes:
+            rclone_cmd.append(f"--exclude={pat}")
+        sync_line = " ".join(quote_sh(p) for p in rclone_cmd)
+        runner_fn = "_run_rclone"
 
-    rclone_line = " ".join(quote_sh(p) for p in rclone_cmd)
+    job_dir = f"/tmp/cdb/jobs/{tag}"
+    sync_exec_block = (
+        f"      if {runner_fn} {sync_line}; then\n"
+        '        if [ -d "$_W_JOB_DIR" ]; then\n'
+        '          date -u +%s > "$_W_JOB_DIR/last_ok"\n'
+        '          echo 0 > "$_W_JOB_DIR/consecutive_failures"\n'
+        "        fi\n"
+        "      else\n"
+        "        _sync_rc=$?\n"
+        "        _fails=1\n"
+        '        if [ -d "$_W_JOB_DIR" ]; then\n'
+        '          _prev=$(cat "$_W_JOB_DIR/consecutive_failures" 2>/dev/null || echo 0)\n'
+        '          _fails=$((_prev + 1))\n'
+        '          echo "$_fails" > "$_W_JOB_DIR/consecutive_failures"\n'
+        "        fi\n"
+        '        printf \'[%s] WARNING: watch sync failed (rc=%s consecutive_failures=%s)\\n\' "$(date -u +%FT%TZ)" "$_sync_rc" "$_fails"\n'
+        "      fi\n"
+    )
     if mode == "mirror":
         sync_body = (
             f"    _FIRST_FILE=$(find {quote_sh(src)} -type f ! -name '*.tmp' ! -name '*.partial' ! -name '*.lock' -print -quit 2>/dev/null || true)\n"
@@ -288,18 +487,19 @@ def render_watch_start_script(
             f"      printf '[%s] WARNING: skipping mirror sync because source dir %s has no non-temporary files (protecting remote %s)\\n' \"$(date -u +%FT%TZ)\" {quote_sh(src)} {quote_sh(target)}\n"
             "    else\n"
             f"      printf '[%s] syncing (%s) %s -> %s\\n' \"$(date -u +%FT%TZ)\" {quote_sh(mode)} {quote_sh(src)} {quote_sh(target)}\n"
-            f"      _run_rclone {rclone_line} || true\n"
+            f"{sync_exec_block}"
             "    fi\n"
         )
     else:
         sync_body = (
             f"    printf '[%s] syncing (%s) %s -> %s\\n' \"$(date -u +%FT%TZ)\" {quote_sh(mode)} {quote_sh(src)} {quote_sh(target)}\n"
-            f"    _run_rclone {rclone_line} || true\n"
+            f"{sync_exec_block}"
         )
 
     inner_script = (
         "set -uo pipefail\n"
-        "_run_rclone() {\n"
+        f"_W_JOB_DIR={quote_sh(job_dir)}\n"
+        f"{runner_fn}() {{\n"
         "  local prefix=()\n"
         "  if command -v nice >/dev/null 2>&1; then\n"
         "    prefix+=(nice -n 10)\n"
@@ -326,6 +526,7 @@ def render_watch_start_script(
         "interval": interval,
         "tag": tag,
         "mode": mode,
+        "backend": backend,
     }
     if mode == "mirror":
         meta["max_delete"] = int(max_delete)
@@ -433,7 +634,7 @@ def render_job_signal_script(*, tag: str, sig: str) -> str:
 def render_job_inspect_python(*, tag: str | None = None, only_kind: str | None = None) -> str:
     """Python snippet for `colab_exec_json` that inspects `/tmp/cdb/jobs`."""
     return (
-        "import json, os, pathlib\n"
+        "import json, os, pathlib, time\n"
         "root = pathlib.Path('/tmp/cdb/jobs')\n"
         f"target_tag = {tag!r}\n"
         f"only_kind = {only_kind!r}\n"
@@ -480,6 +681,20 @@ def render_job_inspect_python(*, tag: str | None = None, only_kind: str | None =
         "            meta = json.loads((d / 'meta.json').read_text(encoding='utf-8'))\n"
         "        except Exception:\n"
         "            meta = {}\n"
+        "    last_ok_epoch = None\n"
+        "    last_ok_age_s = None\n"
+        "    if (d / 'last_ok').is_file():\n"
+        "        try:\n"
+        "            last_ok_epoch = int((d / 'last_ok').read_text(encoding='utf-8').strip())\n"
+        "            last_ok_age_s = max(0, int(time.time()) - last_ok_epoch)\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    consecutive_failures = 0\n"
+        "    if (d / 'consecutive_failures').is_file():\n"
+        "        try:\n"
+        "            consecutive_failures = int((d / 'consecutive_failures').read_text(encoding='utf-8').strip())\n"
+        "        except Exception:\n"
+        "            consecutive_failures = 0\n"
         "    return {\n"
         "        'tag': d.name,\n"
         "        'kind': kind,\n"
@@ -489,6 +704,9 @@ def render_job_inspect_python(*, tag: str | None = None, only_kind: str | None =
         "        'exit_code': exit_code,\n"
         "        'log': str(d / 'log'),\n"
         "        'log_tail': log_tail,\n"
+        "        'last_ok_epoch': last_ok_epoch,\n"
+        "        'last_ok_age_s': last_ok_age_s,\n"
+        "        'consecutive_failures': consecutive_failures,\n"
         "        'meta': meta,\n"
         "    }\n"
         "if target_tag is not None:\n"
@@ -521,8 +739,12 @@ def render_pack_script(
     stream: bool = False,
     drive_chunk_size: str = "128M",
     tool_version: str = __version__,
+    backend: str = "rclone",
 ) -> str:
     """Render an atomic, checksummed pack script (B1, B4)."""
+    if backend not in ("rclone", "drive-api"):
+        raise ValueError(f"Invalid backend {backend!r}; expected 'rclone' or 'drive-api'.")
+
     src_clean = src.rstrip("/") or "/"
     parent_dir = posixpath.dirname(src_clean) or "/"
     base_name = posixpath.basename(src_clean)
@@ -549,30 +771,56 @@ def render_pack_script(
     meta_final = f"{snap_dir}/meta.json"
     req_final = f"{snap_dir}/requirements.txt"
 
-    if stream:
-        upload_section = "\n".join(
-            [
-                f"tar {exclude_args} -C {quote_sh(parent_dir)} -cf - {quote_sh(base_name)} \\",
-                f"  | zstd -T0 -{int(zstd_level)} -q \\",
-                f"  | rclone rcat {quote_sh(archive_partial)}",
-                f"rclone moveto {quote_sh(archive_partial)} {quote_sh(archive_final)} --retries=5 --low-level-retries=20",
-                'ARCHIVE_SHA256=""',
-                f"ARCHIVE_BYTES=$(rclone size {quote_sh(archive_final)} --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get(\"bytes\", 0))' || echo 0)",
-            ]
-        )
-    else:
+    if backend == "drive-api":
+        chunk_mb = _resolve_drive_api_chunk_mb(drive_chunk_size)
+        api = f"python3 {quote_sh(VM_DRIVE_API_SCRIPT)}"
+        mkdir_cmd = f"{api} mkdir {quote_sh(snap_dir)} >/dev/null"
         upload_section = "\n".join(
             [
                 f"tar {exclude_args} -C {quote_sh(parent_dir)} -cf - {quote_sh(base_name)} \\",
                 f'  | zstd -T0 -{int(zstd_level)} -q -o "$TMP_DIR/archive.tar.zst"',
                 'ARCHIVE_SHA256=$(sha256sum "$TMP_DIR/archive.tar.zst" | awk \'{print $1}\')',
                 'ARCHIVE_BYTES=$(stat -c%s "$TMP_DIR/archive.tar.zst")',
-                f'rclone copyto "$TMP_DIR/archive.tar.zst" {quote_sh(archive_partial)} '
-                f"--drive-chunk-size={quote_sh(drive_chunk_size)} --retries=5 --low-level-retries=20 "
-                "--stats=15s --stats-one-line",
-                f"rclone moveto {quote_sh(archive_partial)} {quote_sh(archive_final)} --retries=5 --low-level-retries=20",
+                f'{api} put "$TMP_DIR/archive.tar.zst" {quote_sh(archive_partial)} --file-to-file --chunk-mb={chunk_mb} >/dev/null',
+                f"{api} mv {quote_sh(archive_partial)} {quote_sh(archive_final)} >/dev/null",
             ]
         )
+        req_upload_cmd = f'  {api} put "$TMP_DIR/requirements.txt" {quote_sh(req_final)} --file-to-file >/dev/null'
+        meta_upload_cmds = [
+            f'{api} put "$TMP_DIR/meta.json" {quote_sh(meta_partial)} --file-to-file >/dev/null',
+            f"{api} mv {quote_sh(meta_partial)} {quote_sh(meta_final)} >/dev/null",
+        ]
+    else:
+        mkdir_cmd = f"rclone mkdir {quote_sh(snap_dir)}"
+        if stream:
+            upload_section = "\n".join(
+                [
+                    f"tar {exclude_args} -C {quote_sh(parent_dir)} -cf - {quote_sh(base_name)} \\",
+                    f"  | zstd -T0 -{int(zstd_level)} -q \\",
+                    f"  | rclone rcat {quote_sh(archive_partial)}",
+                    f"rclone moveto {quote_sh(archive_partial)} {quote_sh(archive_final)} --retries=5 --low-level-retries=20",
+                    'ARCHIVE_SHA256=""',
+                    f"ARCHIVE_BYTES=$(rclone size {quote_sh(archive_final)} --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get(\"bytes\", 0))' || echo 0)",
+                ]
+            )
+        else:
+            upload_section = "\n".join(
+                [
+                    f"tar {exclude_args} -C {quote_sh(parent_dir)} -cf - {quote_sh(base_name)} \\",
+                    f'  | zstd -T0 -{int(zstd_level)} -q -o "$TMP_DIR/archive.tar.zst"',
+                    'ARCHIVE_SHA256=$(sha256sum "$TMP_DIR/archive.tar.zst" | awk \'{print $1}\')',
+                    'ARCHIVE_BYTES=$(stat -c%s "$TMP_DIR/archive.tar.zst")',
+                    f'rclone copyto "$TMP_DIR/archive.tar.zst" {quote_sh(archive_partial)} '
+                    f"--drive-chunk-size={quote_sh(drive_chunk_size)} --retries=5 --low-level-retries=20 "
+                    "--stats=15s --stats-one-line",
+                    f"rclone moveto {quote_sh(archive_partial)} {quote_sh(archive_final)} --retries=5 --low-level-retries=20",
+                ]
+            )
+        req_upload_cmd = f'  rclone copyto "$TMP_DIR/requirements.txt" {quote_sh(req_final)} --retries=5 --low-level-retries=20'
+        meta_upload_cmds = [
+            f'rclone copyto "$TMP_DIR/meta.json" {quote_sh(meta_partial)} --retries=5 --low-level-retries=20',
+            f"rclone moveto {quote_sh(meta_partial)} {quote_sh(meta_final)} --retries=5 --low-level-retries=20",
+        ]
 
     py_build_meta = (
         "import base64, json, sys; "
@@ -602,14 +850,13 @@ def render_pack_script(
         f"if [ -x {quote_sh(src_clean + '/bin/pip')} ]; then",
         f"  {quote_sh(src_clean + '/bin/pip')} freeze > \"$TMP_DIR/requirements.txt\" || true",
         "fi",
-        f"rclone mkdir {quote_sh(snap_dir)}",
+        mkdir_cmd,
         upload_section,
         'if [ -f "$TMP_DIR/requirements.txt" ]; then',
-        f'  rclone copyto "$TMP_DIR/requirements.txt" {quote_sh(req_final)} --retries=5 --low-level-retries=20',
+        req_upload_cmd,
         "fi",
         f'python3 -c {quote_sh(py_build_meta)} {quote_sh(base_meta_b64)} "$ARCHIVE_SHA256" "$ARCHIVE_BYTES" "$PY_VER" "$CUDA_VER" "$TMP_DIR/meta.json"',
-        f'rclone copyto "$TMP_DIR/meta.json" {quote_sh(meta_partial)} --retries=5 --low-level-retries=20',
-        f"rclone moveto {quote_sh(meta_partial)} {quote_sh(meta_final)} --retries=5 --low-level-retries=20",
+        *meta_upload_cmds,
         f'printf "PACK_OK: %s\\n" {quote_sh(snap_dir)}',
     ]
     return "\n".join(lines) + "\n"
@@ -622,13 +869,30 @@ def render_unpack_script(
     verify: bool = True,
     stream: bool = False,
     force: bool = False,
+    backend: str = "rclone",
 ) -> str:
     """Render a staging + checksum-verified unpack script (B4)."""
+    if backend not in ("rclone", "drive-api"):
+        raise ValueError(f"Invalid backend {backend!r}; expected 'rclone' or 'drive-api'.")
+
     archive_remote = f"{snap_dir}/archive.tar.zst"
     meta_remote = f"{snap_dir}/meta.json"
     dest_override = quote_sh(dest) if dest else '""'
     do_verify = "1" if (verify and not stream) else "0"
     do_force = "1" if force else "0"
+
+    if backend == "drive-api":
+        api = f"python3 {quote_sh(VM_DRIVE_API_SCRIPT)}"
+        meta_cat_cmd = f'{api} cat {quote_sh(meta_remote)}'
+        archive_dl_cmd = f'{api} get {quote_sh(archive_remote)} "$STAGING_DIR/archive.tar.zst" --file-to-file >/dev/null'
+        archive_cat_cmd = f'{api} cat {quote_sh(archive_remote)}'
+    else:
+        meta_cat_cmd = f"rclone cat {quote_sh(meta_remote)}"
+        archive_dl_cmd = (
+            f'rclone copyto {quote_sh(archive_remote)} "$STAGING_DIR/archive.tar.zst" '
+            "--retries=5 --low-level-retries=20 --multi-thread-streams=4"
+        )
+        archive_cat_cmd = f"rclone cat {quote_sh(archive_remote)}"
 
     py_parse_meta = (
         "import json, platform, sys; "
@@ -662,7 +926,7 @@ def render_unpack_script(
 
     lines = [
         "set -euo pipefail",
-        f'META_JSON=$(rclone cat {quote_sh(meta_remote)} 2>/dev/null || echo "{{}}")',
+        f'META_JSON=$({meta_cat_cmd} 2>/dev/null || echo "{{}}")',
         f'mapfile -t _META_LINES < <(python3 -c {quote_sh(py_parse_meta)} "$META_JSON")',
         'META_PARENT="${_META_LINES[0]:-/content}"',
         'BASE_NAME="${_META_LINES[1]:-}"',
@@ -691,7 +955,7 @@ def render_unpack_script(
         'ACTUAL_SHA=""',
         'SHA_VERIFIED="0"',
         f'if [ "{do_verify}" = "1" ]; then',
-        f'  rclone copyto {quote_sh(archive_remote)} "$STAGING_DIR/archive.tar.zst" --retries=5 --low-level-retries=20 --multi-thread-streams=4',
+        f"  {archive_dl_cmd}",
         '  ACTUAL_SHA=$(sha256sum "$STAGING_DIR/archive.tar.zst" | awk \'{print $1}\')',
         '  if [ -n "$EXPECTED_SHA" ]; then',
         '    if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then',
@@ -702,7 +966,7 @@ def render_unpack_script(
         "  fi",
         '  zstd -d -T0 -q -c "$STAGING_DIR/archive.tar.zst" | tar -C "$STAGING_DIR/extract" -xf -',
         "else",
-        f'  rclone cat {quote_sh(archive_remote)} | zstd -d -T0 -q | tar -C "$STAGING_DIR/extract" -xf -',
+        f'  {archive_cat_cmd} | zstd -d -T0 -q | tar -C "$STAGING_DIR/extract" -xf -',
         "fi",
         'TARGET_PATH="$TARGET_PARENT"',
         'if [ -n "$BASE_NAME" ] && [ -e "$STAGING_DIR/extract/$BASE_NAME" ]; then',

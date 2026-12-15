@@ -385,3 +385,32 @@ def test_p0_watch_mirror_empty_dir_guard_skips_sync_and_protects_remote(tmp_path
     assert "sync " in called_args
     assert "--max-delete=20" in called_args
     assert "--min-age=30s" in called_args
+
+
+def test_v02_background_job_wrapper_detaches_stdio_and_passes_bash_n() -> None:
+    """Skill v0.2: watch/background wrappers must detach stdin/stdout/stderr & disown so colab exec never hangs on pipe EOF."""
+    script = render_watch_start_script(
+        tag="mlr-ckpt",
+        src="/content/mlr/ckpt",
+        target="gdrive:colab_hub/ckpt/run-01",
+        interval=180,
+        mode="mirror",
+    )
+    _assert_bash_syntax_ok(script)
+    assert '</dev/null > "$JOB_DIR/log" 2>&1 &' in script
+    assert 'disown "$PGID"' in script
+
+    # Extract base64-encoded wrapper.sh and validate both bash syntax and stdio redirection
+    m = re.search(r"printf '%s' ([A-Za-z0-9+/=']+) \| base64 -d > \"\$JOB_DIR/wrapper\.sh\"", script)
+    assert m is not None, "Expected base64-encoded wrapper.sh"
+    wrapper = base64.b64decode(m.group(1).strip("'")).decode("utf-8")
+    _assert_bash_syntax_ok(wrapper)
+    assert "trap '' HUP" in wrapper
+    assert "exec </dev/null >>" in wrapper
+    assert "2>&1" in wrapper
+
+    # Outer Python wrapper must pass stdin=DEVNULL and close_fds=True
+    py_wrap = wrap_bash_in_python(script)
+    compile(py_wrap, "<wrap_bash_in_python_v02>", "exec")
+    assert "stdin=subprocess.DEVNULL" in py_wrap
+    assert "close_fds=True" in py_wrap

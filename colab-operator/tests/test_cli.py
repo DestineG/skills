@@ -237,3 +237,54 @@ def test_cli_acquire_passes_unlock_option_and_json_output(monkeypatch: pytest.Mo
     assert payload["ok"] is True
     assert payload["data"]["gpu"] == "A100"
     assert captured["unlock"] == "A100=45m,L4=90m"
+
+
+def test_cli_job_wait_forwards_keepalive_and_disconnect_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`job wait --keepalive --disconnect-threshold --json` forwards parsed values cleanly."""
+    captured: dict[str, Any] = {}
+
+    def fake_job_wait(**kw: Any) -> dict[str, Any]:
+        captured.update(kw)
+        return {
+            "job": kw["job"],
+            "session": kw["session"],
+            "state": "exited",
+            "exit_code": 0,
+            "waited_s": 12.0,
+            "keepalive_pings": 2,
+        }
+
+    monkeypatch.setattr(cli, "job_wait", fake_job_wait)
+    result = runner.invoke(
+        cli.app,
+        [
+            "job",
+            "wait",
+            "-s",
+            "mlr-a1",
+            "--job",
+            "train",
+            "--poll",
+            "300s",
+            "--keepalive",
+            "45s",
+            "--disconnect-threshold",
+            "2",
+            "--json",
+        ],
+    )
+    assert result.exit_code == ExitCode.OK
+    payload = json.loads(result.stdout.strip())
+    assert payload["ok"] is True
+    assert captured["poll_s"] == 300.0
+    assert captured["keepalive_s"] == 45.0
+    assert captured["disconnect_threshold"] == 2
+
+
+def test_skill_docs_enforce_long_task_runner_rule() -> None:
+    """Both colab-operator and colab-ml-runner SKILL.md document the >10min colab-ml-runner rule."""
+    op_skill = (Path(__file__).parent.parent / "SKILL.md").read_text(encoding="utf-8")
+    assert "超过 10 分钟" in op_skill
+    assert "colab-ml-runner" in op_skill
+    assert "--keepalive" in op_skill
+    assert "--disconnect-threshold" in op_skill

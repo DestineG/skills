@@ -1,0 +1,6 @@
+interface:
+  display_name: "Web of Science 检索"
+  short_description: "通过个人机构登录检索WoS、筛选和分页，并引导安装随附连接器"
+  default_prompt: "使用 $wos-search 帮我检索Web of Science，连接器不可用时先引导我配置。"
+policy:
+  allow_implicit_invocation: true

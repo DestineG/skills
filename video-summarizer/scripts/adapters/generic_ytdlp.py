@@ -5,7 +5,7 @@ from pathlib import Path
 import yt_dlp
 
 from adapters.base import BaseAdapter
-from common import FetchOptions, FetchResult, clean_vtt_or_srt
+from common import FetchOptions, FetchResult, clean_vtt_or_srt, is_bilibili_url
 
 
 class GenericYtDlpAdapter(BaseAdapter):
@@ -14,18 +14,22 @@ class GenericYtDlpAdapter(BaseAdapter):
     def can_handle(self, url: str) -> bool:
         return True
 
-    def _base_ydl_opts(self, opts: FetchOptions) -> dict:
+    def _base_ydl_opts(self, opts: FetchOptions, url: str = "") -> dict:
         ydl_opts: dict = {
             "quiet": True,
             "no_warnings": True,
+            "noprogress": True,
             "noplaylist": True,
         }
         if opts.cookies:
             ydl_opts["cookiefile"] = opts.cookies
         if opts.cookies_from_browser:
             ydl_opts["cookiesfrombrowser"] = (opts.cookies_from_browser,)
-        if opts.proxy:
+        if opts.proxy is not None:
             ydl_opts["proxy"] = opts.proxy
+        elif is_bilibili_url(url):
+            # Explicitly disable env proxy for domestic Bilibili fallback requests.
+            ydl_opts["proxy"] = ""
         return ydl_opts
 
     def fetch(self, url: str, opts: FetchOptions) -> FetchResult:
@@ -35,7 +39,7 @@ class GenericYtDlpAdapter(BaseAdapter):
 
         # 1. Try subtitles if not --force-audio
         if not opts.force_audio:
-            sub_opts = self._base_ydl_opts(opts)
+            sub_opts = self._base_ydl_opts(opts, url)
             sub_opts.update(
                 {
                     "skip_download": True,
@@ -57,6 +61,8 @@ class GenericYtDlpAdapter(BaseAdapter):
                     if cleaned.strip():
                         sub_path = out_dir / "subtitle.txt"
                         sub_path.write_text(cleaned, encoding="utf-8")
+                        for sf in sub_files:
+                            sf.unlink(missing_ok=True)
                         return FetchResult(
                             site=str(info.get("extractor_key") or self.name).lower(),
                             url=url,
@@ -66,16 +72,22 @@ class GenericYtDlpAdapter(BaseAdapter):
                             description=str(info.get("description") or "").strip(),
                             content_type="subtitle",
                             subtitle_path=str(sub_path),
+                            subtitle_source="generic_ytdlp",
                             warnings=warnings,
                         )
             except Exception as exc:
                 warnings.append(f"Generic subtitle probe failed, falling back to audio: {exc}")
 
         # 2. Download audio
-        dl_opts = self._base_ydl_opts(opts)
+        dl_opts = self._base_ydl_opts(opts, url)
+        audio_fmt = (
+            "worstaudio[abr>=24]/worstaudio/bestaudio/best"
+            if opts.compress_audio
+            else "worstaudio[ext=m4a]/bestaudio[ext=m4a]/worstaudio/bestaudio/best"
+        )
         dl_opts.update(
             {
-                "format": "worstaudio[ext=m4a]/bestaudio[ext=m4a]/bestaudio/best",
+                "format": audio_fmt,
                 "outtmpl": str(out_dir / "audio.%(ext)s"),
             }
         )
@@ -90,6 +102,7 @@ class GenericYtDlpAdapter(BaseAdapter):
                 raise RuntimeError("yt-dlp finished but no media file was created")
             audio_path = matches[0]
 
+        raw_size = audio_path.stat().st_size
         return FetchResult(
             site=str(info.get("extractor_key") or self.name).lower(),
             url=url,
@@ -99,6 +112,7 @@ class GenericYtDlpAdapter(BaseAdapter):
             description=str(info.get("description") or "").strip(),
             content_type="audio",
             audio_path=str(audio_path),
-            audio_size_bytes=audio_path.stat().st_size,
+            audio_size_bytes=raw_size,
+            audio_original_size_bytes=raw_size,
             warnings=warnings,
         )

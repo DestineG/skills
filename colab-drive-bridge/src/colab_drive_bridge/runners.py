@@ -299,13 +299,26 @@ def colab_exec_python(
     *,
     capture: bool = True,
     timeout: int = 1800,
+    local_timeout: int | None = None,
     colab_config: str | None = None,
     stream_to_stderr: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Execute Python code on a Colab session via `colab exec -s <session>` stdin."""
     cmd = [*colab_cmd_prefix(colab_config), "exec", "-s", session, "--timeout", str(timeout)]
-    local_timeout = max(timeout + 60, 120) if timeout else None
-    return run_local(cmd, capture=capture, input_text=code, stream_to_stderr=stream_to_stderr, timeout=local_timeout)
+    if local_timeout is not None:
+        eff_local_timeout: int | None = local_timeout
+    elif timeout:
+        # Short control execs (<=60s) should fail fast rather than inflating to 120s
+        eff_local_timeout = (timeout + 10) if timeout <= 60 else (timeout + 60)
+    else:
+        eff_local_timeout = None
+    return run_local(
+        cmd,
+        capture=capture,
+        input_text=code,
+        stream_to_stderr=stream_to_stderr,
+        timeout=eff_local_timeout,
+    )
 
 
 def colab_exec_bash(
@@ -314,6 +327,7 @@ def colab_exec_bash(
     *,
     capture: bool = True,
     timeout: int = 1800,
+    local_timeout: int | None = None,
     heartbeat_s: int = 20,
     colab_config: str | None = None,
     stream_to_stderr: bool = False,
@@ -330,6 +344,7 @@ def colab_exec_bash(
         py_code,
         capture=capture,
         timeout=timeout,
+        local_timeout=local_timeout,
         colab_config=colab_config,
         stream_to_stderr=stream_to_stderr,
     )

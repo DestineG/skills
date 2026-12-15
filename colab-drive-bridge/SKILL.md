@@ -125,6 +125,7 @@ uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridg
 ```
 
 ## Rules & Safety Guardrails (Exit Code 8)
+- **Remote-first bandwidth rule (local proxy approval required)**: Large external dataset downloads and bulk Drive uploads (`> 100 MB` single or cumulative) MUST run on a Colab VM (`push`/`pull`/`pack`) over Google's internal network by default. Never silently fall back to local `drive upload`/`download` or local data fetching over the user's proxy when Colab is unavailable — always disclose the estimated traffic and ask for explicit user approval first.
 - Any VM path targeting `/content/drive` (FUSE mount) or containing `..` traversal is rejected with exit code `8` (`GUARDRAIL`). Always operate on Colab local SSD (`/content/...`).
 - `drive rm` rejects empty paths, `/`, `<remote>:`, hub root (`colab_hub`), and `..` paths with exit code `8`.
 - `push --sync` and `pull --sync` require `--yes`, otherwise rejected with exit code `8`.
@@ -134,7 +135,7 @@ uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridg
 ## Performance Tip: Dedicated Google Drive `client_id`
 If `bootstrap` warns that your remote has no custom `client_id`, it is sharing rclone's global public API quota pool (slow metadata calls, timeouts, throttled transfers). Configure a free personal Desktop App `client_id` once:
 1. Open [Google Cloud Console](https://console.cloud.google.com/), enable **Google Drive API** (`apis/library/drive.googleapis.com`).
-2. Under **Google Auth Platform → Audience**, choose **External** and add your Gmail to **Test users** (or publish the app to avoid 7-day test token expiry).
+2. Under **Google Auth Platform → Audience**, choose **External** and click **PUBLISH APP** (switch Publishing status from `Testing` to `In production` — no Google verification submission is needed for personal use; this prevents Google's forced **7-day test refresh token expiry**).
 3. Under **Clients → Create Client**, pick **Desktop app** and copy `Client ID` + `Client Secret`.
 4. Update local `rclone.conf`, re-authorize, and verify:
    ```powershell
@@ -142,5 +143,5 @@ If `bootstrap` warns that your remote has no custom `client_id`, it is sharing r
    rclone config reconnect gdrive:
    rclone lsd gdrive:
    ```
-   *(Windows proxy note: if `reconnect` hangs after `Got code` or later fails with `unauthorized_client`, set `$env:HTTP_PROXY` / `$env:HTTPS_PROXY` to your local proxy in PowerShell before running `rclone config reconnect gdrive:` so rclone can reach `oauth2.googleapis.com` to save the new token.)*
+   *(When the browser shows **"Google hasn't verified this app"**, click **Advanced → Go to `<App Name>` (unsafe) → Continue** — this is expected for an unverified personal production Desktop App. Windows proxy note: if `reconnect` hangs after `Got code` or fails with `unauthorized_client`, set `$env:HTTP_PROXY` / `$env:HTTPS_PROXY` to your local proxy in PowerShell before running `rclone config reconnect gdrive:` so rclone can reach `oauth2.googleapis.com` to save the new token.)*
 5. Hot-reload onto any running VM with `colab-drive-bridge bootstrap -s <session> --conf-only`.

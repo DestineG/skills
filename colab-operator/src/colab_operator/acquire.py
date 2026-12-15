@@ -216,6 +216,7 @@ def acquire_session(
     unlock: str | Mapping[str, float | int | str] | None = None,
     status_file: Path | None = None,
     reuse: bool = False,
+    disconnect_threshold: int = 2,
     config: OperatorConfig | None = None,
     run_fn: Callable[..., ColabResult] = run_colab,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -291,6 +292,8 @@ def acquire_session(
     attempts: list[dict[str, Any]] = []
     created_sessions: set[str] = set()
     round_num = 0
+    verify_disconnect_limit = max(1, int(disconnect_threshold))
+    consecutive_verify_disconnects = 0
 
     def _cleanup_created() -> None:
         for sess_name in list(created_sessions):
@@ -337,6 +340,11 @@ def acquire_session(
         while True:
             round_num += 1
             round_last: dict[str, str] = {}
+            if round_num > 1:
+                refreshed_before = _safe_get_usage(config, run_fn)
+                if refreshed_before is not None:
+                    usage_before = refreshed_before
+                    baseline_assignments = refreshed_before.active_assignments
 
             for accel in priority_list:
                 elapsed = clock_fn() - start_ts
@@ -446,8 +454,44 @@ def acquire_session(
                             }
                         )
                         round_last[accel] = "VERIFY_ERROR"
+                        if exc.error_class == ErrorClass.NOT_FOUND:
+                            consecutive_verify_disconnects += 1
+                            print(
+                                f"[acquire] ALERT: session '{session}' lost right after acquire "
+                                f"({consecutive_verify_disconnects}/{verify_disconnect_limit}, 404/401): {exc.message}",
+                                file=err_out,
+                                flush=True,
+                            )
+                            if consecutive_verify_disconnects >= verify_disconnect_limit:
+                                print(
+                                    f"[acquire] FAST-FAIL: {consecutive_verify_disconnects} consecutive session-lost "
+                                    "(404/401) responses during GPU verification; aborting to avoid hammering Colab backend "
+                                    "(check proxy IP / browser CAPTCHA).",
+                                    file=err_out,
+                                    flush=True,
+                                )
+                                _emit_status("disconnect_fast_fail", round_last, None)
+                                raise OperatorError(
+                                    ErrorClass.NOT_FOUND,
+                                    f"Session '{session}' was lost right after acquire "
+                                    f"{consecutive_verify_disconnects} consecutive times (404/401); "
+                                    "aborting acquire (check proxy exit IP or browser CAPTCHA).",
+                                    retryable=False,
+                                    exit_code=ExitCode.NOT_FOUND,
+                                    raw_output=exc.raw_output,
+                                    details={
+                                        "disconnect_fast_fail": True,
+                                        "consecutive_disconnects": consecutive_verify_disconnects,
+                                        "session": session,
+                                        "gpu": accel,
+                                        "attempts": attempts,
+                                    },
+                                ) from exc
+                        else:
+                            consecutive_verify_disconnects = 0
                         _emit_status("acquiring", round_last, None)
                         continue
+                    consecutive_verify_disconnects = 0
 
                     if not verify_gpu_name(accel, nvidia_smi_name):
                         _cleanup_created()
@@ -463,12 +507,25 @@ def acquire_session(
                         _emit_status("acquiring", round_last, None)
                         continue
 
-                # Check CU burn rate cap if requested.
+                # Check CU burn rate cap if requested (concurrent-safe: use delta_rate when other VMs are active).
                 usage_after = _safe_get_usage(config, run_fn)
+                effective_vm_rate: float | None = None
+                if max_rate is not None and usage_after is not None:
+                    if usage_after.active_assignments <= 1:
+                        effective_vm_rate = usage_after.rate_per_hr
+                    elif (
+                        usage_before is not None
+                        and usage_after.active_assignments == usage_before.active_assignments + 1
+                    ):
+                        delta_r = usage_after.rate_per_hr - usage_before.rate_per_hr
+                        if delta_r > 0:
+                            effective_vm_rate = round(delta_r, 4)
+                    # If concurrent VMs changed during wait so delta_rate is unavailable, do NOT falsely
+                    # reject this newly acquired VM based on another VM's summed account rate.
                 if (
                     max_rate is not None
-                    and usage_after is not None
-                    and usage_after.rate_per_hr > max_rate
+                    and effective_vm_rate is not None
+                    and effective_vm_rate > max_rate
                 ):
                     _cleanup_created()
                     attempts.append(
@@ -476,10 +533,11 @@ def acquire_session(
                             "ts": attempt_ts,
                             "gpu": accel,
                             "result": "RATE_EXCEEDED",
-                            "rate_per_hr": usage_after.rate_per_hr,
+                            "rate_per_hr": effective_vm_rate,
+                            "account_rate_per_hr": usage_after.rate_per_hr if usage_after else None,
                         }
                     )
-                    round_last[accel] = f"RATE_EXCEEDED({usage_after.rate_per_hr})"
+                    round_last[accel] = f"RATE_EXCEEDED({effective_vm_rate})"
                     _emit_status("acquiring", round_last, None)
                     continue
 

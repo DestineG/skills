@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from colab_ml_runner.errors import ErrorClass, ExitCode, RunnerError
 
@@ -11,6 +11,20 @@ VALID_GPUS = frozenset({"T4", "L4", "G4", "A100", "H100"})
 ALLOWED_DRIVE_PREFIXES = ("cache/", "runs/", "outputs/", "ckpt/", "snapshots/")
 _SECRET_NAME_RE = re.compile(r"(TOKEN|SECRET|KEY|PASSWORD)", re.IGNORECASE)
 _TASK_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+_URL_USERPASS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^\s/]+)@")
+_URL_USER_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+)@")
+_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)([^\s'\"`,;}\]]+)")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(['\"]?authorization['\"]?\s*[:=]\s*['\"]?(?:(?:bearer|basic|token)\s+)?)([^\s'\"`,;}\]]+)"
+)
+_INLINE_SECRET_EQ_RE = re.compile(
+    r"(\b[A-Za-z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD)[A-Za-z0-9_]*\s*=\s*)(?:'[^']*'|\"[^\"]*\"|[^\s'\"`,;}\]]+)",
+    re.IGNORECASE,
+)
+_JSON_SECRET_KV_RE = re.compile(
+    r"(['\"][A-Za-z0-9_-]*(?:TOKEN|SECRET|KEY|PASSWORD)[A-Za-z0-9_-]*['\"]\s*:\s*['\"])([^'\"]+)(['\"])",
+    re.IGNORECASE,
+)
 
 
 def validate_exp_branch(branch: str) -> None:
@@ -129,17 +143,127 @@ def redact_env(env: Mapping[str, Any]) -> dict[str, str]:
 
 
 def redact_text_secrets(text: str, env: Mapping[str, str] | None = None) -> str:
-    """Replace known secret values and inline KEY=VALUE secrets in text."""
+    """Replace known secret values, proxy URL credentials, Authorization/Bearer tokens, and inline KEY=VALUE secrets."""
+    if not text:
+        return ""
     result = text
     if env:
-        for k, v in env.items():
-            if v and is_secret_key(k):
-                result = result.replace(v, "***")
-    # Also redact inline assignments like HF_TOKEN=abc123
-    result = re.sub(
-        r"(\b[A-Za-z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD)[A-Za-z0-9_]*=)([^\s'\"`]+)",
-        r"\1***",
-        result,
-        flags=re.IGNORECASE,
-    )
+        # Replace longer secret values first so substrings do not leave partial matches
+        secret_vals = sorted(
+            {str(v) for k, v in env.items() if v and is_secret_key(str(k))},
+            key=len,
+            reverse=True,
+        )
+        for val in secret_vals:
+            result = result.replace(val, "***")
+    # Redact proxy / URL credentials (e.g. http://user:pass@host or https://token@host)
+    result = _URL_USERPASS_RE.sub(r"\1***:***@", result)
+    result = _URL_USER_RE.sub(r"\1***@", result)
+    # Redact Bearer tokens and Authorization headers
+    result = _BEARER_RE.sub(r"\1***", result)
+    result = _AUTH_HEADER_RE.sub(r"\1***", result)
+    # Redact inline assignments like HF_TOKEN=abc123 or "api_key": "xyz"
+    result = _INLINE_SECRET_EQ_RE.sub(r"\1***", result)
+    result = _JSON_SECRET_KV_RE.sub(r"\1***\3", result)
     return result
+
+
+def redact_and_truncate_tail(
+    text: str | bytes | None,
+    *,
+    max_bytes: int,
+    max_lines: int | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Redact secrets FIRST, then keep trailing lines and cap UTF-8 byte length to `max_bytes`."""
+    if text is None:
+        return ""
+    raw = text.decode("utf-8", errors="replace") if isinstance(text, bytes) else str(text)
+    if not raw:
+        return ""
+    cleaned = redact_text_secrets(raw, env)
+    if max_lines is not None and max_lines > 0:
+        lines = cleaned.splitlines()
+        if len(lines) > max_lines:
+            cleaned = "\n".join(lines[-max_lines:])
+    if max_bytes <= 0:
+        return ""
+    encoded = cleaned.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return cleaned
+    tail_bytes = encoded[-max_bytes:]
+    idx = 0
+    while idx < len(tail_bytes) and (tail_bytes[idx] & 0xC0) == 0x80:
+        idx += 1
+    return tail_bytes[idx:].decode("utf-8", errors="replace")
+
+
+def redact_argv(
+    argv: Sequence[str],
+    env: Mapping[str, str] | None = None,
+    *,
+    exec_code_max_chars: int = 120,
+) -> list[str]:
+    """Redact sensitive arguments in subprocess argv before logging.
+
+    - `--env-file <path>` -> `--env-file <env-file:redacted>`
+    - `exec -c <code>` / `exec --code <code>` -> redacted & capped to <= 120 chars
+    - Proxy URL credentials, Bearer/Authorization, and TOKEN/SECRET/KEY/PASSWORD values redacted
+    """
+    tokens = [str(a) for a in argv]
+    has_exec = "exec" in tokens
+    out: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "--env-file":
+            out.append(tok)
+            if i + 1 < n:
+                out.append("<env-file:redacted>")
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok.startswith("--env-file="):
+            out.append("--env-file=<env-file:redacted>")
+            i += 1
+            continue
+        if has_exec and tok in ("-c", "--code"):
+            out.append(tok)
+            if i + 1 < n:
+                code_clean = redact_text_secrets(tokens[i + 1], env).replace("\r\n", "\\n").replace("\n", "\\n")
+                if len(code_clean) > exec_code_max_chars:
+                    code_clean = code_clean[: max(0, exec_code_max_chars - 3)] + "..."
+                out.append(code_clean)
+                i += 2
+                continue
+            i += 1
+            continue
+        if has_exec and (tok.startswith("--code=") or tok.startswith("-c=")):
+            prefix, raw_val = tok.split("=", 1)
+            code_clean = redact_text_secrets(raw_val, env).replace("\r\n", "\\n").replace("\n", "\\n")
+            if len(code_clean) > exec_code_max_chars:
+                code_clean = code_clean[: max(0, exec_code_max_chars - 3)] + "..."
+            out.append(f"{prefix}={code_clean}")
+            i += 1
+            continue
+        if tok.startswith("-") and "=" not in tok and is_secret_key(tok):
+            out.append(tok)
+            if i + 1 < n:
+                out.append("***")
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok.startswith("-") and "=" in tok:
+            flag, val = tok.split("=", 1)
+            if is_secret_key(flag):
+                out.append(f"{flag}=***")
+            else:
+                out.append(f"{flag}={redact_text_secrets(val, env)}")
+            i += 1
+            continue
+        out.append(redact_text_secrets(tok, env))
+        i += 1
+    return out

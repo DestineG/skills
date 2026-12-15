@@ -124,7 +124,7 @@ _ERROR_PATTERNS: list[tuple[re.Pattern[str], str, ExitCode, bool]] = [
         False,
     ),
     (
-        re.compile(r"\bGUARDRAIL\s*:", re.IGNORECASE),
+        re.compile(r"\bGUARDRAIL\s*:|\bDUPLICATE_PARENT\b", re.IGNORECASE),
         "GUARDRAIL",
         ExitCode.GUARDRAIL,
         False,
@@ -203,6 +203,36 @@ def _tail_lines(text: str, max_lines: int = _CLASSIFY_TAIL_LINES) -> str:
     return "\n".join(lines[-max_lines:])
 
 
+_DRIVE_API_CLASS_MAP: dict[str, tuple[str, ExitCode, bool]] = {
+    "AUTH": ("AUTH", ExitCode.AUTH, False),
+    "AUTH_EXPIRED": ("AUTH", ExitCode.AUTH, False),
+    "QUOTA": ("UNAVAILABLE", ExitCode.UNAVAILABLE, False),
+    "RATE": ("TRANSIENT", ExitCode.TRANSIENT, True),
+    "NETWORK": ("TRANSIENT", ExitCode.TRANSIENT, True),
+    "NOT_FOUND": ("NOT_FOUND", ExitCode.NOT_FOUND, False),
+    "INTEGRITY": ("INTEGRITY", ExitCode.INTEGRITY, False),
+    "DUPLICATE_PARENT": ("GUARDRAIL", ExitCode.GUARDRAIL, False),
+    "GUARDRAIL": ("GUARDRAIL", ExitCode.GUARDRAIL, False),
+}
+
+
+def _extract_drive_api_error_json(text: str) -> tuple[str, ExitCode, bool] | None:
+    """Parse structured final JSON line emitted by `/tmp/cdb/drive_api.py` on stderr."""
+    for line in reversed(text.splitlines()):
+        s = line.strip()
+        if not (s.startswith("{") and s.endswith("}")):
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("error_class"), str):
+            mapped = _DRIVE_API_CLASS_MAP.get(obj["error_class"].upper())
+            if mapped is not None:
+                return mapped
+    return None
+
+
 def classify_error(
     stderr: str,
     stdout: str = "",
@@ -210,10 +240,14 @@ def classify_error(
 ) -> tuple[str, ExitCode, bool]:
     """Classify subprocess failure into (error_class, ExitCode, retryable).
 
-    Only scans the last ~40 lines of stderr and stdout so earlier rclone
-    progress/stats lines do not pollute classification.
+    Checks structured `drive_api.py` JSON error lines first, then falls back to scanning
+    the last ~40 lines of stderr and stdout so earlier stats lines do not pollute classification.
     """
     combined = f"{_tail_lines(stderr)}\n{_tail_lines(stdout)}"
+    structured = _extract_drive_api_error_json(combined)
+    if structured is not None:
+        return structured
+
     for pattern, err_class, exit_code, retryable in _ERROR_PATTERNS:
         if pattern.search(combined):
             return (err_class, exit_code, retryable)

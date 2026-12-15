@@ -38,6 +38,7 @@ VALID_OUTCOMES = frozenset(
         "preempted",
         "session_rotate",
         "planned_handover",
+        "handed_off",
         "incompatible_gpu",
         "timeout",
     }
@@ -602,6 +603,16 @@ def backfill_telemetry(state_root: Path, *, now: datetime | None = None) -> dict
                     except ValueError:
                         queue_wait_s = None
 
+                is_handoff_out = (
+                    str(st_att.get("settlement_mode") or "") == "handoff_estimated"
+                    or str(st_att.get("end_reason") or "").strip().lower() == "handed_off"
+                    or str(lg_att.get("settlement_mode") or "") == "handoff_estimated"
+                )
+                is_handoff_in = bool(st_att.get("reused_vm_from"))
+                if is_handoff_in:
+                    # Warm-VM reuse has 0 queue wait and un-settled start balance -> never distort queue or billing stats
+                    queue_wait_s = None
+
                 nvidia_smi = st_att.get("nvidia_smi_name")
                 gpu_hours = lg_att.get("wall_hours")
                 if gpu_hours is None and st_att.get("acquired_at") and st_att.get("released_at"):
@@ -614,16 +625,22 @@ def backfill_telemetry(state_root: Path, *, now: datetime | None = None) -> dict
                     except ValueError:
                         gpu_hours = None
 
-                cu_burned = lg_att.get("consumed")
-                if cu_burned is None and st_att.get("cu_before") is not None and st_att.get("cu_after") is not None:
-                    cu_burned = round(max(0.0, float(st_att["cu_before"]) - float(st_att["cu_after"])), 4)
+                if is_handoff_out or is_handoff_in:
+                    cu_burned = None
+                    cu_per_hr = None
+                    settled_flag = False
+                else:
+                    cu_burned = lg_att.get("consumed")
+                    if cu_burned is None and st_att.get("cu_before") is not None and st_att.get("cu_after") is not None:
+                        cu_burned = round(max(0.0, float(st_att["cu_before"]) - float(st_att["cu_after"])), 4)
 
-                cu_per_hr = lg_att.get("actual_cu_per_hr")
-                if cu_per_hr is None and cu_burned is not None and gpu_hours and float(gpu_hours) > 0:
-                    cu_per_hr = round(float(cu_burned) / float(gpu_hours), 4)
+                    cu_per_hr = lg_att.get("actual_cu_per_hr")
+                    if cu_per_hr is None and cu_burned is not None and gpu_hours and float(gpu_hours) > 0:
+                        cu_per_hr = round(float(cu_burned) / float(gpu_hours), 4)
 
-                official_rate = lg_att.get("official_rate_per_hr") or st_att.get("official_rate_per_hr")
-                settled_flag = (att_num in settled_attempts) or (st_att.get("cu_after") is not None)
+                    settled_flag = (att_num in settled_attempts) or (st_att.get("cu_after") is not None)
+
+                official_rate = None if is_handoff_in else (lg_att.get("official_rate_per_hr") or st_att.get("official_rate_per_hr"))
                 contaminated_flag = bool(lg_att.get("contaminated") or (state_data.get("cu") or {}).get("contaminated"))
 
                 raw_outcome = str(st_att.get("end_reason") or "").strip().lower()

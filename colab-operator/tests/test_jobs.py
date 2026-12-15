@@ -52,7 +52,7 @@ def test_launch_job_uploads_secrets_via_colab_upload_and_cleans_local_tmp() -> N
         if args[0] == "upload":
             local_p = args[3]
             uploaded_local_paths.append(local_p)
-            uploaded_contents.append(open(local_p, encoding="utf-8").read())
+            uploaded_contents.append(Path(local_p).read_text(encoding="utf-8"))
             return ColabResult(args, 0, "Uploaded\n", "", 0.1, 1)
         if args[0] == "exec":
             exec_calls.append({"args": list(args), "input_text": kwargs.get("input_text", "")})
@@ -309,7 +309,7 @@ def test_launch_job_env_file_merges_with_env_vars_and_no_secret_leakage(tmp_path
         if args[0] == "upload":
             local_p = args[3]
             uploaded_local_paths.append(local_p)
-            uploaded_contents.append(open(local_p, encoding="utf-8").read())
+            uploaded_contents.append(Path(local_p).read_text(encoding="utf-8"))
             return ColabResult(args, 0, "Uploaded\n", "", 0.1, 1)
         if args[0] == "exec":
             exec_calls.append({"args": list(args), "input_text": kwargs.get("input_text", "")})
@@ -347,3 +347,240 @@ def test_launch_job_env_file_merges_with_env_vars_and_no_secret_leakage(tmp_path
     assert secret_val not in " ".join(exec_calls[0]["args"])
     assert secret_val not in exec_calls[0]["input_text"]
     assert "0o600" in exec_calls[0]["input_text"]
+
+
+def test_job_wait_sends_keepalive_pings_during_long_poll_intervals() -> None:
+    """Long --poll intervals (300s) emit lightweight 60s keepalive pings between progress polls."""
+    now = [0.0]
+    progress_times: list[float] = []
+    keepalive_times: list[float] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> ColabResult:
+        code = kwargs.get("input_text", "")
+        if "COLAB_OP_KEEPALIVE::OK" in code:
+            keepalive_times.append(now[0])
+            return ColabResult(args, 0, "COLAB_OP_KEEPALIVE::OK\n", "", 0.05, 1)
+        progress_times.append(now[0])
+        done = len(progress_times) >= 2
+        payload = {
+            "job": "long-job",
+            "session": "mlr-ka-a1",
+            "state": "exited" if done else "running",
+            "exit_code": 0 if done else None,
+            "lost": False,
+            "heartbeat_age_s": 2.0,
+            "log_tail": "done\n" if done else "working\n",
+            "gpu": {"util": 82.0, "mem_used": 12000.0},
+        }
+        return ColabResult(args, 0, f"COLAB_OP_JOB_PROGRESS::{json.dumps(payload)}\n", "", 0.1, 1)
+
+    res = job_wait(
+        "mlr-ka-a1",
+        "long-job",
+        poll_s=300.0,
+        keepalive_s=60.0,
+        report_every_s=900.0,
+        run_fn=fake_run,
+        sleep_fn=lambda s: now.__setitem__(0, now[0] + s),
+        clock_fn=lambda: now[0],
+        stderr_stream=io.StringIO(),
+    )
+    assert res["state"] == "exited"
+    assert res["exit_code"] == 0
+    assert res["keepalive_pings"] == 4
+    assert keepalive_times == [60.0, 120.0, 180.0, 240.0]
+    assert progress_times == [0.0, 300.0]
+
+
+def test_job_wait_keepalive_detects_disconnect_early_and_fast_fails_on_2x_404_401() -> None:
+    """Keepalive 404/401 breaks out of 300s poll sleep early and fast-fails on 2nd consecutive 404/401."""
+    now = [0.0]
+    err_buf = io.StringIO()
+    events: list[tuple[float, str]] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> ColabResult:
+        code = kwargs.get("input_text", "")
+        if "COLAB_OP_KEEPALIVE::OK" in code:
+            events.append((now[0], "keepalive"))
+            raise OperatorError(
+                ErrorClass.NOT_FOUND,
+                "[colab] Session 'mlr-drop-a1' appears to be lost (404/401). Cleaning up.",
+                exit_code=ExitCode.NOT_FOUND,
+            )
+        events.append((now[0], "progress"))
+        if len(events) == 1:
+            payload = {
+                "job": "train",
+                "session": "mlr-drop-a1",
+                "state": "running",
+                "exit_code": None,
+                "lost": False,
+                "heartbeat_age_s": 1.0,
+                "log_tail": "running\n",
+                "gpu": None,
+            }
+            return ColabResult(args, 0, f"COLAB_OP_JOB_PROGRESS::{json.dumps(payload)}\n", "", 0.1, 1)
+        raise OperatorError(
+            ErrorClass.NOT_FOUND,
+            "[colab] Session 'mlr-drop-a1' appears to be lost (404/401). Cleaning up.",
+            exit_code=ExitCode.NOT_FOUND,
+        )
+
+    with pytest.raises(OperatorError) as exc_info:
+        job_wait(
+            "mlr-drop-a1",
+            "train",
+            poll_s=300.0,
+            keepalive_s=60.0,
+            disconnect_threshold=2,
+            run_fn=fake_run,
+            sleep_fn=lambda s: now.__setitem__(0, now[0] + s),
+            clock_fn=lambda: now[0],
+            stderr_stream=err_buf,
+        )
+
+    assert exc_info.value.error_class == ErrorClass.NOT_FOUND
+    assert exc_info.value.exit_code == ExitCode.NOT_FOUND
+    assert exc_info.value.details["disconnect_fast_fail"] is True
+    assert exc_info.value.details["consecutive_disconnects"] == 2
+    # Detected at t=60s via keepalive, confirmed 5s later at t=65s (NOT spinning until t=300s!).
+    assert events == [(0.0, "progress"), (60.0, "keepalive"), (65.0, "progress")]
+    assert now[0] == 65.0
+    stderr_text = err_buf.getvalue()
+    assert "ALERT" in stderr_text
+    assert "FAST-FAIL" in stderr_text
+
+
+def test_job_wait_single_404_glitch_recovers_and_2x_auth_fast_fails() -> None:
+    """Single 404 recovers cleanly on confirmation probe; 2x consecutive AUTH (401) fast-fails."""
+    # 1. Single 404 glitch -> confirmed alive 5s later -> completes cleanly.
+    now = [0.0]
+    calls = 0
+
+    def fake_glitch(args: list[str], **kwargs: Any) -> ColabResult:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OperatorError(ErrorClass.NOT_FOUND, "transient 404 glitch", exit_code=ExitCode.NOT_FOUND)
+        payload = {
+            "job": "train",
+            "session": "mlr-glitch-a1",
+            "state": "exited",
+            "exit_code": 0,
+            "lost": False,
+            "heartbeat_age_s": 0.5,
+            "log_tail": "ok\n",
+            "gpu": None,
+        }
+        return ColabResult(args, 0, f"COLAB_OP_JOB_PROGRESS::{json.dumps(payload)}\n", "", 0.1, 1)
+
+    res = job_wait(
+        "mlr-glitch-a1",
+        "train",
+        poll_s=60.0,
+        disconnect_threshold=2,
+        run_fn=fake_glitch,
+        sleep_fn=lambda s: now.__setitem__(0, now[0] + s),
+        clock_fn=lambda: now[0],
+        stderr_stream=io.StringIO(),
+    )
+    assert res["state"] == "exited"
+    assert res["exit_code"] == 0
+    assert calls == 2
+    assert now[0] == 5.0
+
+    # 2. Two consecutive AUTH (401) errors -> immediate fast-fail with exit code 3.
+    auth_calls = 0
+    now2 = [0.0]
+
+    def fake_auth(args: list[str], **kwargs: Any) -> ColabResult:
+        nonlocal auth_calls
+        auth_calls += 1
+        raise OperatorError(ErrorClass.AUTH, "HTTP 401 Unauthorized", exit_code=ExitCode.AUTH)
+
+    with pytest.raises(OperatorError) as exc_auth:
+        job_wait(
+            "mlr-auth-a1",
+            "train",
+            poll_s=300.0,
+            disconnect_threshold=2,
+            run_fn=fake_auth,
+            sleep_fn=lambda s: now2.__setitem__(0, now2[0] + s),
+            clock_fn=lambda: now2[0],
+            stderr_stream=io.StringIO(),
+        )
+    assert exc_auth.value.error_class == ErrorClass.AUTH
+    assert exc_auth.value.exit_code == ExitCode.AUTH
+    assert exc_auth.value.details["disconnect_fast_fail"] is True
+    assert exc_auth.value.details["consecutive_disconnects"] == 2
+    assert auth_calls == 2
+    assert now2[0] == 5.0
+
+
+def test_job_progress_zero_rpc_telemetry_script_and_progress_file(tmp_path: Path) -> None:
+    """Line 2: render_run_script exports MLR_PROGRESS_FILE; job_progress inspects log_bytes, progress.json, RAM & proc tree."""
+    script = render_run_script(
+        job_dir="/content/mlr/jobs/eval-a1",
+        cmd="python eval.py",
+        cwd="/content/mlr/code",
+    )
+    assert 'export MLR_PROGRESS_FILE="$JOB_DIR/progress.json"' in script
+
+    # Launch script cleans stale progress.json before start
+    captured_launch: list[str] = []
+
+    def fake_launch(args: list[str], **kwargs: Any) -> ColabResult:
+        captured_launch.append(kwargs.get("input_text", ""))
+        payload = {"job": "eval-a1", "session": "s1", "pid": 100, "pgid": 100, "log": "/tmp/l", "job_dir": "/tmp"}
+        return ColabResult(args, 0, f"COLAB_OP_JOB_LAUNCH::{json.dumps(payload)}\n", "", 0.1, 1)
+
+    launch_job("s1", "eval-a1", "python eval.py", run_fn=fake_launch)
+    assert '"progress.json"' in captured_launch[0]
+
+    # Execute the actual rendered py_inspect script locally against a synthetic job_dir
+    job_dir = tmp_path / "eval-a1"
+    job_dir.mkdir()
+    (job_dir / "log").write_bytes(b"line1\nline2\n")
+    (job_dir / "heartbeat").write_text("", encoding="utf-8")
+    (job_dir / "exit_code").write_text("0\n", encoding="utf-8")
+    (job_dir / "progress.json").write_text(
+        json.dumps({"phase": "eval.protoB", "done": 128, "total": 2552}), encoding="utf-8"
+    )
+
+    rendered_scripts: list[str] = []
+
+    def exec_rendered_locally(args: list[str], **kwargs: Any) -> ColabResult:
+        code = kwargs["input_text"]
+        rendered_scripts.append(code)
+        # Compile & execute the rendered inspect snippet in an isolated namespace capturing stdout
+        buf = io.StringIO()
+        import contextlib
+
+        ns: dict[str, Any] = {}
+        with contextlib.redirect_stdout(buf):
+            exec(compile(code, "<job_progress>", "exec"), ns, ns)
+        return ColabResult(args, 0, buf.getvalue(), "", 0.05, 1)
+
+    res = job_progress("s1", "eval-a1", base_dir=str(tmp_path), run_fn=exec_rendered_locally)
+    assert res["state"] == "exited"
+    assert res["exit_code"] == 0
+    assert res["log_bytes"] == len("line1\nline2\n".encode("utf-8"))
+    assert res["log_mtime_age_s"] is not None and res["log_mtime_age_s"] >= 0.0
+    assert res["progress"] == {"phase": "eval.protoB", "done": 128, "total": 2552}
+    assert res["progress_mtime_age_s"] is not None and res["progress_mtime_age_s"] >= 0.0
+    assert isinstance(res["sample_mono_s"], float)
+    assert "pg_cpu_s" in res and "pg_rss_mb" in res and "host_ram" in res
+
+    # Verify missing job dir also emits the uniform telemetry keys
+    res_missing = job_progress("s1", "missing-job", base_dir=str(tmp_path), run_fn=exec_rendered_locally)
+    assert res_missing["state"] == "missing"
+    assert res_missing["log_bytes"] == 0
+    assert res_missing["progress"] is None
+    assert isinstance(res_missing["sample_mono_s"], float)
+
+    # Verify the rendered helper collects full descendant tree (including start_new_session child)
+    assert "_collect_host_ram" in rendered_scripts[0]
+    assert "_collect_proc_tree_metrics" in rendered_scripts[0]
+    assert "shm_used_mb" in rendered_scripts[0]
+    assert "tree_pgrps" in rendered_scripts[0]
+

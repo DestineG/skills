@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,9 +13,47 @@ from typing import Any
 import jsonschema
 
 from colab_ml_runner.errors import ErrorClass, ExitCode, RunnerError
-from colab_ml_runner.guards import is_secret_key, validate_gpu_priority, validate_task_name, validate_vm_path
+from colab_ml_runner.failure_policy import (
+    DEFAULT_FAST_FAIL_WINDOW_S,
+    DEFAULT_RETRY_POLICY,
+    RETRY_POLICIES,
+)
+from colab_ml_runner.guards import (
+    is_secret_key,
+    validate_drive_path,
+    validate_gpu_priority,
+    validate_task_name,
+    validate_vm_path,
+)
+from colab_ml_runner.health import (
+    DEFAULT_GPU_IDLE_WARN_MIN,
+    DEFAULT_RAM_WARN_PCT,
+    DEFAULT_STALL_ACTION,
+    DEFAULT_STALL_GRACE_MIN,
+    DEFAULT_STALL_TIMEOUT_MIN,
+    DEFAULT_STALL_WARN_MIN,
+    STALL_ACTIONS,
+)
+from colab_ml_runner.handoff import (
+    DEFAULT_HANDOFF_TIMEOUT_MIN,
+    DEFAULT_ON_DONE,
+    HANDOFF_POLICIES,
+    MAX_HANDOFF_TIMEOUT_MIN,
+)
+from colab_ml_runner.hot_patch import (
+    DEFAULT_HOLD_MIN_PROVISION_S,
+    DEFAULT_HOLD_TIMEOUT_MIN,
+    DEFAULT_ON_STEP_FAIL,
+    HOLD_POLICIES,
+    MAX_HOLD_TIMEOUT_MIN,
+)
 
 SCHEMAS_DIR = Path(__file__).resolve().parents[2] / "schemas"
+
+DEFAULT_MAX_PARALLEL_INPUTS = 3
+MAX_PARALLEL_INPUTS_LIMIT = 8
+DEFAULT_PULL_WORKERS = 8
+MAX_PULL_WORKERS_LIMIT = 16
 
 
 def load_schema(name: str) -> dict[str, Any]:
@@ -170,6 +209,14 @@ class StepSpec:
     stop_grace_s: int | None = None
     gpu_profile: str | None = None
     switch_policy: str = "reuse-if-compatible"
+    code_paths: tuple[str, ...] = ()
+    ckpt_glob: str | None = None
+    stall_action: str | None = None
+    stall_timeout_min: float | None = None
+    stall_warn_min: float | None = None
+    gpu_idle_warn_min: float | None = None
+    stall_grace_min: float | None = None
+    ram_warn_pct: float | None = None
 
     @property
     def is_benchmark(self) -> bool:
@@ -202,7 +249,66 @@ class StepSpec:
             d["stop_grace_s"] = self.stop_grace_s
         if self.gpu_profile is not None:
             d["gpu_profile"] = self.gpu_profile
+        if self.code_paths:
+            d["code_paths"] = list(self.code_paths)
+        if self.ckpt_glob is not None:
+            d["ckpt_glob"] = self.ckpt_glob
+        if self.stall_action is not None:
+            d["stall_action"] = self.stall_action
+        if self.stall_timeout_min is not None:
+            d["stall_timeout_min"] = self.stall_timeout_min
+        if self.stall_warn_min is not None:
+            d["stall_warn_min"] = self.stall_warn_min
+        if self.gpu_idle_warn_min is not None:
+            d["gpu_idle_warn_min"] = self.gpu_idle_warn_min
+        if self.stall_grace_min is not None:
+            d["stall_grace_min"] = self.stall_grace_min
+        if self.ram_warn_pct is not None:
+            d["ram_warn_pct"] = self.ram_warn_pct
         return d
+
+
+@dataclass(frozen=True)
+class SmokeSpec:
+    """Optional fail-fast smoke checks (Step A).
+
+    - ``local_cmd``: runs on the host during PREFLIGHT (0 CU), cwd = git repo root.
+    - ``vm_cmd``: runs on the VM during PROVISIONING right after code/env/ckpt restore and the small
+      ``vm_inputs`` pull, BEFORE the remaining (large) inputs are pulled.
+    """
+
+    local_cmd: str | None = None
+    local_timeout_min: float = 10.0
+    vm_cmd: str | None = None
+    vm_inputs: tuple[str, ...] = ()
+    vm_timeout_min: float = 10.0
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {}
+        if self.local_cmd is not None:
+            d["local_cmd"] = self.local_cmd
+            d["local_timeout_min"] = self.local_timeout_min
+        if self.vm_cmd is not None:
+            d["vm_cmd"] = self.vm_cmd
+            d["vm_inputs"] = list(self.vm_inputs)
+            d["vm_timeout_min"] = self.vm_timeout_min
+        return d
+
+
+@dataclass(frozen=True)
+class RetrySpec:
+    """Step retry policy (Step A): ``smart`` (default) or legacy ``always``."""
+
+    policy: str = DEFAULT_RETRY_POLICY
+    fast_fail_window_s: float = DEFAULT_FAST_FAIL_WINDOW_S
+    transient_patterns: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "policy": self.policy,
+            "fast_fail_window_s": self.fast_fail_window_s,
+            "transient_patterns": list(self.transient_patterns),
+        }
 
 
 @dataclass(frozen=True)
@@ -221,10 +327,29 @@ class ExperimentPlan:
     session_max_hours: float = 23.3
     ckpt_watch_mode: str = "mirror"
     ckpt_watch_bwlimit: str | None = "25M"
+    transfer_backend: str | None = None
+    max_parallel_inputs: int = DEFAULT_MAX_PARALLEL_INPUTS
+    pull_workers: int = DEFAULT_PULL_WORKERS
+    stall_action: str = DEFAULT_STALL_ACTION
+    stall_timeout_min: float = DEFAULT_STALL_TIMEOUT_MIN
+    stall_warn_min: float = DEFAULT_STALL_WARN_MIN
+    gpu_idle_warn_min: float = DEFAULT_GPU_IDLE_WARN_MIN
+    stall_grace_min: float = DEFAULT_STALL_GRACE_MIN
+    ram_warn_pct: float = DEFAULT_RAM_WARN_PCT
+    cu_budget_mode: str = "per_vm"
+    min_account_balance: float | None = None
+    account_delta_cap: float | None = None
     requires: RequiresSpec | None = None
     gpu_profiles: dict[str, GpuProfileSpec] = field(default_factory=dict)
     numerics: NumericsSpec | None = None
     gpu_decision: dict[str, Any] | None = None
+    smoke: SmokeSpec | None = None
+    retry: RetrySpec = field(default_factory=RetrySpec)
+    on_step_fail: str = DEFAULT_ON_STEP_FAIL
+    hold_timeout_min: float = DEFAULT_HOLD_TIMEOUT_MIN
+    hold_min_provision_s: float = DEFAULT_HOLD_MIN_PROVISION_S
+    on_done: str = DEFAULT_ON_DONE
+    handoff_timeout_min: float = DEFAULT_HANDOFF_TIMEOUT_MIN
     plan_sha256: str = ""
     raw_toml: str = ""
     source_path: Path | None = None
@@ -309,6 +434,44 @@ class ExperimentPlan:
             d["numerics"] = self.numerics.to_dict()
         if self.gpu_decision is not None:
             d["meta"] = {"gpu_decision": dict(self.gpu_decision)}
+        if self.transfer_backend is not None:
+            d["transfer_backend"] = self.transfer_backend
+        if self.max_parallel_inputs != DEFAULT_MAX_PARALLEL_INPUTS:
+            d["max_parallel_inputs"] = self.max_parallel_inputs
+        if self.pull_workers != DEFAULT_PULL_WORKERS:
+            d["pull_workers"] = self.pull_workers
+        if self.stall_action != DEFAULT_STALL_ACTION:
+            d["stall_action"] = self.stall_action
+        if self.stall_timeout_min != DEFAULT_STALL_TIMEOUT_MIN:
+            d["stall_timeout_min"] = self.stall_timeout_min
+        if self.stall_warn_min != DEFAULT_STALL_WARN_MIN:
+            d["stall_warn_min"] = self.stall_warn_min
+        if self.gpu_idle_warn_min != DEFAULT_GPU_IDLE_WARN_MIN:
+            d["gpu_idle_warn_min"] = self.gpu_idle_warn_min
+        if self.stall_grace_min != DEFAULT_STALL_GRACE_MIN:
+            d["stall_grace_min"] = self.stall_grace_min
+        if self.ram_warn_pct != DEFAULT_RAM_WARN_PCT:
+            d["ram_warn_pct"] = self.ram_warn_pct
+        if self.cu_budget_mode != "per_vm":
+            d["cu_budget_mode"] = self.cu_budget_mode
+        if self.min_account_balance is not None:
+            d["min_account_balance"] = self.min_account_balance
+        if self.account_delta_cap is not None:
+            d["account_delta_cap"] = self.account_delta_cap
+        if self.smoke is not None:
+            d["smoke"] = self.smoke.to_dict()
+        if self.retry != RetrySpec():
+            d["retry"] = self.retry.to_dict()
+        if self.on_step_fail != DEFAULT_ON_STEP_FAIL:
+            d["on_step_fail"] = self.on_step_fail
+        if self.hold_timeout_min != DEFAULT_HOLD_TIMEOUT_MIN:
+            d["hold_timeout_min"] = self.hold_timeout_min
+        if self.hold_min_provision_s != DEFAULT_HOLD_MIN_PROVISION_S:
+            d["hold_min_provision_s"] = self.hold_min_provision_s
+        if self.on_done != DEFAULT_ON_DONE:
+            d["on_done"] = self.on_done
+        if self.handoff_timeout_min != DEFAULT_HANDOFF_TIMEOUT_MIN:
+            d["handoff_timeout_min"] = self.handoff_timeout_min
         return d
 
 
@@ -419,13 +582,16 @@ def parse_plan_dict(
                 exit_code=ExitCode.USAGE,
             )
         seen_aliases.add(alias)
+        inp_drive_path = item.get("drive_path")
+        if inp_drive_path is not None:
+            validate_drive_path(str(inp_drive_path), label=f"input '{alias}' drive_path")
         inputs.append(
             InputSpec(
                 alias=alias,
                 kind=item["kind"],
                 id=item["id"],
                 revision=item.get("revision", "main"),
-                drive_path=item.get("drive_path"),
+                drive_path=inp_drive_path,
             )
         )
 
@@ -489,8 +655,157 @@ def parse_plan_dict(
                 stop_grace_s=int(item["stop_grace_s"]) if item.get("stop_grace_s") is not None else None,
                 gpu_profile=step_gpu_profile,
                 switch_policy=str(item.get("switch_policy", "reuse-if-compatible")),
+                code_paths=tuple(str(p) for p in item.get("code_paths", ())),
+                ckpt_glob=str(item["ckpt_glob"]) if item.get("ckpt_glob") is not None else None,
+                stall_action=str(item["stall_action"]) if item.get("stall_action") is not None else None,
+                stall_timeout_min=(
+                    float(item["stall_timeout_min"]) if item.get("stall_timeout_min") is not None else None
+                ),
+                stall_warn_min=(
+                    float(item["stall_warn_min"]) if item.get("stall_warn_min") is not None else None
+                ),
+                gpu_idle_warn_min=(
+                    float(item["gpu_idle_warn_min"]) if item.get("gpu_idle_warn_min") is not None else None
+                ),
+                stall_grace_min=(
+                    float(item["stall_grace_min"]) if item.get("stall_grace_min") is not None else None
+                ),
+                ram_warn_pct=(
+                    float(item["ram_warn_pct"]) if item.get("ram_warn_pct") is not None else None
+                ),
             )
         )
+
+    smoke_spec: SmokeSpec | None = None
+    smoke_raw = data.get("smoke")
+    if smoke_raw is not None:
+        vm_inputs = tuple(str(a) for a in smoke_raw.get("vm_inputs", ()))
+        for alias in vm_inputs:
+            if alias not in seen_aliases:
+                raise RunnerError(
+                    ErrorClass.USAGE,
+                    f"[smoke].vm_inputs references unknown input alias '{alias}'.",
+                    exit_code=ExitCode.USAGE,
+                )
+        local_cmd = smoke_raw.get("local_cmd")
+        vm_cmd = smoke_raw.get("vm_cmd")
+        if vm_inputs and not vm_cmd:
+            raise RunnerError(
+                ErrorClass.USAGE,
+                "[smoke].vm_inputs requires [smoke].vm_cmd.",
+                exit_code=ExitCode.USAGE,
+            )
+        smoke_spec = SmokeSpec(
+            local_cmd=str(local_cmd) if local_cmd else None,
+            local_timeout_min=float(smoke_raw.get("local_timeout_min", 10.0)),
+            vm_cmd=str(vm_cmd) if vm_cmd else None,
+            vm_inputs=vm_inputs,
+            vm_timeout_min=float(smoke_raw.get("vm_timeout_min", 10.0)),
+        )
+        if smoke_spec.local_cmd is None and smoke_spec.vm_cmd is None:
+            smoke_spec = None
+
+    retry_raw = data.get("retry") or {}
+    retry_policy = str(retry_raw.get("policy", DEFAULT_RETRY_POLICY))
+    if retry_policy not in RETRY_POLICIES:
+        raise RunnerError(
+            ErrorClass.USAGE,
+            f"Invalid [retry].policy {retry_policy!r}; expected one of {', '.join(RETRY_POLICIES)}.",
+            exit_code=ExitCode.USAGE,
+        )
+    retry_patterns = tuple(str(p) for p in retry_raw.get("transient_patterns", ()))
+    for pat in retry_patterns:
+        try:
+            re.compile(pat)
+        except re.error as exc:
+            raise RunnerError(
+                ErrorClass.USAGE,
+                f"Invalid regex in [retry].transient_patterns: {pat!r} ({exc})",
+                exit_code=ExitCode.USAGE,
+            ) from exc
+    retry_spec = RetrySpec(
+        policy=retry_policy,
+        fast_fail_window_s=float(retry_raw.get("fast_fail_window_s", DEFAULT_FAST_FAIL_WINDOW_S)),
+        transient_patterns=retry_patterns,
+    )
+
+    on_step_fail = str(data.get("on_step_fail", DEFAULT_ON_STEP_FAIL))
+    if on_step_fail not in HOLD_POLICIES:
+        raise RunnerError(
+            ErrorClass.USAGE,
+            f"Invalid on_step_fail {on_step_fail!r}; expected one of {', '.join(HOLD_POLICIES)}.",
+            exit_code=ExitCode.USAGE,
+        )
+    hold_timeout_min = float(data.get("hold_timeout_min", DEFAULT_HOLD_TIMEOUT_MIN))
+    if hold_timeout_min <= 0 or hold_timeout_min > MAX_HOLD_TIMEOUT_MIN:
+        raise RunnerError(
+            ErrorClass.USAGE,
+            f"Invalid hold_timeout_min {hold_timeout_min}; must be in (0, {MAX_HOLD_TIMEOUT_MIN}].",
+            exit_code=ExitCode.USAGE,
+        )
+    hold_min_provision_s = float(data.get("hold_min_provision_s", DEFAULT_HOLD_MIN_PROVISION_S))
+    if hold_min_provision_s < 0:
+        raise RunnerError(
+            ErrorClass.USAGE,
+            f"Invalid hold_min_provision_s {hold_min_provision_s}; must be >= 0.",
+            exit_code=ExitCode.USAGE,
+        )
+
+    on_done = str(data.get("on_done", DEFAULT_ON_DONE))
+    if on_done not in HANDOFF_POLICIES:
+        raise RunnerError(
+            ErrorClass.USAGE,
+            f"Invalid on_done {on_done!r}; expected one of {', '.join(HANDOFF_POLICIES)}.",
+            exit_code=ExitCode.USAGE,
+        )
+    handoff_timeout_min = float(data.get("handoff_timeout_min", DEFAULT_HANDOFF_TIMEOUT_MIN))
+    if handoff_timeout_min <= 0 or handoff_timeout_min > MAX_HANDOFF_TIMEOUT_MIN:
+        raise RunnerError(
+            ErrorClass.USAGE,
+            f"Invalid handoff_timeout_min {handoff_timeout_min}; must be in (0, {MAX_HANDOFF_TIMEOUT_MIN}].",
+            exit_code=ExitCode.USAGE,
+        )
+
+    raw_max_par = data.get("max_parallel_inputs", DEFAULT_MAX_PARALLEL_INPUTS)
+    if (
+        isinstance(raw_max_par, bool)
+        or not isinstance(raw_max_par, int)
+        or raw_max_par < 1
+        or raw_max_par > MAX_PARALLEL_INPUTS_LIMIT
+    ):
+        raise RunnerError(
+            ErrorClass.USAGE,
+            f"Invalid max_parallel_inputs {raw_max_par!r}; must be an integer in [1, {MAX_PARALLEL_INPUTS_LIMIT}].",
+            exit_code=ExitCode.USAGE,
+        )
+    max_parallel_inputs = int(raw_max_par)
+
+    raw_pull_workers = data.get("pull_workers", DEFAULT_PULL_WORKERS)
+    if (
+        isinstance(raw_pull_workers, bool)
+        or not isinstance(raw_pull_workers, int)
+        or raw_pull_workers < 1
+        or raw_pull_workers > MAX_PULL_WORKERS_LIMIT
+    ):
+        raise RunnerError(
+            ErrorClass.USAGE,
+            f"Invalid pull_workers {raw_pull_workers!r}; must be an integer in [1, {MAX_PULL_WORKERS_LIMIT}].",
+            exit_code=ExitCode.USAGE,
+        )
+    pull_workers = int(raw_pull_workers)
+
+    stall_action = str(data.get("stall_action", DEFAULT_STALL_ACTION))
+    if stall_action not in STALL_ACTIONS:
+        raise RunnerError(
+            ErrorClass.USAGE,
+            f"Invalid stall_action {stall_action!r}; expected one of {', '.join(STALL_ACTIONS)}.",
+            exit_code=ExitCode.USAGE,
+        )
+    stall_timeout_min = float(data.get("stall_timeout_min", DEFAULT_STALL_TIMEOUT_MIN))
+    stall_warn_min = float(data.get("stall_warn_min", DEFAULT_STALL_WARN_MIN))
+    gpu_idle_warn_min = float(data.get("gpu_idle_warn_min", DEFAULT_GPU_IDLE_WARN_MIN))
+    stall_grace_min = float(data.get("stall_grace_min", DEFAULT_STALL_GRACE_MIN))
+    ram_warn_pct = float(data.get("ram_warn_pct", DEFAULT_RAM_WARN_PCT))
 
     if not plan_sha256:
         plan_sha256 = hashlib.sha256(
@@ -512,14 +827,91 @@ def parse_plan_dict(
         session_max_hours=float(data.get("session_max_hours", 23.3)),
         ckpt_watch_mode=str(data.get("ckpt_watch_mode", "mirror")),
         ckpt_watch_bwlimit=data.get("ckpt_watch_bwlimit", "25M"),
+        transfer_backend=str(data["transfer_backend"]) if data.get("transfer_backend") is not None else None,
+        max_parallel_inputs=max_parallel_inputs,
+        pull_workers=pull_workers,
+        stall_action=stall_action,
+        stall_timeout_min=stall_timeout_min,
+        stall_warn_min=stall_warn_min,
+        gpu_idle_warn_min=gpu_idle_warn_min,
+        stall_grace_min=stall_grace_min,
+        ram_warn_pct=ram_warn_pct,
+        cu_budget_mode=str(data.get("cu_budget_mode", "per_vm")),
+        min_account_balance=(
+            float(data["min_account_balance"]) if data.get("min_account_balance") is not None else None
+        ),
+        account_delta_cap=(
+            float(data["account_delta_cap"]) if data.get("account_delta_cap") is not None else None
+        ),
         requires=requires_spec,
         gpu_profiles=gpu_profiles,
         numerics=numerics_spec,
         gpu_decision=gpu_decision,
+        smoke=smoke_spec,
+        retry=retry_spec,
+        on_step_fail=on_step_fail,
+        hold_timeout_min=hold_timeout_min,
+        hold_min_provision_s=hold_min_provision_s,
+        on_done=on_done,
+        handoff_timeout_min=handoff_timeout_min,
         plan_sha256=plan_sha256,
         raw_toml=raw_toml,
         source_path=source_path,
     )
+
+
+def collect_plan_warnings(plan: ExperimentPlan) -> list[dict[str, Any]]:
+    """Return non-blocking guardrail/efficiency warnings for `colab-ml-runner validate` (Skill v0.3)."""
+    warnings: list[dict[str, Any]] = []
+    if len(plan.steps) > 1 and plan.ckpt_watch_mode == "mirror":
+        warnings.append(
+            {
+                "code": "multi_step_mirror_ckpt",
+                "severity": "warning",
+                "message": (
+                    "Multi-step plan uses ckpt_watch_mode='mirror' (rclone sync). After cross-step preemption "
+                    "and partial checkpoint restore, mirror mode may delete earlier steps' Drive checkpoints; "
+                    "set ckpt_watch_mode = \"copy\" instead."
+                ),
+            }
+        )
+
+    tier0_gpus: set[str] = set()
+    if plan.gpu_profiles:
+        for prof in plan.gpu_profiles.values():
+            if prof.tiers:
+                tier0_gpus.update(prof.tiers[0].gpus)
+    else:
+        tier0_gpus.update(plan.gpu_priority)
+
+    has_large_gpu = bool(tier0_gpus & {"G4", "H100"})
+    if has_large_gpu and (plan.requires is None or plan.requires.min_vram_gb is None):
+        warnings.append(
+            {
+                "code": "large_gpu_without_min_vram",
+                "severity": "info",
+                "message": (
+                    "Plan requests high-rate large-VRAM GPUs (G4/H100) without [requires].min_vram_gb. "
+                    "For small/medium models (<18 GB VRAM), verify smoke-test GPU util and compare L4/A100 CU efficiency."
+                ),
+            }
+        )
+
+    for st in plan.steps:
+        if st.kind == "train" and st.resumable and float(st.timeout_min) <= 60.0:
+            warnings.append(
+                {
+                    "code": "tight_train_timeout",
+                    "severity": "info",
+                    "step_id": st.id,
+                    "message": (
+                        f"Resumable train step '{st.id}' has timeout_min={st.timeout_min} (<=60m). "
+                        "timeout_min is a wall-clock safety cap (not a scheduling slice); set it to 2-3x expected "
+                        "duration (e.g. 180-1440m) and rely on 23.3h rotation + stall detection instead."
+                    ),
+                }
+            )
+    return warnings
 
 
 def render_default_plan_toml(task: str) -> str:

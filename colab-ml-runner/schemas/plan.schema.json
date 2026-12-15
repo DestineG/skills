@@ -22,6 +22,19 @@
       "type": "number",
       "exclusiveMinimum": 0
     },
+    "cu_budget_mode": {
+      "type": "string",
+      "enum": ["per_vm", "strict_account"],
+      "default": "per_vm"
+    },
+    "min_account_balance": {
+      "type": ["number", "null"],
+      "minimum": 0
+    },
+    "account_delta_cap": {
+      "type": ["number", "null"],
+      "exclusiveMinimum": 0
+    },
     "max_gpu_hours": {
       "type": "number",
       "exclusiveMinimum": 0
@@ -57,6 +70,120 @@
     "ckpt_watch_bwlimit": {
       "type": ["string", "null"],
       "default": "25M"
+    },
+    "transfer_backend": {
+      "type": "string",
+      "enum": ["drive-api", "rclone"],
+      "default": "drive-api"
+    },
+    "max_parallel_inputs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 8,
+      "default": 3,
+      "description": "Maximum number of concurrent VM-side Drive input pulls during PROVISIONING (1 = serial foreground pull)."
+    },
+    "pull_workers": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 16,
+      "default": 8,
+      "description": "Per-input parallel transfer streams forwarded as --transfers to colab-drive-bridge pull (drive-api --workers / rclone --transfers)."
+    },
+    "stall_action": {
+      "type": "string",
+      "enum": ["warn", "hold", "kill"],
+      "default": "warn",
+      "description": "Default action when a GPU step hits cpu_stall timeout: 'warn' (default, alert & wake wait-event only), 'hold' (stop hung step and enter HOLDING for hot-patch), or 'kill' (terminate rc=124)."
+    },
+    "stall_timeout_min": {
+      "type": "number",
+      "minimum": 1,
+      "maximum": 240,
+      "default": 15,
+      "description": "Minutes of continuous GPU-idle (<5%) + silent stdout/progress + low CPU (<=130%) before cpu_stall reaches critical/action."
+    },
+    "stall_warn_min": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 240,
+      "default": 10,
+      "description": "Minutes of continuous cpu_stall before early warning alert (0 disables)."
+    },
+    "gpu_idle_warn_min": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 240,
+      "default": 20,
+      "description": "Minutes of continuous GPU-idle (<5%) with active logs/CPU before gpu_idle_chatty warning (0 disables, warn-only)."
+    },
+    "stall_grace_min": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 120,
+      "default": 10,
+      "description": "Initial startup grace window (minutes) excluded from GPU-idle stall detection (e.g. cache prewarm)."
+    },
+    "ram_warn_pct": {
+      "type": "number",
+      "minimum": 50,
+      "maximum": 99,
+      "default": 85,
+      "description": "Host RAM used percentage threshold (2 consecutive polls) for ram_high early warning."
+    },
+    "on_step_fail": {
+      "type": "string",
+      "enum": ["teardown", "hold"],
+      "default": "teardown",
+      "description": "Failure policy: 'teardown' (default, immediate GPU release) or opt-in 'hold' (briefly hold live GPU while a wait-event listener is active for Commit-Only hot-patch)."
+    },
+    "hold_timeout_min": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 15,
+      "default": 10,
+      "description": "Maximum minutes to hold GPU in HOLDING state (hard-capped at 15 min)."
+    },
+    "hold_min_provision_s": {
+      "type": "number",
+      "minimum": 0,
+      "default": 300,
+      "description": "Minimum provisioning duration (seconds) required to hold non-scarce GPUs (H100/G4/A100 always qualify)."
+    },
+    "on_done": {
+      "type": "string",
+      "enum": ["teardown", "handoff"],
+      "default": "teardown",
+      "description": "Post-COLLECTING VM lifecycle policy: 'teardown' (default, immediate 5-layer GPU release) or opt-in 'handoff' (briefly enter HANDOFF_WAIT so a successor run can reuse the warm VM via --reuse-vm-from)."
+    },
+    "handoff_timeout_min": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 15,
+      "default": 10,
+      "description": "Maximum minutes to wait in HANDOFF_WAIT for a successor run to claim the warm VM (hard-capped at 15 min)."
+    },
+    "smoke": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Fail-fast smoke checks: local_cmd runs on the host in PREFLIGHT (0 CU); vm_cmd runs on the VM after code/env/ckpt restore and vm_inputs pull, before large inputs are pulled.",
+      "properties": {
+        "local_cmd": {"type": "string", "minLength": 1},
+        "local_timeout_min": {"type": "number", "exclusiveMinimum": 0, "maximum": 120},
+        "vm_cmd": {"type": "string", "minLength": 1},
+        "vm_inputs": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "vm_timeout_min": {"type": "number", "exclusiveMinimum": 0, "maximum": 120}
+      }
+    },
+    "retry": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Step retry policy: 'smart' (default) stops retrying deterministic failures; 'always' retries every failure up to max_retries.",
+      "properties": {
+        "policy": {"type": "string", "enum": ["smart", "always"], "default": "smart"},
+        "fast_fail_window_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 3600},
+        "transient_patterns": {"type": "array", "items": {"type": "string"}}
+      }
     },
     "requires": {
       "type": "object",
@@ -254,6 +381,46 @@
             "type": "string",
             "enum": ["reuse-if-compatible", "cheapest-est"],
             "default": "reuse-if-compatible"
+          },
+          "code_paths": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "default": [],
+            "description": "Repo-relative paths/prefixes/globs this step depends on (empty = entire repo, conservative default for hot-patch mixed-revision gating)."
+          },
+          "ckpt_glob": {
+            "type": ["string", "null"],
+            "minLength": 1,
+            "description": "Optional filename glob identifying this step's checkpoints under $MLR_CKPT_DIR / Drive ckpt/ (defaults to *<step_id>*)."
+          },
+          "stall_action": {
+            "type": ["string", "null"],
+            "enum": ["warn", "hold", "kill", null]
+          },
+          "stall_timeout_min": {
+            "type": ["number", "null"],
+            "minimum": 1,
+            "maximum": 240
+          },
+          "stall_warn_min": {
+            "type": ["number", "null"],
+            "minimum": 0,
+            "maximum": 240
+          },
+          "gpu_idle_warn_min": {
+            "type": ["number", "null"],
+            "minimum": 0,
+            "maximum": 240
+          },
+          "stall_grace_min": {
+            "type": ["number", "null"],
+            "minimum": 0,
+            "maximum": 120
+          },
+          "ram_warn_pct": {
+            "type": ["number", "null"],
+            "minimum": 50,
+            "maximum": 99
           }
         }
       }

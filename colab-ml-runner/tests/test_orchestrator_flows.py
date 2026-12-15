@@ -467,6 +467,7 @@ def test_r10_ledger_settle_contamination_and_budget_circuit_breaker(tmp_path: Pa
             "task": "budget-exp",
             "gpu_priority": ["H100"],
             "cu_budget": 10.0,
+            "cu_budget_mode": "strict_account",
             "max_gpu_hours": 6.0,
             "steps": [{"id": "train", "kind": "train", "io": "overlap", "cmd": "python train.py"}],
         }

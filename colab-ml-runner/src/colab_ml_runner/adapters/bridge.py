@@ -5,14 +5,20 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from colab_ml_runner.adapters.common import SKILLS_ROOT, run_json_skill_cmd
+from colab_ml_runner.errors import ErrorClass, ExitCode, RunnerError
 from colab_ml_runner.guards import validate_drive_path, validate_vm_path
+
+if TYPE_CHECKING:
+    from colab_ml_runner.observability import RunObserver
+
+VALID_BRIDGE_BACKENDS: tuple[str, ...] = ("drive-api", "rclone")
 
 
 class BridgeAdapter:
-    """Invokes `uv run --project <colab-drive-bridge> colab-drive-bridge <cmd> --json`."""
+    """Invokes `uv run --project <colab-drive-bridge> colab-drive-bridge --backend <backend> <cmd> --json`."""
 
     def __init__(
         self,
@@ -22,7 +28,9 @@ class BridgeAdapter:
         proxy: str | None = None,
         auth: str | None = None,
         colab_config: str | None = None,
+        backend: str | None = None,
         runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+        observer: "RunObserver | None" = None,
     ) -> None:
         env_dir = os.environ.get("MLR_BRIDGE_PROJECT")
         self.project_dir = Path(project_dir or env_dir or (SKILLS_ROOT / "colab-drive-bridge"))
@@ -30,7 +38,16 @@ class BridgeAdapter:
         self.proxy = proxy if proxy is not None else os.environ.get("COLAB_OP_PROXY")
         self.auth = auth if auth is not None else os.environ.get("COLAB_OP_AUTH")
         self.colab_config = colab_config if colab_config is not None else os.environ.get("COLAB_CLI_CONFIG")
+        eff_backend = (backend or os.environ.get("COLAB_BRIDGE_BACKEND") or "drive-api").strip().lower()
+        if eff_backend not in VALID_BRIDGE_BACKENDS:
+            raise RunnerError(
+                ErrorClass.USAGE,
+                f"Invalid bridge backend {eff_backend!r}; expected one of {', '.join(VALID_BRIDGE_BACKENDS)}.",
+                exit_code=ExitCode.USAGE,
+            )
+        self.backend = eff_backend
         self._runner = runner
+        self._observer = observer
 
     def _hub_abs(self, rel_path: str) -> str:
         """Convert a validated hub-relative path (e.g. `outputs/x`) to `/<hub_root>/outputs/x`."""
@@ -42,12 +59,13 @@ class BridgeAdapter:
         cmd = ["uv", "run", "--project", str(self.project_dir), "colab-drive-bridge"]
         if self.colab_config:
             cmd.extend(["--colab-config", self.colab_config])
+        cmd.extend(["--backend", self.backend])
         cmd.extend(subcmd)
         cmd.append("--json")
         return cmd
 
     def _env_extra(self) -> dict[str, str]:
-        extra: dict[str, str] = {}
+        extra: dict[str, str] = {"COLAB_BRIDGE_BACKEND": self.backend}
         if self.proxy:
             extra["COLAB_OP_PROXY"] = self.proxy
         if self.auth:
@@ -62,6 +80,7 @@ class BridgeAdapter:
             timeout_s=timeout_s,
             env_extra=self._env_extra(),
             runner=self._runner,
+            observer=self._observer,
         )
 
     def bootstrap(self, session: str, *, conf_only: bool = False) -> dict[str, Any]:
@@ -117,6 +136,7 @@ class BridgeAdapter:
         background: bool = False,
         tag: str = "pull",
         checksum: bool = False,
+        transfers: int | None = None,
     ) -> dict[str, Any]:
         validate_vm_path(dest_vm, label="pull dest_vm")
         src_abs = self._hub_abs(src_drive_rel)
@@ -125,6 +145,14 @@ class BridgeAdapter:
             args.extend(["--background", "--tag", tag])
         if checksum:
             args.append("--checksum")
+        if transfers is not None:
+            if isinstance(transfers, bool) or not isinstance(transfers, int) or transfers < 1:
+                raise RunnerError(
+                    ErrorClass.USAGE,
+                    f"Invalid transfers {transfers!r}; must be a positive integer.",
+                    exit_code=ExitCode.USAGE,
+                )
+            args.extend(["--transfers", str(transfers)])
         return self._call(args, timeout_s=1800.0)
 
     def watch_start(

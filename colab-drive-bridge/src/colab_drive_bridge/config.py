@@ -3,9 +3,28 @@
 from __future__ import annotations
 
 import configparser
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+from colab_drive_bridge.results import BridgeError, ExitCode
+
+VALID_BACKENDS: tuple[str, ...] = ("rclone", "drive-api")
+
+
+def validate_backend(value: str | None) -> str:
+    """Normalize and validate VM transfer backend (`rclone` or `drive-api`)."""
+    raw = (value or os.environ.get("COLAB_BRIDGE_BACKEND") or "rclone").strip().lower()
+    if raw not in VALID_BACKENDS:
+        raise BridgeError(
+            f"Invalid backend {raw!r}; expected one of {', '.join(VALID_BACKENDS)}.",
+            error_class="USAGE",
+            exit_code=ExitCode.USAGE,
+            retryable=False,
+        )
+    return raw
 
 
 @dataclass(frozen=True)
@@ -17,6 +36,7 @@ class BridgeConfig:
     rclone_conf: Path | None = None
     colab_config: str | None = None
     exec_timeout: int = 1800
+    backend: str = "rclone"
 
     @classmethod
     def from_env(
@@ -26,6 +46,7 @@ class BridgeConfig:
         rclone_conf: str | None = None,
         colab_config: str | None = None,
         exec_timeout: int | None = None,
+        backend: str | None = None,
     ) -> "BridgeConfig":
         r_name = (remote_name or os.environ.get("COLAB_BRIDGE_REMOTE") or "gdrive").rstrip(":")
         h_root = (hub_root or os.environ.get("COLAB_BRIDGE_ROOT") or "colab_hub").strip("/")
@@ -37,12 +58,14 @@ class BridgeConfig:
         else:
             env_to = os.environ.get("COLAB_BRIDGE_EXEC_TIMEOUT")
             e_timeout = int(env_to) if env_to and env_to.isdigit() else 1800
+        eff_backend = validate_backend(backend)
         return cls(
             remote_name=r_name,
             hub_root=h_root,
             rclone_conf=conf_path,
             colab_config=c_cfg or None,
             exec_timeout=e_timeout,
+            backend=eff_backend,
         )
 
     def resolve_remote(self, path: str = "", default_subdir: str = "") -> str:
@@ -117,3 +140,86 @@ def rclone_conf_has_custom_client_id(conf_path: Path, remote_name: str) -> bool:
         return False
     val = parser.get(remote_name, "client_id", fallback="").strip()
     return bool(val)
+
+
+def extract_drive_oauth_from_rclone_conf(conf_path: Path, remote_name: str) -> dict[str, Any]:
+    """Extract Google Drive OAuth2 credentials from `[remote_name]` in local `rclone.conf`.
+
+    Returned payload is meant to be uploaded to `/tmp/cdb/drive_oauth.json` (`0600`) on the VM
+    and NEVER printed to logs or embedded in `colab exec` commands.
+    """
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(conf_path, encoding="utf-8")
+    except Exception as exc:
+        raise BridgeError(
+            f"Failed to parse local rclone.conf ({conf_path}): {exc}",
+            error_class="AUTH",
+            exit_code=ExitCode.AUTH,
+            retryable=False,
+        ) from exc
+
+    if not parser.has_section(remote_name):
+        raise BridgeError(
+            f"Remote section '[{remote_name}]' not found in {conf_path}.",
+            error_class="AUTH",
+            exit_code=ExitCode.AUTH,
+            retryable=False,
+        )
+
+    client_id = parser.get(remote_name, "client_id", fallback="").strip()
+    client_secret = parser.get(remote_name, "client_secret", fallback="").strip()
+    root_folder_id = parser.get(remote_name, "root_folder_id", fallback="").strip()
+    raw_token = parser.get(remote_name, "token", fallback="").strip()
+
+    if not raw_token:
+        raise BridgeError(
+            f"Remote '[{remote_name}]' in {conf_path} has no OAuth token field.",
+            error_class="AUTH",
+            exit_code=ExitCode.AUTH,
+            retryable=False,
+        )
+    try:
+        token_obj = json.loads(raw_token)
+    except json.JSONDecodeError as exc:
+        raise BridgeError(
+            f"Remote '[{remote_name}]' token in {conf_path} is not valid JSON.",
+            error_class="AUTH",
+            exit_code=ExitCode.AUTH,
+            retryable=False,
+        ) from exc
+    if not isinstance(token_obj, dict):
+        raise BridgeError(
+            f"Remote '[{remote_name}]' token in {conf_path} must be a JSON object.",
+            error_class="AUTH",
+            exit_code=ExitCode.AUTH,
+            retryable=False,
+        )
+
+    refresh_token = str(token_obj.get("refresh_token") or "").strip()
+    if not refresh_token:
+        raise BridgeError(
+            f"Remote '[{remote_name}]' token in {conf_path} is missing 'refresh_token'. "
+            "Re-authenticate with `rclone config reconnect`.",
+            error_class="AUTH",
+            exit_code=ExitCode.AUTH,
+            retryable=False,
+        )
+    if not client_id or not client_secret:
+        raise BridgeError(
+            f"Remote '[{remote_name}]' in {conf_path} is missing 'client_id' or 'client_secret'. "
+            "The 'drive-api' backend requires a Google OAuth client_id and client_secret in rclone.conf.",
+            error_class="AUTH",
+            exit_code=ExitCode.AUTH,
+            retryable=False,
+        )
+
+    payload: dict[str, Any] = {
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+        "token_uri": "https://oauth2.googleapis.com/token",
+    }
+    if root_folder_id:
+        payload["root_folder_id"] = root_folder_id
+    return payload

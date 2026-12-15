@@ -421,3 +421,163 @@ def test_acquire_all_candidates_initially_locked_sleeps_until_unlock() -> None:
     )
     assert res["gpu"] == "L4"
     assert tried_with_ts == [(120.0, "L4")]
+
+
+def test_acquire_fast_fails_on_2x_consecutive_404_401_verify_disconnect(tmp_path: Path) -> None:
+    """When Colab drops newly-created sessions with 404/401 twice in a row during verify, fast-fail immediately."""
+    status_file = tmp_path / "status.json"
+    stderr_buf = io.StringIO()
+    clock = FakeClock()
+    new_calls = 0
+    stop_calls = 0
+
+    def fake_run(args: list[str], **kwargs: Any) -> ColabResult:
+        nonlocal new_calls, stop_calls
+        if args[0] == "sessions":
+            return ColabResult(args, 0, "No active sessions found on server.\n", "", 0.1, 1)
+        if args[0] == "usage":
+            return ColabResult(args, 0, USAGE_ZERO, "", 0.1, 1)
+        if args[0] == "new":
+            new_calls += 1
+            return ColabResult(args, 0, "Created\n", "", 0.1, 1)
+        if args[0] == "exec":
+            raise OperatorError(
+                ErrorClass.NOT_FOUND,
+                "[colab] Session 'mlr-risk-a1' appears to be lost (404/401). Cleaning up.",
+                exit_code=ExitCode.NOT_FOUND,
+            )
+        if args[0] == "stop":
+            stop_calls += 1
+            return ColabResult(args, 0, "Stopped\n", "", 0.1, 1)
+        raise AssertionError(f"Unexpected args: {args}")
+
+    with pytest.raises(OperatorError) as exc_info:
+        acquire_session(
+            session="mlr-risk-a1",
+            priority="L4,T4",
+            max_wait_s=3600,
+            poll_s=60,
+            disconnect_threshold=2,
+            status_file=status_file,
+            run_fn=fake_run,
+            sleep_fn=clock.sleep,
+            clock_fn=clock,
+            stderr_stream=stderr_buf,
+        )
+
+    assert exc_info.value.error_class == ErrorClass.NOT_FOUND
+    assert exc_info.value.exit_code == ExitCode.NOT_FOUND
+    assert exc_info.value.details["disconnect_fast_fail"] is True
+    assert exc_info.value.details["consecutive_disconnects"] == 2
+    # Aborted right after 2nd 404/401 without sleeping/spinning for 3600s!
+    assert new_calls == 2
+    assert stop_calls == 2
+    assert clock() == 0.0
+    saved = json.loads(status_file.read_text(encoding="utf-8"))
+    assert saved["state"] == "disconnect_fast_fail"
+    assert "FAST-FAIL" in stderr_buf.getvalue()
+
+
+def test_acquire_max_rate_uses_delta_rate_when_sibling_vm_active() -> None:
+    """When an existing sibling VM is already running (L4=2.73), acquiring T4 (+1.32 -> total 4.05) passes max_rate=3.0."""
+    usage_before_txt = (
+        "Current balance: 2000.00 compute units\n"
+        "Usage rate: 2.73/hr\n"
+        "Active assignments: 1\n"
+    )
+    usage_after_t4_txt = (
+        "Current balance: 2000.00 compute units\n"
+        "Usage rate: 4.05/hr\n"
+        "Active assignments: 2\n"
+    )
+    usage_calls = 0
+
+    def fake_run(args: list[str], **kwargs: Any) -> ColabResult:
+        nonlocal usage_calls
+        if args[0] == "sessions":
+            return ColabResult(args, 0, "No active sessions found on server.\n", "", 0.1, 1)
+        if args[0] == "usage":
+            usage_calls += 1
+            return ColabResult(args, 0, usage_before_txt if usage_calls == 1 else usage_after_t4_txt, "", 0.1, 1)
+        if args[0] == "new":
+            return ColabResult(args, 0, "Created\n", "", 0.1, 1)
+        if args[0] == "exec":
+            return ColabResult(args, 0, "COLAB_OP_GPU_NAME::Tesla T4\n", "", 0.1, 1)
+        raise AssertionError(f"Unexpected args: {args}")
+
+    res = acquire_session(
+        session="mlr-t4-conc",
+        priority="T4",
+        max_rate=3.0,
+        run_fn=fake_run,
+        sleep_fn=lambda _: None,
+        clock_fn=lambda: 0.0,
+        stderr_stream=io.StringIO(),
+    )
+    assert res["gpu"] == "T4"
+    assert res["session"] == "mlr-t4-conc"
+    assert res["usage_before"] is not None and res["usage_before"]["rate_per_hr"] == pytest.approx(2.73)
+    assert res["usage_after"] is not None and res["usage_after"]["rate_per_hr"] == pytest.approx(4.05)
+
+
+def test_acquire_max_rate_rejects_concurrent_over_cap_and_refreshes_usage_before(tmp_path: Path) -> None:
+    """Round 1 rejects concurrent A100 (delta 9.59 > 3.0); Round 2 refreshes usage_before after sibling swaps to H100 and accepts T4 (delta 1.32 <= 3.0)."""
+    usage_seq = [
+        # Round 1 initial usage_before (L4 active)
+        "Current balance: 2000.00 compute units\nUsage rate: 2.73/hr\nActive assignments: 1\n",
+        # Round 1 usage_after acquiring A100 (+9.59 -> total 12.32 > max_rate 3.0 -> RATE_EXCEEDED!)
+        "Current balance: 2000.00 compute units\nUsage rate: 12.32/hr\nActive assignments: 2\n",
+        # stop_session post-stop usage check after rejecting A100
+        "Current balance: 2000.00 compute units\nUsage rate: 2.73/hr\nActive assignments: 1\n",
+        # Round 2 refreshed usage_before (sibling swapped to H100 = 16.50, active=1)
+        "Current balance: 1998.00 compute units\nUsage rate: 16.50/hr\nActive assignments: 1\n",
+        # Round 2 usage_after acquiring T4 (+1.32 -> total 17.82 <= max_rate 3.0 delta -> OK!)
+        "Current balance: 1998.00 compute units\nUsage rate: 17.82/hr\nActive assignments: 2\n",
+    ]
+    stopped: list[str] = []
+    clock = FakeClock()
+    new_calls: list[str] = []
+    status_file = tmp_path / "acquire_status.json"
+
+    def fake_run(args: list[str], **kwargs: Any) -> ColabResult:
+        if args[0] == "sessions":
+            return ColabResult(args, 0, "No active sessions found on server.\n", "", 0.1, 1)
+        if args[0] == "usage":
+            return ColabResult(args, 0, usage_seq.pop(0), "", 0.1, 1)
+        if args[0] == "new":
+            gpu_arg = args[args.index("--gpu") + 1]
+            new_calls.append(gpu_arg)
+            # Round 1: A100 allocates (then rejected by max_rate), T4 unavailable -> advances to Round 2
+            # Round 2: A100 unavailable, T4 allocates (passes refreshed delta max_rate!)
+            if (len(new_calls) == 2 and gpu_arg == "T4") or (len(new_calls) == 3 and gpu_arg == "A100"):
+                raise OperatorError(ErrorClass.UNAVAILABLE, "allocation refused", exit_code=ExitCode.UNAVAILABLE)
+            return ColabResult(args, 0, "Created\n", "", 0.1, 1)
+        if args[0] == "exec":
+            gpu_name = "NVIDIA A100-SXM4-40GB" if new_calls[-1] == "A100" else "Tesla T4"
+            return ColabResult(args, 0, f"COLAB_OP_GPU_NAME::{gpu_name}\n", "", 0.1, 1)
+        if args[0] == "stop":
+            stopped.append(args[2])
+            return ColabResult(args, 0, "Stopped\n", "", 0.1, 1)
+        raise AssertionError(f"Unexpected args: {args}")
+
+    res = acquire_session(
+        session="mlr-conc-retry",
+        priority="A100,T4",
+        max_rate=3.0,
+        max_wait_s=300,
+        poll_s=30,
+        status_file=status_file,
+        run_fn=fake_run,
+        sleep_fn=clock.sleep,
+        clock_fn=clock,
+        stderr_stream=io.StringIO(),
+    )
+    assert res["gpu"] == "T4"
+    assert stopped == ["mlr-conc-retry"]
+    rate_exceeded = [a for a in res["attempts"] if a.get("result") == "RATE_EXCEEDED"]
+    assert len(rate_exceeded) == 1
+    assert rate_exceeded[0]["rate_per_hr"] == pytest.approx(9.59)
+    assert rate_exceeded[0]["account_rate_per_hr"] == pytest.approx(12.32)
+    assert res["usage_before"]["rate_per_hr"] == pytest.approx(16.50)
+    assert res["usage_after"]["rate_per_hr"] == pytest.approx(17.82)
+    assert usage_seq == []

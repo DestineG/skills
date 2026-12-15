@@ -35,10 +35,19 @@
       "additionalProperties": false,
       "properties": {
         "sha": { "type": "string" },
+        "initial_sha": { "type": ["string", "null"] },
         "branch": { "type": "string" },
         "dirty": { "type": "boolean" },
         "patch_sha256": { "type": ["string", "null"] },
-        "code_snapshot_sha256": { "type": ["string", "null"] }
+        "code_snapshot_sha256": { "type": ["string", "null"] },
+        "code_revisions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "mixed_code_revisions": { "type": "boolean" }
       }
     },
     "gpu": {
@@ -96,7 +105,8 @@
           "status": { "type": "string" },
           "attempts": { "type": "integer", "minimum": 0 },
           "io_policy": { "type": "string", "enum": ["quiet", "overlap"] },
-          "io_quiet_verified": { "type": "boolean" }
+          "io_quiet_verified": { "type": "boolean" },
+          "code_sha": { "type": ["string", "null"] }
         }
       }
     },
@@ -160,6 +170,9 @@
         "type": "object",
         "additionalProperties": true
       }
+    },
+    "reused_vm_from": {
+      "type": ["string", "null"]
     }
   }
 }

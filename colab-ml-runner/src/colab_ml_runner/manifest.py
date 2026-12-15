@@ -60,12 +60,27 @@ def build_manifest(
     numerics_lock: dict[str, Any] | None = None,
     gpu_decision: dict[str, Any] | None = None,
     attempts: list[dict[str, Any]] | None = None,
+    reused_vm_from: str | None = None,
     validate: bool = True,
 ) -> dict[str, Any]:
     """Build and atomically write `manifest.json` inside `output_dir`."""
     safe_env = dict(env)
     if isinstance(safe_env.get("offline"), dict):
         safe_env["offline"] = redact_env(safe_env["offline"])
+
+    commit_block: dict[str, Any] = {
+        "sha": commit["sha"],
+        "branch": commit["branch"],
+        "dirty": bool(commit.get("dirty", False)),
+        "patch_sha256": commit.get("patch_sha256"),
+        "code_snapshot_sha256": commit.get("code_snapshot_sha256"),
+    }
+    if commit.get("initial_sha") is not None:
+        commit_block["initial_sha"] = commit["initial_sha"]
+    if commit.get("code_revisions") is not None:
+        commit_block["code_revisions"] = list(commit["code_revisions"])
+    if commit.get("mixed_code_revisions") is not None:
+        commit_block["mixed_code_revisions"] = bool(commit["mixed_code_revisions"])
 
     manifest: dict[str, Any] = {
         "schema_version": 1,
@@ -75,13 +90,7 @@ def build_manifest(
         "status": status,
         "created_at": created_at,
         "finished_at": finished_at or utc_now_iso(),
-        "commit": {
-            "sha": commit["sha"],
-            "branch": commit["branch"],
-            "dirty": bool(commit.get("dirty", False)),
-            "patch_sha256": commit.get("patch_sha256"),
-            "code_snapshot_sha256": commit.get("code_snapshot_sha256"),
-        },
+        "commit": commit_block,
         "gpu": {
             "requested_priority": list(gpu.get("requested_priority", [])),
             "acquired": gpu["acquired"],
@@ -130,6 +139,8 @@ def build_manifest(
         manifest["gpu_decision"] = gpu_decision
     if attempts is not None:
         manifest["attempts"] = attempts
+    if reused_vm_from is not None:
+        manifest["reused_vm_from"] = reused_vm_from
 
     if validate:
         validate_against_schema(manifest, "manifest.schema.json")

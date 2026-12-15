@@ -7,9 +7,12 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from colab_ml_runner.adapters.common import SKILLS_ROOT, run_json_skill_cmd
+
+if TYPE_CHECKING:
+    from colab_ml_runner.observability import RunObserver
 
 
 def _parse_duration_s(val: str) -> float:
@@ -34,6 +37,7 @@ class OperatorAdapter:
         auth: str | None = None,
         colab_config: str | None = None,
         runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+        observer: "RunObserver | None" = None,
     ) -> None:
         env_dir = os.environ.get("MLR_OPERATOR_PROJECT")
         self.project_dir = Path(project_dir or env_dir or (SKILLS_ROOT / "colab-operator"))
@@ -41,6 +45,7 @@ class OperatorAdapter:
         self.auth = auth if auth is not None else os.environ.get("COLAB_OP_AUTH")
         self.colab_config = colab_config if colab_config is not None else os.environ.get("COLAB_CLI_CONFIG")
         self._runner = runner
+        self._observer = observer
 
     def _base_cmd(self, subcmd: Sequence[str]) -> list[str]:
         cmd = ["uv", "run", "--project", str(self.project_dir), "colab-operator", *subcmd, "--json"]
@@ -68,6 +73,7 @@ class OperatorAdapter:
             timeout_s=timeout_s,
             env_extra=self._env_extra(),
             runner=self._runner,
+            observer=self._observer,
         )
 
     def doctor(self) -> dict[str, Any]:
@@ -181,6 +187,39 @@ class OperatorAdapter:
             f"os.chmod(tmp, {mode!r})\n"
             "os.replace(tmp, p)\n"
             "print('UPLOAD_OK')\n"
+        )
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", encoding="utf-8", delete=False) as tf:
+            tf.write(code)
+            tmp_local = Path(tf.name)
+        try:
+            return self.exec_file(session, tmp_local, timeout=60.0)
+        finally:
+            try:
+                tmp_local.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def upload_text_files(
+        self,
+        session: str,
+        files: Sequence[tuple[str, str, int]],
+    ) -> dict[str, Any]:
+        """Atomically write multiple non-secret text files in ONE `exec -f` round-trip (reduces WebSocket churn)."""
+        entries = [
+            (remote_path, base64.b64encode(content.encode("utf-8")).decode("ascii"), int(mode))
+            for remote_path, content, mode in files
+        ]
+        code = (
+            "import base64, os\n"
+            f"_FILES = {entries!r}\n"
+            "for p, b64, mode in _FILES:\n"
+            "    os.makedirs(os.path.dirname(p), exist_ok=True)\n"
+            "    tmp = p + '.tmp'\n"
+            "    with open(tmp, 'wb') as f:\n"
+            "        f.write(base64.b64decode(b64))\n"
+            "    os.chmod(tmp, mode)\n"
+            "    os.replace(tmp, p)\n"
+            "print(f'UPLOAD_BATCH_OK count={len(_FILES)}')\n"
         )
         with tempfile.NamedTemporaryFile(mode="w", suffix=".py", encoding="utf-8", delete=False) as tf:
             tf.write(code)

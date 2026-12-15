@@ -53,6 +53,25 @@
         }
       }
     },
-    "log": { "type": "string" }
+    "log": { "type": "string" },
+    "code_sha": { "type": ["string", "null"] },
+    "gpu_metrics": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "sample_interval_s": { "type": "number", "minimum": 0 },
+        "samples": { "type": "integer", "minimum": 0 },
+        "gpu_util_mean": { "type": ["number", "null"] },
+        "gpu_util_p50": { "type": ["number", "null"] },
+        "gpu_util_p90": { "type": ["number", "null"] },
+        "gpu_util_max": { "type": ["number", "null"] },
+        "mem_util_p50": { "type": ["number", "null"] },
+        "vram_used_p50_mb": { "type": ["number", "null"] },
+        "vram_peak_mb": { "type": ["number", "null"] },
+        "vram_total_mb": { "type": ["number", "null"] },
+        "vram_peak_pct": { "type": ["number", "null"] },
+        "power_mean_w": { "type": ["number", "null"] }
+      }
+    }
   }
 }

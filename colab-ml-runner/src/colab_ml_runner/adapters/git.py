@@ -5,14 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence
 
 from colab_ml_runner.adapters.common import build_clean_env
 from colab_ml_runner.errors import ErrorClass, ExitCode, RunnerError
-from colab_ml_runner.guards import validate_exp_branch
+from colab_ml_runner.guards import redact_and_truncate_tail, redact_argv, validate_exp_branch
+from colab_ml_runner.observability import STDERR_TAIL_MAX_BYTES, get_current_observer, infer_tool_and_op
+
+if TYPE_CHECKING:
+    from colab_ml_runner.observability import RunObserver
 
 
 @dataclass(frozen=True)
@@ -39,9 +44,11 @@ class GitAdapter:
         repo_dir: Path | str | None = None,
         *,
         runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+        observer: "RunObserver | None" = None,
     ) -> None:
         self.repo_dir = Path(repo_dir) if repo_dir is not None else Path.cwd()
         self._runner = runner
+        self._observer = observer
 
     def _run(
         self,
@@ -51,37 +58,109 @@ class GitAdapter:
         binary: bool = False,
     ) -> subprocess.CompletedProcess:
         env = build_clean_env({"GH_PROMPT_DISABLED": "1"})
-        if binary:
-            proc = self._runner(
-                list(argv),
-                cwd=str(self.repo_dir),
-                capture_output=True,
-                timeout=timeout_s,
-                env=env,
-                check=False,
-            )
-        else:
-            proc = self._runner(
-                list(argv),
-                cwd=str(self.repo_dir),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_s,
-                env=env,
-                check=False,
-            )
+        obs = self._observer if self._observer is not None else get_current_observer()
+        tool, op = infer_tool_and_op(argv)
+        t0 = time.monotonic()
+        try:
+            if binary:
+                proc = self._runner(
+                    list(argv),
+                    cwd=str(self.repo_dir),
+                    capture_output=True,
+                    timeout=timeout_s,
+                    env=env,
+                    check=False,
+                )
+            else:
+                proc = self._runner(
+                    list(argv),
+                    cwd=str(self.repo_dir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_s,
+                    env=env,
+                    check=False,
+                )
+        except FileNotFoundError as exc:
+            dur_ms = (time.monotonic() - t0) * 1000.0
+            if obs is not None:
+                obs.record_subproc(
+                    tool=tool,
+                    op=op,
+                    argv=argv,
+                    dur_ms=dur_ms,
+                    rc=None,
+                    ok=False,
+                    err_class=ErrorClass.UNKNOWN.value,
+                    retryable=False,
+                    stderr=str(exc),
+                )
+            raise RunnerError(
+                ErrorClass.UNKNOWN,
+                f"Executable not found: {argv[0]}",
+                exit_code=ExitCode.UNKNOWN,
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            dur_ms = (time.monotonic() - t0) * 1000.0
+            raw_stderr = exc.stderr if exc.stderr is not None else exc.output
+            stderr_tail = redact_and_truncate_tail(raw_stderr, max_bytes=STDERR_TAIL_MAX_BYTES)
+            if obs is not None:
+                obs.record_subproc(
+                    tool=tool,
+                    op=op,
+                    argv=argv,
+                    dur_ms=dur_ms,
+                    rc=None,
+                    ok=False,
+                    err_class=ErrorClass.TRANSIENT.value,
+                    retryable=True,
+                    stderr=raw_stderr,
+                    meta={"timeout_s": timeout_s, "timed_out": True},
+                )
+            red_head = " ".join(redact_argv(argv[:4]))
+            raise RunnerError(
+                ErrorClass.TRANSIENT,
+                f"Command timed out after {timeout_s:.0f}s ({red_head})",
+                exit_code=ExitCode.TRANSIENT,
+                retryable=True,
+                details={"timeout_s": timeout_s, "stderr_tail": stderr_tail} if stderr_tail else {"timeout_s": timeout_s},
+            ) from exc
+
+        dur_ms = (time.monotonic() - t0) * 1000.0
         if proc.returncode != 0:
             err_msg = (
                 proc.stderr.decode("utf-8", errors="replace")
                 if isinstance(proc.stderr, bytes)
                 else (proc.stderr or proc.stdout or "")
             ).strip()
+            if obs is not None:
+                obs.record_subproc(
+                    tool=tool,
+                    op=op,
+                    argv=argv,
+                    dur_ms=dur_ms,
+                    rc=proc.returncode,
+                    ok=False,
+                    err_class=ErrorClass.UNKNOWN.value,
+                    retryable=False,
+                    stderr=err_msg,
+                )
             raise RunnerError(
                 ErrorClass.UNKNOWN,
-                f"Command failed ({' '.join(argv[:4])}): {err_msg}",
+                f"Command failed ({' '.join(redact_argv(argv[:4]))}): {err_msg}",
                 exit_code=ExitCode.UNKNOWN,
+            )
+        if obs is not None:
+            obs.record_subproc(
+                tool=tool,
+                op=op,
+                argv=argv,
+                dur_ms=dur_ms,
+                rc=0,
+                ok=True,
+                stderr=proc.stderr,
             )
         return proc
 
@@ -161,6 +240,25 @@ class GitAdapter:
         raw_bytes = proc.stdout if isinstance(proc.stdout, bytes) else proc.stdout.encode("utf-8")
         dest_tar.write_bytes(raw_bytes)
         return hashlib.sha256(raw_bytes).hexdigest()
+
+    def diff_name_only(self, base_sha: str, head_sha: str = "HEAD") -> list[str]:
+        """Return sorted repo-relative POSIX paths modified between *base_sha* and *head_sha*."""
+        proc = self._run(["git", "diff", "--name-only", f"{base_sha}..{head_sha}"], timeout_s=60.0)
+        files = [line.strip().replace("\\", "/") for line in (proc.stdout or "").splitlines() if line.strip()]
+        return sorted(set(files))
+
+    def diff_commits(self, base_sha: str, head_sha: str = "HEAD") -> str:
+        """Return unified git diff text between *base_sha* and *head_sha*."""
+        proc = self._run(["git", "diff", f"{base_sha}..{head_sha}"], timeout_s=60.0)
+        return proc.stdout or ""
+
+    def is_ancestor(self, ancestor_sha: str, descendant_sha: str = "HEAD") -> bool:
+        """Return True if *ancestor_sha* is an ancestor of *descendant_sha*."""
+        try:
+            self._run(["git", "merge-base", "--is-ancestor", ancestor_sha, descendant_sha], timeout_s=30.0)
+            return True
+        except RunnerError:
+            return False
 
     def verify_repo_owner_for_push(self) -> dict[str, str]:
         """Read-only `gh` owner verification before allowing `git push -u origin exp/...`."""

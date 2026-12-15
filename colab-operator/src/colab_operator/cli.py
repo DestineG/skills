@@ -495,6 +495,17 @@ def cmd_job_wait(
     poll: str = typer.Option("300s", "--poll", help="Polling interval (e.g. 300s, 5m)."),
     report_every: str = typer.Option("15m", "--report-every", help="Stderr progress report interval."),
     max_wait: str | None = typer.Option(None, "--max-wait", help="Optional maximum wait duration."),
+    keepalive: str = typer.Option(
+        "60s",
+        "--keepalive",
+        help="Lightweight kernel keepalive ping interval when --poll exceeds this value (0s disables).",
+    ),
+    disconnect_threshold: int = typer.Option(
+        2,
+        "--disconnect-threshold",
+        min=1,
+        help="Fast-fail immediately after this many consecutive 404/401 session-lost/auth errors (default: 2).",
+    ),
     lines: int = typer.Option(40, "--lines", help="Trailing log lines in final report."),
     base_dir: str = typer.Option(DEFAULT_JOBS_BASE_DIR, "--base-dir", help="Remote base directory for job state."),
     as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON to stdout."),
@@ -504,7 +515,7 @@ def cmd_job_wait(
     auth: str | None = typer.Option(None, "--auth", help="Colab auth mode: oauth2 or adc."),
     verbose: bool = typer.Option(False, "-v", "--verbose", help="Print traceback on error."),
 ) -> None:
-    """Wait for a VM background job to finish (exits 5 on preemption/NOT_FOUND)."""
+    """Wait for a VM background job to finish (keepalive pings + 2x 404/401 fast-fail; exits 5 on NOT_FOUND)."""
 
     def _run() -> dict[str, Any]:
         cfg = _load_cfg(proxy, colab_bin, colab_config, auth)
@@ -514,6 +525,8 @@ def cmd_job_wait(
             poll_s=parse_duration(poll),
             report_every_s=parse_duration(report_every),
             max_wait_s=parse_duration(max_wait) if max_wait else None,
+            keepalive_s=parse_duration(keepalive),
+            disconnect_threshold=disconnect_threshold,
             lines=lines,
             base_dir=base_dir,
             config=cfg,

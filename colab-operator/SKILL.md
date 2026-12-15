@@ -33,23 +33,26 @@ uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator <comma
 
 ## Critical Rules & Gotchas
 
-1. **`--timeout` Semantics (Idle Output Timeout, NOT Total Duration)**:
+1. **Long-Running Task Hard Rule (> 10 min → `colab-ml-runner` ONLY)**:
+   - **超过 10 分钟的长耗时 CPU/GPU 任务一律走 `colab-ml-runner` 标准 `plan.toml`，严禁手写无心跳后台脚本！**
+   - Raw `colab-operator` `acquire` + `job launch` is ONLY for short (< 10 min) probes, Stage 0 quick checks, or interactive diagnostics. Long training/data-building jobs (> 10 min) MUST use `colab-ml-runner` so they get unified lock heartbeats, automatic preemption recovery, checkpoint sync, CU circuit-breaking, and 5-layer teardown.
+2. **`--timeout` Semantics (Idle Output Timeout, NOT Total Duration)**:
    - `colab exec --timeout N` fails when **no output is produced for N seconds** (default is only `30s`), NOT after N seconds of total runtime.
    - Even after a client timeout, the remote process keeps running — retrying blindly creates duplicate processes.
    - **Rule**: Always pass `--timeout` explicitly for short `exec` calls, and **always run long tasks via `job launch` + `job progress`/`job wait`**.
-2. **Forbidden Interactive Commands (Never Run from an Agent)**:
+3. **Forbidden Interactive Commands (Never Run from an Agent)**:
    - `colab repl` (blocks waiting for TTY unless piped)
    - `colab auth` (requires interactive human terminal)
    - `colab drivemount` (requires interactive OAuth + FUSE is forbidden for `.venv`/checkpoints; use `colab-drive-bridge` + `rclone` instead)
    - `colab ssh` without `-- <CMD>` (allocates/hangs an interactive shell)
-3. **Virtualenv `PATH` Rule on the VM**:
+4. **Virtualenv `PATH` Rule on the VM**:
    - Each `colab exec` or IPython `!` runs in a fresh shell. **Never** rely on `source /content/.venv/bin/activate`.
    - Always pass `--venv /content/.venv` to `job launch` (which prepends `/content/.venv/bin` to `PATH` and exports `MLR_VENV_PYTHON=/content/.venv/bin/python`) or invoke `/content/.venv/bin/python` directly.
-4. **Secrets Hygiene**:
+5. **Secrets Hygiene**:
    - **Never** pass secrets (such as `HF_TOKEN`) via `colab exec --env` or `colab-operator exec --env`: `colab-cli` inlines `--env` values into Python code, which is recorded in `~/.config/colab-cli/history/*.jsonl` and IPython `In[]` history.
    - **Preferred**: pass secrets via `colab-operator job launch --env-file <path>` (a local file containing `KEY=VALUE` or `export KEY=VALUE` lines, ignoring blank lines and `#` comments) so secret values never appear on the local command line or process list. Non-secret overrides can still be passed via `--env KEY=VALUE` (merged on top of `--env-file`). `colab-operator` writes a local temporary file, uploads it via `colab upload` (contents API, which logs only the path), moves it to `<job_dir>/env` with `chmod 600`, deletes the local temp file in `finally`, and sources it silently inside `run.sh`.
    - `run.sh` also exports `MLR_JOB_DIR` and `MLR_STOP_FILE="$JOB_DIR/STOP"` so user scripts can poll `$MLR_STOP_FILE` and exit `75` cleanly on `job kill`.
-5. **Always Release Idle VMs**:
+6. **Always Release Idle VMs**:
    - Idle Colab VMs burn compute units. Always call `stop -s NAME --verify` when finished, and use `stop --orphans --prefix mlr-` during preflight/recovery.
 
 ## Authentication & Recovery
@@ -107,9 +110,9 @@ uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator job la
 uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator job progress `
   -s mlr-bench-a1 --job train --lines 40 --json
 
-# 3. Background wait (start with WaitMsBeforeAsync=500; exits 5 on preemption)
+# 3. Background wait (start with WaitMsBeforeAsync=500; 60s keepalive pings + 2x 404/401 fast-fail; exits 5 on preemption)
 uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator job wait `
-  -s mlr-bench-a1 --job train --poll 300s --report-every 15m --json
+  -s mlr-bench-a1 --job train --poll 300s --keepalive 60s --disconnect-threshold 2 --report-every 15m --json
 
 # 4. Graceful stop (touches STOP, waits grace period, then SIGTERM/SIGKILL PGID)
 uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator job kill `

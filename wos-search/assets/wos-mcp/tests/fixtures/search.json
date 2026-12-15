@@ -1,0 +1,18 @@
+{
+  "httpStatus": 200,
+  "origin": "https://webofscience.clarivate.cn",
+  "elapsedSeconds": 0.5,
+  "events": [
+    {"key": "searchInfo", "payload": {"QueryID": "fixture-query", "RecordsFound": 1, "RecordsAvailable": 1}},
+    {"key": "records", "payload": {"1": {
+      "colluid": "WOS:000961107300016", "coll": "WOS",
+      "doi": "10.1109/TGRS.2023.3250471",
+      "titles": {"item": {"en": [{"title": "RSVG: Exploring Data and Models for Visual Grounding on Remote Sensing Data"}]}, "source": {"en": [{"title": "IEEE TRANSACTIONS ON GEOSCIENCE AND REMOTE SENSING"}]}},
+      "names": {"author": {"en": [{"first_name": "Yang", "last_name": "Zhan", "wos_standard": "Zhan, Y"}]}},
+      "pub_info": {"pubyear": "2023", "vol": "61", "pubdate": "2023"},
+      "abstract": {"basic": {"en": {"abstract": "<p>A public bibliographic fixture &amp; example.</p>"}}},
+      "citation_related": {"counts": {"WOSCC": 202}}, "ref_count": 76
+    }}},
+    {"key": "analyze", "payload": {"DT.Value.6": {"Name": "DT", "Values": [{"Key": "DT.ARTICLE", "Value": 1}]}}}
+  ]
+}

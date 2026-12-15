@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import tempfile
 import time
 import traceback
 from datetime import datetime, timezone
@@ -15,7 +18,11 @@ from rich.console import Console
 from rich.table import Table
 
 from colab_drive_bridge import __version__
-from colab_drive_bridge.config import BridgeConfig, rclone_conf_has_custom_client_id
+from colab_drive_bridge.config import (
+    BridgeConfig,
+    extract_drive_oauth_from_rclone_conf,
+    rclone_conf_has_custom_client_id,
+)
 from colab_drive_bridge.guards import (
     require_sync_confirmation,
     validate_drive_rm_target,
@@ -25,8 +32,11 @@ from colab_drive_bridge.guards import (
     validate_vm_path,
 )
 from colab_drive_bridge.remote import (
+    STAGED_DRIVE_API_SCRIPT,
+    STAGED_DRIVE_OAUTH_JSON,
     render_background_job_script,
     render_bootstrap_script,
+    render_cleanup_oauth_script,
     render_job_inspect_python,
     render_job_signal_script,
     render_job_stop_script,
@@ -69,6 +79,7 @@ err_console = Console(stderr=True)
 _GLOBAL_STATE: dict[str, Any] = {
     "exec_timeout": None,
     "colab_config": None,
+    "backend": None,
     "verbose": False,
 }
 
@@ -83,6 +94,14 @@ def _main_callback(
         Optional[str],
         typer.Option("--colab-config", envvar="COLAB_CLI_CONFIG", help="Path to colab CLI session state file"),
     ] = None,
+    backend: Annotated[
+        Optional[str],
+        typer.Option(
+            "--backend",
+            envvar="COLAB_BRIDGE_BACKEND",
+            help="VM transfer backend: 'rclone' or 'drive-api' (pure Python Drive v3 REST API)",
+        ),
+    ] = None,
     verbose: Annotated[
         bool,
         typer.Option("--verbose", "-v", help="Show full tracebacks on error"),
@@ -90,6 +109,7 @@ def _main_callback(
 ) -> None:
     _GLOBAL_STATE["exec_timeout"] = exec_timeout
     _GLOBAL_STATE["colab_config"] = colab_config
+    _GLOBAL_STATE["backend"] = backend
     _GLOBAL_STATE["verbose"] = verbose
 
 
@@ -108,13 +128,16 @@ def _get_config(
     remote: str | None = None,
     root: str | None = None,
     exec_timeout: int | None = None,
+    backend: str | None = None,
 ) -> BridgeConfig:
     effective_timeout = exec_timeout if exec_timeout is not None else _GLOBAL_STATE.get("exec_timeout")
+    effective_backend = backend if backend is not None else _GLOBAL_STATE.get("backend")
     return BridgeConfig.from_env(
         remote_name=remote,
         hub_root=root,
         colab_config=_GLOBAL_STATE.get("colab_config"),
         exec_timeout=effective_timeout,
+        backend=effective_backend,
     )
 
 
@@ -660,44 +683,106 @@ def bootstrap(
     session: Annotated[str, typer.Option("--session", "-s", help="Colab session name")],
     remote: Annotated[Optional[str], typer.Option("--remote", "-r")] = None,
     root: Annotated[Optional[str], typer.Option("--root")] = None,
-    conf_only: Annotated[bool, typer.Option("--conf-only", help="Hot-reload rclone.conf only (skip installs)")] = False,
+    backend: Annotated[
+        Optional[str],
+        typer.Option("--backend", help="VM transfer backend: 'rclone' or 'drive-api'"),
+    ] = None,
+    conf_only: Annotated[bool, typer.Option("--conf-only", help="Hot-reload credentials only (skip installs)")] = False,
     exec_timeout: Annotated[Optional[int], typer.Option("--exec-timeout", help="Inactivity timeout (s)")] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON on stdout")] = False,
 ) -> None:
-    """Install rclone + zstd on a Colab VM and upload local rclone.conf via `colab upload`."""
+    """Bootstrap a Colab VM for Drive transfers (`rclone` or pure-Python `drive-api`)."""
 
     def _run() -> dict[str, Any]:
-        cfg = _get_config(remote=remote, root=root, exec_timeout=exec_timeout)
+        cfg = _get_config(remote=remote, root=root, exec_timeout=exec_timeout, backend=backend)
         conf = _require_rclone_conf(cfg)
         has_custom_cid = rclone_conf_has_custom_client_id(conf, cfg.remote_name)
         warning: str | None = None
-        if not has_custom_cid:
-            warning = (
-                f"Remote '{cfg.remote_name}' in {conf} has no custom client_id; "
-                "using rclone's shared client_id may be throttled. See SKILL.md to configure your own."
-            )
-            err_console.print(f"[yellow]WARNING:[/yellow] {warning}")
-
-        staged_conf = "/tmp/cdb_rclone.conf"
-        colab_upload(
-            session,
-            conf,
-            staged_conf,
-            colab_config=cfg.colab_config,
-            capture=True,
-        )
 
         hub_dirs = [
             cfg.resolve_remote("", default_subdir="snapshots"),
             cfg.resolve_remote("", default_subdir="files"),
             cfg.resolve_remote("", default_subdir="outputs"),
         ]
-        script = render_bootstrap_script(
-            remote_name=cfg.remote_name,
-            hub_dirs=hub_dirs,
-            staged_conf_path=staged_conf,
-            conf_only=conf_only,
-        )
+
+        if cfg.backend == "drive-api":
+            oauth_payload = extract_drive_oauth_from_rclone_conf(conf, cfg.remote_name)
+            tmp_oauth: Path | None = None
+            try:
+                # Write and explicitly CLOSE handle before colab_upload (Windows WinError 32 safety)
+                with tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".json", prefix="cdb_oauth_", encoding="utf-8", delete=False
+                ) as tf:
+                    json.dump(oauth_payload, tf)
+                    tf.flush()
+                    tmp_oauth = Path(tf.name)
+                try:
+                    os.chmod(tmp_oauth, 0o600)
+                except OSError:
+                    pass
+                colab_upload(
+                    session,
+                    tmp_oauth,
+                    STAGED_DRIVE_OAUTH_JSON,
+                    colab_config=cfg.colab_config,
+                    capture=True,
+                )
+            finally:
+                if tmp_oauth is not None:
+                    try:
+                        tmp_oauth.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+            vm_script = Path(__file__).resolve().with_name("vm_drive_api.py")
+            if not vm_script.is_file():
+                raise BridgeError(
+                    f"Bundled VM Drive API script not found at {vm_script}",
+                    error_class="UNKNOWN",
+                    exit_code=ExitCode.UNKNOWN,
+                    retryable=False,
+                )
+            vm_script_sha = hashlib.sha256(vm_script.read_bytes()).hexdigest()
+            colab_upload(
+                session,
+                vm_script,
+                STAGED_DRIVE_API_SCRIPT,
+                colab_config=cfg.colab_config,
+                capture=True,
+            )
+            script = render_bootstrap_script(
+                remote_name=cfg.remote_name,
+                hub_dirs=hub_dirs,
+                staged_conf_path=STAGED_DRIVE_OAUTH_JSON,
+                conf_only=conf_only,
+                backend="drive-api",
+                staged_script_path=STAGED_DRIVE_API_SCRIPT,
+                expected_script_sha256=vm_script_sha,
+            )
+        else:
+            if not has_custom_cid:
+                warning = (
+                    f"Remote '{cfg.remote_name}' in {conf} has no custom client_id; "
+                    "using rclone's shared client_id may be throttled. See SKILL.md to configure your own."
+                )
+                err_console.print(f"[yellow]WARNING:[/yellow] {warning}")
+
+            staged_conf = "/tmp/cdb_rclone.conf"
+            colab_upload(
+                session,
+                conf,
+                staged_conf,
+                colab_config=cfg.colab_config,
+                capture=True,
+            )
+            script = render_bootstrap_script(
+                remote_name=cfg.remote_name,
+                hub_dirs=hub_dirs,
+                staged_conf_path=staged_conf,
+                conf_only=conf_only,
+                backend="rclone",
+            )
+
         colab_exec_bash(
             session,
             script,
@@ -708,11 +793,13 @@ def bootstrap(
         )
         if not as_json:
             console.print(
-                f"[green]Colab session '{session}' is bridged to {cfg.remote_name}:{cfg.hub_root}/[/green]"
+                f"[green]Colab session '{session}' is bridged to {cfg.remote_name}:{cfg.hub_root}/ "
+                f"(backend={cfg.backend})[/green]"
             )
         return {
             "session": session,
             "remote": f"{cfg.remote_name}:{cfg.hub_root}/",
+            "backend": cfg.backend,
             "conf_only": conf_only,
             "custom_client_id": has_custom_cid,
             "warning": warning,
@@ -745,6 +832,7 @@ def push(
     ] = False,
     remote: Annotated[Optional[str], typer.Option("--remote", "-r")] = None,
     root: Annotated[Optional[str], typer.Option("--root")] = None,
+    backend: Annotated[Optional[str], typer.Option("--backend", help="VM transfer backend: 'rclone' or 'drive-api'")] = None,
     exec_timeout: Annotated[Optional[int], typer.Option("--exec-timeout", help="Inactivity timeout (s)")] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON on stdout")] = False,
 ) -> None:
@@ -755,7 +843,7 @@ def push(
         validate_remote_path_no_traversal(dest, label="destination Drive path")
         require_sync_confirmation(sync, yes)
 
-        cfg = _get_config(remote=remote, root=root, exec_timeout=exec_timeout)
+        cfg = _get_config(remote=remote, root=root, exec_timeout=exec_timeout, backend=backend)
         target = cfg.hub_path(dest) if hub_rel else cfg.resolve_remote(dest, default_subdir="files")
         op = "sync" if sync else "copy"
         script = render_transfer_script(
@@ -769,6 +857,7 @@ def push(
             checksum=checksum,
             dry_run=dry_run,
             exclude=exclude,
+            backend=cfg.backend,
         )
         colab_exec_bash(
             session,
@@ -780,7 +869,7 @@ def push(
         )
         if not as_json:
             console.print(f"[green]Pushed[/green] {src} -> {target}")
-        return {"session": session, "src": src, "target": target, "op": op, "dry_run": dry_run}
+        return {"session": session, "src": src, "target": target, "op": op, "backend": cfg.backend, "dry_run": dry_run}
 
     _execute("push", as_json, _run)
 
@@ -806,6 +895,7 @@ def pull(
     ] = False,
     remote: Annotated[Optional[str], typer.Option("--remote", "-r")] = None,
     root: Annotated[Optional[str], typer.Option("--root")] = None,
+    backend: Annotated[Optional[str], typer.Option("--backend", help="VM transfer backend: 'rclone' or 'drive-api'")] = None,
     exec_timeout: Annotated[Optional[int], typer.Option("--exec-timeout", help="Inactivity timeout (s)")] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON on stdout")] = False,
 ) -> None:
@@ -816,7 +906,7 @@ def pull(
         validate_vm_path(dest, label="destination VM path")
         require_sync_confirmation(sync, yes)
 
-        cfg = _get_config(remote=remote, root=root, exec_timeout=exec_timeout)
+        cfg = _get_config(remote=remote, root=root, exec_timeout=exec_timeout, backend=backend)
         source = cfg.hub_path(src) if hub_rel else cfg.resolve_remote(src, default_subdir="files")
         op = "sync" if sync else "copy"
         transfer_script = render_transfer_script(
@@ -830,6 +920,7 @@ def pull(
             checksum=checksum,
             dry_run=dry_run,
             exclude=exclude,
+            backend=cfg.backend,
         )
 
         if background:
@@ -840,11 +931,13 @@ def pull(
                 kind="pull",
                 meta={"source": source, "dest": dest, "op": op},
             )
+            bg_to = min(cfg.exec_timeout, 45)
             proc = colab_exec_bash(
                 session,
                 bg_script,
                 capture=True,
-                timeout=min(cfg.exec_timeout, 120),
+                timeout=bg_to,
+                local_timeout=bg_to,
                 colab_config=cfg.colab_config,
             )
             kv = _parse_kv_line(proc.stdout, "JOB_STARTED") or _parse_kv_line(proc.stdout, "JOB_ALREADY_RUNNING")
@@ -895,6 +988,7 @@ def pack(
     drive_chunk_size: Annotated[str, typer.Option("--drive-chunk-size", help="Google Drive upload chunk size")] = "128M",
     remote: Annotated[Optional[str], typer.Option("--remote", "-r")] = None,
     root: Annotated[Optional[str], typer.Option("--root")] = None,
+    backend: Annotated[Optional[str], typer.Option("--backend", help="VM transfer backend: 'rclone' or 'drive-api'")] = None,
     exec_timeout: Annotated[Optional[int], typer.Option("--exec-timeout", help="Inactivity timeout (s)")] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON on stdout")] = False,
 ) -> None:
@@ -910,7 +1004,7 @@ def pack(
                 exit_code=ExitCode.USAGE,
             )
 
-        cfg = _get_config(remote=remote, root=root, exec_timeout=exec_timeout)
+        cfg = _get_config(remote=remote, root=root, exec_timeout=exec_timeout, backend=backend)
         snap_dir = cfg.snapshot_dir(safe_name)
         created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -925,6 +1019,7 @@ def pack(
             stream=stream,
             drive_chunk_size=drive_chunk_size,
             tool_version=__version__,
+            backend=cfg.backend,
         )
         proc = colab_exec_bash(
             session,
@@ -959,6 +1054,7 @@ def unpack(
     force: Annotated[bool, typer.Option("--force", help="Overwrite existing destination directory")] = False,
     remote: Annotated[Optional[str], typer.Option("--remote", "-r")] = None,
     root: Annotated[Optional[str], typer.Option("--root")] = None,
+    backend: Annotated[Optional[str], typer.Option("--backend", help="VM transfer backend: 'rclone' or 'drive-api'")] = None,
     exec_timeout: Annotated[Optional[int], typer.Option("--exec-timeout", help="Inactivity timeout (s)")] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON on stdout")] = False,
 ) -> None:
@@ -969,7 +1065,7 @@ def unpack(
         if dest is not None:
             validate_vm_path(dest, label="destination VM path")
 
-        cfg = _get_config(remote=remote, root=root, exec_timeout=exec_timeout)
+        cfg = _get_config(remote=remote, root=root, exec_timeout=exec_timeout, backend=backend)
         snap_dir = cfg.snapshot_dir(safe_name)
         script = render_unpack_script(
             snap_dir=snap_dir,
@@ -977,6 +1073,7 @@ def unpack(
             verify=verify,
             stream=stream,
             force=force,
+            backend=cfg.backend,
         )
         proc = colab_exec_bash(
             session,
@@ -1041,9 +1138,10 @@ def watch_start(
     exclude: Annotated[list[str], typer.Option("--exclude", help="Additional glob patterns to exclude")] = [],
     remote: Annotated[Optional[str], typer.Option("--remote", "-r")] = None,
     root: Annotated[Optional[str], typer.Option("--root")] = None,
+    backend: Annotated[Optional[str], typer.Option("--backend", help="VM transfer backend: 'rclone' or 'drive-api'")] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON on stdout")] = False,
 ) -> None:
-    """Start a process-group-managed background periodic rclone copy daemon on the Colab VM."""
+    """Start a process-group-managed background periodic sync daemon on the Colab VM."""
 
     def _run() -> dict[str, Any]:
         validate_vm_path(src, label="watch source VM path")
@@ -1062,7 +1160,7 @@ def watch_start(
                 exit_code=ExitCode.USAGE,
             )
 
-        cfg = _get_config(remote=remote, root=root)
+        cfg = _get_config(remote=remote, root=root, backend=backend)
         target = cfg.hub_path(dest) if hub_rel else cfg.resolve_remote(dest, default_subdir="outputs")
         script = render_watch_start_script(
             tag=safe_tag,
@@ -1074,12 +1172,15 @@ def watch_start(
             max_delete=max_delete,
             min_age=min_age,
             bwlimit=bwlimit,
+            backend=cfg.backend,
         )
+        watch_to = min(cfg.exec_timeout, 45)
         proc = colab_exec_bash(
             session,
             script,
             capture=True,
-            timeout=min(cfg.exec_timeout, 120),
+            timeout=watch_to,
+            local_timeout=watch_to,
             colab_config=cfg.colab_config,
         )
         kv = _parse_kv_line(proc.stdout, "JOB_STARTED") or _parse_kv_line(proc.stdout, "JOB_ALREADY_RUNNING")
@@ -1118,11 +1219,13 @@ def watch_stop(
         safe_tag = validate_tag(tag)
         cfg = _get_config()
         script = render_job_stop_script(tag=safe_tag, grace_s=grace)
+        stop_to = min(cfg.exec_timeout, max(45, grace + 15))
         proc = colab_exec_bash(
             session,
             script,
             capture=True,
-            timeout=max(60, grace + 30),
+            timeout=stop_to,
+            local_timeout=stop_to,
             colab_config=cfg.colab_config,
         )
         stopped = "JOB_STOPPED" in proc.stdout
@@ -1145,7 +1248,14 @@ def watch_pause(
         safe_tag = validate_tag(tag)
         cfg = _get_config()
         script = render_job_signal_script(tag=safe_tag, sig="STOP")
-        colab_exec_bash(session, script, capture=True, timeout=60, colab_config=cfg.colab_config)
+        colab_exec_bash(
+            session,
+            script,
+            capture=True,
+            timeout=45,
+            local_timeout=45,
+            colab_config=cfg.colab_config,
+        )
         if not as_json:
             console.print(f"[yellow]Watcher '{safe_tag}' paused.[/yellow]")
         return {"session": session, "tag": safe_tag, "state": "paused"}
@@ -1165,7 +1275,14 @@ def watch_resume(
         safe_tag = validate_tag(tag)
         cfg = _get_config()
         script = render_job_signal_script(tag=safe_tag, sig="CONT")
-        colab_exec_bash(session, script, capture=True, timeout=60, colab_config=cfg.colab_config)
+        colab_exec_bash(
+            session,
+            script,
+            capture=True,
+            timeout=45,
+            local_timeout=45,
+            colab_config=cfg.colab_config,
+        )
         if not as_json:
             console.print(f"[green]Watcher '{safe_tag}' resumed.[/green]")
         return {"session": session, "tag": safe_tag, "state": "running"}
@@ -1191,7 +1308,12 @@ def watch_status(
             colab_config=cfg.colab_config,
         )
         if not as_json:
-            console.print(f"Watcher [bold]{safe_tag}[/bold]: state={info.get('state')} pgid={info.get('pgid')}")
+            extra_hb = ""
+            if info.get("last_ok_age_s") is not None:
+                extra_hb += f" last_ok_age={info['last_ok_age_s']}s"
+            if info.get("consecutive_failures"):
+                extra_hb += f" consecutive_failures={info['consecutive_failures']}"
+            console.print(f"Watcher [bold]{safe_tag}[/bold]: state={info.get('state')} pgid={info.get('pgid')}{extra_hb}")
         return info
 
     _execute("watch.status", as_json, _run)
@@ -1368,7 +1490,15 @@ def jobs_stop(
         safe_tag = validate_tag(tag)
         cfg = _get_config()
         script = render_job_stop_script(tag=safe_tag, grace_s=grace)
-        proc = colab_exec_bash(session, script, capture=True, timeout=max(60, grace + 30), colab_config=cfg.colab_config)
+        stop_to = min(cfg.exec_timeout, max(45, grace + 15))
+        proc = colab_exec_bash(
+            session,
+            script,
+            capture=True,
+            timeout=stop_to,
+            local_timeout=stop_to,
+            colab_config=cfg.colab_config,
+        )
         stopped = "JOB_STOPPED" in proc.stdout
         if not as_json:
             console.print(f"[green]Job '{safe_tag}' stopped.[/green]" if stopped else f"No job '{safe_tag}' found.")
@@ -1444,12 +1574,20 @@ def finish(
     retries: Annotated[int, typer.Option("--retries", help="Retry count for final push")] = 3,
     remote: Annotated[Optional[str], typer.Option("--remote", "-r")] = None,
     root: Annotated[Optional[str], typer.Option("--root")] = None,
+    backend: Annotated[Optional[str], typer.Option("--backend", help="VM transfer backend: 'rclone' or 'drive-api'")] = None,
     exec_timeout: Annotated[Optional[int], typer.Option("--exec-timeout", help="Inactivity timeout (s)")] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON on stdout")] = False,
 ) -> None:
     """Stop watchers, perform final backup with retries, and guarantee `colab stop` in finally."""
     t0 = time.monotonic()
-    cfg = _get_config(remote=remote, root=root, exec_timeout=exec_timeout)
+    try:
+        cfg = _get_config(remote=remote, root=root, exec_timeout=exec_timeout, backend=backend)
+    except BridgeError as exc:
+        if as_json:
+            emit_error("finish", exc.error_class, exc.message, exc.retryable)
+        else:
+            err_console.print(f"[red][{exc.error_class}][/red] {exc.message}")
+        raise typer.Exit(int(exc.exit_code))
 
     # Validate guardrails up front before touching the VM.
     try:
@@ -1482,7 +1620,8 @@ def finish(
                 session,
                 render_job_stop_script(tag=None, only_kind="watch", grace_s=30),
                 capture=True,
-                timeout=90,
+                timeout=45,
+                local_timeout=45,
                 colab_config=cfg.colab_config,
             )
         except Exception as exc:
@@ -1499,6 +1638,7 @@ def finish(
                 transfers=8,
                 checkers=16,
                 drive_chunk_size="128M",
+                backend=cfg.backend,
             )
             max_attempts = max(1, retries)
             for attempt in range(1, max_attempts + 1):
@@ -1534,6 +1674,7 @@ def finish(
                     snap_dir=snap_dir,
                     created_at=created_at,
                     tool_version=__version__,
+                    backend=cfg.backend,
                 )
                 colab_exec_bash(
                     session,
@@ -1552,6 +1693,18 @@ def finish(
     finally:
         should_stop = (not no_stop) and (not (failed and keep_on_fail))
         if should_stop:
+            if cfg.backend == "drive-api":
+                try:
+                    colab_exec_bash(
+                        session,
+                        render_cleanup_oauth_script(),
+                        capture=True,
+                        timeout=15,
+                        local_timeout=15,
+                        colab_config=cfg.colab_config,
+                    )
+                except Exception:
+                    pass
             try:
                 colab_stop(
                     session,

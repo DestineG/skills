@@ -32,6 +32,7 @@
       "properties": {
         "sha": { "type": "string", "minLength": 7 },
         "short": { "type": "string", "minLength": 7, "maxLength": 12 },
+        "initial_sha": { "type": ["string", "null"] },
         "branch": { "type": "string", "minLength": 1 },
         "dirty": { "type": "boolean" },
         "patch_sha256": { "type": ["string", "null"] }
@@ -48,8 +49,10 @@
         "AWAITING_DECISION",
         "PROVISIONING",
         "RUNNING",
+        "HOLDING",
         "PREEMPTED",
         "COLLECTING",
+        "HANDOFF_WAIT",
         "TEARDOWN",
         "DONE",
         "FAILED",
@@ -76,7 +79,11 @@
       "properties": {
         "gpu_priority": { "type": "array", "items": { "type": "string" } },
         "cu_budget": { "type": "number" },
-        "max_gpu_hours": { "type": "number" }
+        "max_gpu_hours": { "type": "number" },
+        "colab_config": { "type": ["string", "null"] },
+        "colab_config_host": { "type": ["string", "null"] },
+        "colab_config_name": { "type": ["string", "null"] },
+        "transfer_backend": { "type": ["string", "null"], "enum": ["drive-api", "rclone", null] }
       }
     },
     "stage0": {
@@ -131,8 +138,12 @@
           "gpu": { "type": "string" },
           "nvidia_smi_name": { "type": ["string", "null"] },
           "acquired_at": { "type": "string" },
+          "vm_born_at": { "type": ["string", "null"] },
           "released_at": { "type": ["string", "null"] },
           "end_reason": { "type": ["string", "null"] },
+          "settlement_mode": { "type": ["string", "null"] },
+          "reused_vm_from": { "type": ["string", "null"] },
+          "handed_off_to": { "type": ["string", "null"] },
           "cu_before": { "type": ["number", "null"] },
           "cu_after": { "type": ["number", "null"] },
           "official_rate_per_hr": { "type": ["number", "null"] }
@@ -145,11 +156,14 @@
       "additionalProperties": true,
       "properties": {
         "attempt": { "type": "integer", "minimum": 1 },
-        "session": { "type": "string" },
+        "session": { "type": ["string", "null"] },
         "gpu": { "type": "string" },
         "run_id": { "type": "string" },
+        "vm_born_at": { "type": ["string", "null"] },
         "active_job": { "type": ["string", "null"] },
-        "active_step": { "type": ["string", "null"] }
+        "active_step": { "type": ["string", "null"] },
+        "alert_seq": { "type": "integer", "minimum": 0 },
+        "alerts": { "type": "array" }
       }
     },
     "steps": {
@@ -164,7 +178,10 @@
           "last_error": { "type": ["string", "null"] },
           "gpu": { "type": ["string", "null"] },
           "marker": { "type": ["string", "null"] },
-          "run_id": { "type": ["string", "null"] }
+          "run_id": { "type": ["string", "null"] },
+          "kind": { "type": ["string", "null"] },
+          "duration_s": { "type": ["number", "null"] },
+          "gpu_metrics": { "type": ["object", "null"], "additionalProperties": true }
         }
       }
     },
@@ -174,7 +191,22 @@
       "additionalProperties": true,
       "properties": {
         "budget": { "type": "number" },
+        "mode": { "type": "string", "enum": ["per_vm", "strict_account"] },
         "consumed_total": { "type": "number" },
+        "consumed_own_est": { "type": "number" },
+        "account_delta_total": { "type": "number" },
+        "current_attempt_integrated_cu": { "type": "number" },
+        "current_attempt_contaminated": { "type": "boolean" },
+        "last_check_ts": { "type": ["string", "null"] },
+        "rate_source": { "type": ["string", "null"] },
+        "effective_rate_per_hr": { "type": ["number", "null"] },
+        "last_balance": { "type": ["number", "null"] },
+        "last_active_assignments": { "type": ["integer", "null"] },
+        "last_api_rate_per_hr": { "type": ["number", "null"] },
+        "min_account_balance": { "type": ["number", "null"] },
+        "account_delta_cap": { "type": ["number", "null"] },
+        "untracked_vm_burn_active": { "type": "boolean" },
+        "untracked_vm_burn_warnings": { "type": "integer", "minimum": 0 },
         "tripped": { "type": "boolean" },
         "contaminated": { "type": "boolean" }
       }
@@ -187,7 +219,10 @@
         "required": { "type": "boolean" },
         "done": { "type": "boolean" },
         "verified_at": { "type": ["string", "null"] },
-        "collected": { "type": "boolean" }
+        "collected": { "type": "boolean" },
+        "handed_off_to": { "type": ["string", "null"] },
+        "handed_off_session": { "type": ["string", "null"] },
+        "settlement_mode": { "type": ["string", "null"] }
       }
     },
     "lock": {
@@ -220,6 +255,45 @@
       "items": { "type": "string" }
     },
     "awaiting_decision": {
+      "type": ["object", "null"],
+      "additionalProperties": true
+    },
+    "smoke": {
+      "type": ["object", "null"],
+      "additionalProperties": true
+    },
+    "hold": {
+      "type": ["object", "null"],
+      "additionalProperties": true
+    },
+    "handoff": {
+      "type": ["object", "null"],
+      "additionalProperties": true
+    },
+    "reused_vm_from": {
+      "type": ["string", "null"]
+    },
+    "handed_off_to": {
+      "type": ["string", "null"]
+    },
+    "code_revisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "mixed_code_revisions": {
+      "type": "boolean"
+    },
+    "invalidated_ckpts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "env": {
       "type": ["object", "null"],
       "additionalProperties": true
     }

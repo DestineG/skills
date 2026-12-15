@@ -661,3 +661,53 @@ def test_p1_3_push_and_pull_hub_rel_option(monkeypatch) -> None:
     )
     assert res_pull.exit_code == 0
     assert json.loads(res_pull.stdout)["data"]["source"] == "gdrive:colab_hub/ckpt/run-01"
+
+
+# ---------------------------------------------------------------------------
+# Skill v0.2: watch.start / watch.stop tighten exec timeout to 45s (fail fast)
+# ---------------------------------------------------------------------------
+
+
+def test_v02_watch_start_and_stop_tighten_exec_timeout_to_45s(monkeypatch) -> None:
+    from colab_drive_bridge import runners
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_exec(session: str, script: str, **kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(dict(kw))
+        if "stop_one" in script:
+            return _completed("JOB_STOPPED tag=mlr-ckpt pgid=123\n")
+        return _completed("JOB_STARTED tag=mlr-ckpt pgid=123 log=/tmp/cdb/jobs/mlr-ckpt/log\n")
+
+    monkeypatch.setattr(cli, "colab_exec_bash", fake_exec)
+
+    r_start = runner.invoke(
+        app, ["watch", "start", "-s", "work", "/content/mlr/ckpt", "ckpt/r1", "--tag", "mlr-ckpt", "--json"]
+    )
+    assert r_start.exit_code == 0
+    assert calls[-1]["timeout"] == 45
+    assert calls[-1]["local_timeout"] == 45
+
+    r_stop = runner.invoke(app, ["watch", "stop", "-s", "work", "--tag", "mlr-ckpt", "--grace", "30", "--json"])
+    assert r_stop.exit_code == 0
+    assert calls[-1]["timeout"] == 45
+    assert calls[-1]["local_timeout"] == 45
+
+    r_stop_long = runner.invoke(app, ["watch", "stop", "-s", "work", "--tag", "mlr-ckpt", "--grace", "60", "--json"])
+    assert r_stop_long.exit_code == 0
+    assert calls[-1]["timeout"] == 75
+    assert calls[-1]["local_timeout"] == 75
+
+    # Verify colab_exec_python honors explicit local_timeout=45 and does not inflate short timeout<=60 to 120s
+    seen_local_timeouts: list[int | None] = []
+    monkeypatch.setattr(runners, "colab_cmd_prefix", lambda cfg=None: ["colab"])
+
+    def fake_run_local(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_local_timeouts.append(kw.get("timeout"))
+        return _completed("OK\n")
+
+    monkeypatch.setattr(runners, "run_local", fake_run_local)
+    runners.colab_exec_python("work", "print(1)", timeout=45, local_timeout=45)
+    runners.colab_exec_python("work", "print(1)", timeout=45)
+    runners.colab_exec_python("work", "print(1)", timeout=300)
+    assert seen_local_timeouts == [45, 55, 360]

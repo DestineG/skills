@@ -6,10 +6,11 @@ import json
 import os
 import socket
 import threading
+import time
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Mapping
 
 from colab_ml_runner.errors import ErrorClass, ExitCode, InvalidTransitionError, RunnerError
 
@@ -22,8 +23,10 @@ class RunState(str, Enum):
     AWAITING_DECISION = "AWAITING_DECISION"
     PROVISIONING = "PROVISIONING"
     RUNNING = "RUNNING"
+    HOLDING = "HOLDING"
     PREEMPTED = "PREEMPTED"
     COLLECTING = "COLLECTING"
+    HANDOFF_WAIT = "HANDOFF_WAIT"
     TEARDOWN = "TEARDOWN"
     DONE = "DONE"
     FAILED = "FAILED"
@@ -32,7 +35,14 @@ class RunState(str, Enum):
 
 TERMINAL_STATES = frozenset({RunState.DONE, RunState.FAILED, RunState.ABORTED})
 GPU_HOLDING_STATES = frozenset(
-    {RunState.PROVISIONING, RunState.RUNNING, RunState.PREEMPTED, RunState.COLLECTING}
+    {
+        RunState.PROVISIONING,
+        RunState.RUNNING,
+        RunState.HOLDING,
+        RunState.PREEMPTED,
+        RunState.COLLECTING,
+        RunState.HANDOFF_WAIT,
+    }
 )
 
 ALLOWED_TRANSITIONS: dict[RunState, frozenset[RunState]] = {
@@ -43,10 +53,25 @@ ALLOWED_TRANSITIONS: dict[RunState, frozenset[RunState]] = {
         {RunState.PROVISIONING, RunState.AWAITING_DECISION, RunState.TEARDOWN, RunState.FAILED, RunState.ABORTED}
     ),
     RunState.AWAITING_DECISION: frozenset({RunState.ACQUIRING, RunState.FAILED, RunState.ABORTED}),
-    RunState.PROVISIONING: frozenset({RunState.RUNNING, RunState.ACQUIRING, RunState.TEARDOWN}),
-    RunState.RUNNING: frozenset({RunState.COLLECTING, RunState.PREEMPTED, RunState.ACQUIRING, RunState.TEARDOWN}),
+    RunState.PROVISIONING: frozenset(
+        {RunState.RUNNING, RunState.HOLDING, RunState.ACQUIRING, RunState.PREEMPTED, RunState.TEARDOWN}
+    ),
+    RunState.RUNNING: frozenset(
+        {RunState.COLLECTING, RunState.HOLDING, RunState.PREEMPTED, RunState.ACQUIRING, RunState.TEARDOWN}
+    ),
+    RunState.HOLDING: frozenset(
+        {
+            RunState.RUNNING,
+            RunState.PROVISIONING,
+            RunState.ACQUIRING,
+            RunState.COLLECTING,
+            RunState.PREEMPTED,
+            RunState.TEARDOWN,
+        }
+    ),
     RunState.PREEMPTED: frozenset({RunState.ACQUIRING, RunState.TEARDOWN}),
-    RunState.COLLECTING: frozenset({RunState.TEARDOWN}),
+    RunState.COLLECTING: frozenset({RunState.HANDOFF_WAIT, RunState.TEARDOWN}),
+    RunState.HANDOFF_WAIT: frozenset({RunState.DONE, RunState.TEARDOWN}),
     RunState.TEARDOWN: frozenset({RunState.DONE, RunState.FAILED, RunState.ABORTED}),
     RunState.DONE: frozenset(),
     RunState.FAILED: frozenset(),
@@ -64,13 +89,153 @@ def parse_iso_utc(ts: str) -> datetime:
     return datetime.fromisoformat(ts)
 
 
+def _normalize_local_path_str(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    try:
+        return str(Path(cleaned).expanduser().resolve())
+    except OSError:
+        return str(Path(cleaned).expanduser())
+
+
+def _is_safe_config_basename(name: Any) -> bool:
+    if not isinstance(name, str):
+        return False
+    s = name.strip()
+    if not s or s in (".", ".."):
+        return False
+    if "/" in s or "\\" in s or ":" in s:
+        return False
+    return Path(s).name == s
+
+
+def normalize_colab_config_fields(
+    colab_config: str | None,
+    *,
+    host: str | None = None,
+) -> dict[str, str | None]:
+    """Build host-scoped local path + portable basename metadata for `run_state.config`."""
+    norm = _normalize_local_path_str(colab_config)
+    if not norm:
+        return {
+            "colab_config": None,
+            "colab_config_host": None,
+            "colab_config_name": None,
+        }
+    return {
+        "colab_config": norm,
+        "colab_config_host": host if host is not None else socket.gethostname(),
+        "colab_config_name": Path(norm).name or None,
+    }
+
+
+def sanitize_state_for_drive(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a Drive-safe copy of `run_state.json` stripping host-local `colab_config` paths.
+
+    Preserves only portable `config.colab_config_name` so Windows/Linux absolute paths and
+    usernames never leak into Drive or collide across hosts.
+    """
+    cloned = json.loads(json.dumps(data, ensure_ascii=False))
+    cfg = cloned.get("config")
+    if isinstance(cfg, dict):
+        cfg.pop("colab_config", None)
+        cfg.pop("colab_config_host", None)
+    return cloned
+
+
+def resolve_colab_config(
+    cli_opt: str | None = None,
+    state_data: Mapping[str, Any] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    current_host: str | None = None,
+    home_dir: Path | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve effective `COLAB_CLI_CONFIG` path and optional stderr hint.
+
+    Precedence:
+    - New/global commands (`state_data is None`):
+      `--colab-config` > `$COLAB_CLI_CONFIG` > `None`
+    - Existing-run commands (`state_data is not None`):
+      1. Explicit `--colab-config`
+      2. Persisted `config.colab_config` when `colab_config_host in (None, current_host)` and file exists
+         (intentionally takes priority over ambient `$COLAB_CLI_CONFIG` to prevent cross-track Track A/B mismatch)
+      3. Ambient `$COLAB_CLI_CONFIG` (cross-machine fallback)
+      4. Portable `~/.config/colab-cli/<colab_config_name>` (strictly basename-validated against path traversal)
+      5. `None` (with actionable warning if persisted config was recorded on another host or deleted)
+    """
+    env_map = os.environ if env is None else env
+    host = current_host if current_host is not None else socket.gethostname()
+    home = home_dir if home_dir is not None else Path.home()
+
+    cli_norm = _normalize_local_path_str(cli_opt)
+    if cli_norm:
+        return cli_norm, None
+
+    env_norm = _normalize_local_path_str(env_map.get("COLAB_CLI_CONFIG"))
+
+    if state_data is None:
+        return env_norm, None
+
+    cfg = state_data.get("config") if isinstance(state_data, Mapping) else None
+    cfg_dict = cfg if isinstance(cfg, Mapping) else {}
+    persisted_raw = cfg_dict.get("colab_config")
+    persisted_host = cfg_dict.get("colab_config_host")
+    persisted_name = cfg_dict.get("colab_config_name")
+
+    if isinstance(persisted_raw, str) and persisted_raw.strip():
+        same_host = (persisted_host is None) or (str(persisted_host) == host)
+        p_path = Path(persisted_raw).expanduser()
+        if same_host and p_path.is_file():
+            resolved = _normalize_local_path_str(str(p_path))
+            warn: str | None = None
+            if env_norm and resolved and os.path.normcase(env_norm) != os.path.normcase(resolved):
+                warn = (
+                    f"[mlr] INFO: using run's persisted colab_config '{resolved}' instead of ambient "
+                    f"COLAB_CLI_CONFIG '{env_norm}' (pass --colab-config to override)."
+                )
+            return resolved, warn
+
+    if env_norm:
+        return env_norm, None
+
+    if _is_safe_config_basename(persisted_name):
+        candidate = home / ".config" / "colab-cli" / str(persisted_name).strip()
+        if candidate.is_file():
+            return _normalize_local_path_str(str(candidate)), None
+
+    if (isinstance(persisted_raw, str) and persisted_raw.strip()) or (
+        isinstance(persisted_name, str) and persisted_name.strip()
+    ):
+        hint_target = str(persisted_name or persisted_raw)
+        return None, (
+            f"[mlr] WARNING: persisted colab_config '{hint_target}' is not available on host '{host}'; "
+            "falling back to default colab-cli config (pass --colab-config <path> to specify explicitly)."
+        )
+
+    return None, None
+
+
 class StateStore:
     """Manages a single run's `run_state.json` with strict transitions and atomic writes."""
 
-    def __init__(self, state_path: Path, data: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        state_path: Path,
+        data: dict[str, Any],
+        *,
+        on_transition: Callable[[str, str, str], None] | None = None,
+    ) -> None:
         self.state_path = state_path
         self.data = data
         self._io_lock = threading.RLock()
+        self._on_transition = on_transition
+
+    def set_transition_callback(self, cb: Callable[[str, str, str], None] | None) -> None:
+        self._on_transition = cb
 
     @classmethod
     def create_initial(
@@ -89,8 +254,26 @@ class StateStore:
         cu_budget: float,
         max_gpu_hours: float,
         step_ids: list[str],
+        colab_config: str | None = None,
+        transfer_backend: str | None = None,
+        cu_budget_mode: str = "per_vm",
+        min_account_balance: float | None = None,
+        account_delta_cap: float | None = None,
+        account_id: str | None = None,
     ) -> "StateStore":
         now = utc_now_iso()
+        config_block: dict[str, Any] = {
+            "gpu_priority": list(gpu_priority),
+            "cu_budget": cu_budget,
+            "max_gpu_hours": max_gpu_hours,
+        }
+        if colab_config:
+            config_block.update(normalize_colab_config_fields(colab_config))
+        if transfer_backend:
+            config_block["transfer_backend"] = transfer_backend
+        eff_acct = (account_id or os.environ.get("COLAB_MLR_ACCOUNT_ID") or "").strip()
+        if eff_acct:
+            config_block["account_id"] = eff_acct
         data: dict[str, Any] = {
             "schema_version": 1,
             "run_key": run_key,
@@ -105,11 +288,7 @@ class StateStore:
             "plan_sha256": plan_sha256,
             "state": RunState.INIT.value,
             "state_history": [{"state": RunState.INIT.value, "ts": now, "note": "initialized"}],
-            "config": {
-                "gpu_priority": list(gpu_priority),
-                "cu_budget": cu_budget,
-                "max_gpu_hours": max_gpu_hours,
-            },
+            "config": config_block,
             "stage0": {
                 "status": "pending",
                 "session": None,
@@ -131,8 +310,24 @@ class StateStore:
             },
             "cu": {
                 "budget": cu_budget,
+                "mode": cu_budget_mode,
                 "consumed_prior_attempts": 0.0,
                 "consumed_total": 0.0,
+                "consumed_own_est": 0.0,
+                "account_delta_prior_attempts": 0.0,
+                "account_delta_total": 0.0,
+                "current_attempt_num": 0,
+                "current_attempt_integrated_cu": 0.0,
+                "current_attempt_contaminated": False,
+                "last_check_ts": None,
+                "rate_source": None,
+                "effective_rate_per_hr": None,
+                "last_balance": None,
+                "last_active_assignments": None,
+                "last_api_rate_per_hr": None,
+                "min_account_balance": min_account_balance,
+                "account_delta_cap": account_delta_cap,
+                "untracked_vm_burn_warnings": 0,
                 "tripped": False,
                 "contaminated": False,
             },
@@ -181,6 +376,11 @@ class StateStore:
             self.data["teardown"]["required"] = True
         self.touch_heartbeat(save=False)
         self.save()
+        if self._on_transition is not None:
+            try:
+                self._on_transition(current.value, target.value, note)
+            except Exception:
+                pass
 
     def touch_heartbeat(self, *, save: bool = True) -> None:
         with self._io_lock:
@@ -235,7 +435,12 @@ class StateStore:
                 exit_code=ExitCode.GUARDRAIL,
             )
 
-    def start_heartbeat_thread(self, *, interval_s: float = 60.0) -> "HeartbeatHandle":
+    def start_heartbeat_thread(
+        self,
+        *,
+        interval_s: float = 60.0,
+        error_callback: Callable[[Exception], None] | None = None,
+    ) -> "HeartbeatHandle":
         """Start a daemon thread that refreshes lock.heartbeat_at every `interval_s` seconds (B10)."""
         stop_event = threading.Event()
 
@@ -243,8 +448,12 @@ class StateStore:
             while not stop_event.wait(interval_s):
                 try:
                     self.touch_heartbeat(save=True)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if error_callback is not None:
+                        try:
+                            error_callback(exc)
+                        except Exception:
+                            pass
 
         thread = threading.Thread(target=_loop, name=f"mlr-hb-{self.run_key}", daemon=True)
         thread.start()
@@ -268,14 +477,34 @@ class StateStore:
             {"state": self.state.value, "ts": utc_now_iso(), "note": f"excluded GPU {name}: {reason}"}
         )
 
+    def set_colab_config(self, colab_config: str | None, *, save: bool = True) -> None:
+        """Persist host-scoped `colab_config` + portable `colab_config_name` under `config`."""
+        fields = normalize_colab_config_fields(colab_config)
+        if not fields["colab_config"]:
+            return
+        with self._io_lock:
+            cfg = self.data.setdefault("config", {})
+            changed = any(cfg.get(k) != v for k, v in fields.items())
+            if changed:
+                cfg.update(fields)
+                if save:
+                    self.save()
+
     def save(self) -> None:
-        """Atomically write run_state.json via temp file + os.replace."""
+        """Atomically write run_state.json via temp file + os.replace with Windows PermissionError retry."""
         with self._io_lock:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = self.state_path.with_suffix(".json.tmp")
             content = json.dumps(self.data, indent=2, ensure_ascii=False) + "\n"
             tmp_path.write_text(content, encoding="utf-8")
-            os.replace(tmp_path, self.state_path)
+            for delay_s in (0.05, 0.15, 0.30, None):
+                try:
+                    os.replace(tmp_path, self.state_path)
+                    return
+                except PermissionError:
+                    if delay_s is None:
+                        raise
+                    time.sleep(delay_s)
 
 
 class HeartbeatHandle:

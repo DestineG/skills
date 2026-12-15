@@ -21,6 +21,9 @@ DEFAULT_JOBS_BASE_DIR = "/content/mlr/jobs"
 DEFAULT_JOB_CWD = "/content/mlr/code"
 MAX_PROGRESS_TIMEOUT_S = 60.0
 GRACEFUL_STOP_EXIT_CODE = 75
+DEFAULT_KEEPALIVE_S = 60.0
+DEFAULT_DISCONNECT_THRESHOLD = 2
+DISCONNECT_CONFIRM_DELAY_S = 5.0
 
 _JOB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -29,6 +32,7 @@ _LAUNCH_MARKER = "COLAB_OP_JOB_LAUNCH::"
 _ALREADY_RUNNING_MARKER = "COLAB_OP_JOB_ALREADY_RUNNING::"
 _PROGRESS_MARKER = "COLAB_OP_JOB_PROGRESS::"
 _KILL_MARKER = "COLAB_OP_JOB_KILL::"
+_KEEPALIVE_MARKER = "COLAB_OP_KEEPALIVE::OK"
 
 
 def validate_job_name(job: str) -> str:
@@ -133,7 +137,7 @@ def render_run_script(
 
     Guarantees:
     - Never embeds secret values from `--env` into `run.sh` (sources `job_dir/env` silently instead).
-    - Exports `MLR_JOB_DIR` and `MLR_STOP_FILE="$JOB_DIR/STOP"` for cooperative shutdown.
+    - Exports `MLR_JOB_DIR`, `MLR_STOP_FILE="$JOB_DIR/STOP"`, and `MLR_PROGRESS_FILE="$JOB_DIR/progress.json"`.
     - Never uses `source activate`; injects `<venv>/bin` into `PATH` and sets `MLR_VENV_PYTHON`.
     - Maintains a periodic heartbeat file while the command runs.
     - Atomically records the exact exit code (including 75 for graceful STOP).
@@ -148,6 +152,7 @@ def render_run_script(
         f"WORK_DIR={q_cwd}",
         'export MLR_JOB_DIR="$JOB_DIR"',
         'export MLR_STOP_FILE="$JOB_DIR/STOP"',
+        'export MLR_PROGRESS_FILE="$JOB_DIR/progress.json"',
         'mkdir -p "$JOB_DIR" "$WORK_DIR"',
         'cd "$WORK_DIR"',
     ]
@@ -327,7 +332,7 @@ if not os.path.isfile(ec_existing):
             except ValueError:
                 pass
 
-for stale in ("exit_code", "exit_code.tmp", "STOP"):
+for stale in ("exit_code", "exit_code.tmp", "STOP", "progress.json", "progress.json.tmp"):
     p = os.path.join(job_dir, stale)
     if os.path.exists(p):
         os.remove(p)
@@ -428,8 +433,104 @@ import json, os, subprocess, time
 
 {_proc_alive_helper_py()}
 
+def _collect_host_ram():
+    try:
+        if not os.path.isfile("/proc/meminfo"):
+            return None
+        mi = {{}}
+        with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    parts = v.strip().split()
+                    if parts and parts[0].isdigit():
+                        mi[k.strip()] = int(parts[0])
+        tot_kb = mi.get("MemTotal")
+        avail_kb = mi.get("MemAvailable", mi.get("MemFree"))
+        if not tot_kb or tot_kb <= 0 or avail_kb is None:
+            return None
+        shm_used_mb = None
+        try:
+            if os.path.isdir("/dev/shm") and hasattr(os, "statvfs"):
+                sv = os.statvfs("/dev/shm")
+                shm_used_mb = round(max(0, (sv.f_blocks - sv.f_bavail) * sv.f_frsize) / (1024.0 * 1024.0), 1)
+        except Exception:
+            shm_used_mb = None
+        return {{
+            "total_mb": round(tot_kb / 1024.0, 1),
+            "avail_mb": round(avail_kb / 1024.0, 1),
+            "used_pct": round(max(0.0, min(100.0, (1.0 - (avail_kb / float(tot_kb))) * 100.0)), 2),
+            "shm_used_mb": shm_used_mb,
+        }}
+    except Exception:
+        return None
+
+def _collect_proc_tree_metrics(seed_ids):
+    if not seed_ids or not os.path.isdir("/proc"):
+        return None, None
+    try:
+        clk_tck = float(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100.0
+        if clk_tck <= 0:
+            clk_tck = 100.0
+    except Exception:
+        clk_tck = 100.0
+    procs = {{}}
+    try:
+        entries = os.listdir("/proc")
+    except Exception:
+        return None, None
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            with open(f"/proc/{{pid}}/stat", "r", encoding="utf-8", errors="replace") as sf:
+                raw = sf.read()
+            rparen = raw.rfind(")")
+            if rparen == -1:
+                continue
+            fields = raw[rparen + 1:].strip().split()
+            if len(fields) < 15:
+                continue
+            ppid = int(fields[1])
+            pgrp = int(fields[2])
+            ticks = int(fields[11]) + int(fields[12]) + int(fields[13]) + int(fields[14])
+            procs[pid] = (ppid, pgrp, ticks)
+        except Exception:
+            continue
+    if not procs:
+        return None, None
+    seeds = set(seed_ids)
+    tree = {{p for p, (_pp, pg, _tk) in procs.items() if p in seeds or pg in seeds}}
+    if not tree:
+        return None, None
+    changed = True
+    while changed:
+        changed = False
+        tree_pgrps = {{procs[p][1] for p in tree if p in procs}} | seeds
+        for p, (pp, pg, _tk) in procs.items():
+            if p not in tree and (pp in tree or pg in tree_pgrps):
+                tree.add(p)
+                changed = True
+    total_ticks = sum(procs[p][2] for p in tree if p in procs)
+    total_rss_kb = 0
+    for p in tree:
+        try:
+            with open(f"/proc/{{p}}/status", "r", encoding="utf-8", errors="replace") as sfh:
+                for ln in sfh:
+                    if ln.startswith("VmRSS:"):
+                        parts = ln.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            total_rss_kb += int(parts[1])
+                        break
+        except Exception:
+            continue
+    return round(total_ticks / clk_tck, 3), round(total_rss_kb / 1024.0, 1)
+
 job_dir = {job_dir!r}
 tail_n = {tail_lines}
+now_wall = time.time()
+sample_mono_s = round(time.monotonic(), 3)
 
 if not os.path.isdir(job_dir):
     out = {{
@@ -441,7 +542,15 @@ if not os.path.isdir(job_dir):
         "lost": False,
         "heartbeat_age_s": None,
         "log_tail": "",
+        "log_bytes": 0,
+        "log_mtime_age_s": None,
+        "progress": None,
+        "progress_mtime_age_s": None,
         "gpu": None,
+        "host_ram": None,
+        "pg_cpu_s": None,
+        "pg_rss_mb": None,
+        "sample_mono_s": sample_mono_s,
     }}
     print({_PROGRESS_MARKER!r} + json.dumps(out), flush=True)
 else:
@@ -449,7 +558,8 @@ else:
     ec_path = os.path.join(job_dir, "exit_code")
     if os.path.isfile(ec_path):
         try:
-            exit_code = int(open(ec_path, encoding="utf-8").read().strip())
+            with open(ec_path, encoding="utf-8") as efh:
+                exit_code = int(efh.read().strip())
         except Exception:
             exit_code = None
 
@@ -457,11 +567,15 @@ else:
     pid_path = os.path.join(job_dir, "pid")
     pgid_path = os.path.join(job_dir, "pgid")
     target_id = None
+    seed_ids = []
     for p in (pid_path, pgid_path):
         if os.path.isfile(p):
             try:
-                target_id = int(open(p, encoding="utf-8").read().strip())
-                break
+                with open(p, encoding="utf-8") as pfh:
+                    val = int(pfh.read().strip())
+                seed_ids.append(val)
+                if target_id is None:
+                    target_id = val
             except Exception:
                 pass
     if target_id is not None:
@@ -479,14 +593,38 @@ else:
     hb_age = None
     hb_path = os.path.join(job_dir, "heartbeat")
     if os.path.isfile(hb_path):
-        hb_age = round(max(0.0, time.time() - os.path.getmtime(hb_path)), 2)
+        hb_age = round(max(0.0, now_wall - os.path.getmtime(hb_path)), 2)
 
     log_tail = ""
+    log_bytes = 0
+    log_mtime_age_s = None
     log_path = os.path.join(job_dir, "log")
-    if os.path.isfile(log_path) and tail_n > 0:
-        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
-            all_lines = fh.readlines()
-        log_tail = "".join(all_lines[-tail_n:])
+    if os.path.isfile(log_path):
+        try:
+            st_log = os.stat(log_path)
+            log_bytes = int(st_log.st_size)
+            log_mtime_age_s = round(max(0.0, now_wall - st_log.st_mtime), 2)
+        except Exception:
+            pass
+        if tail_n > 0:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                all_lines = fh.readlines()
+            log_tail = "".join(all_lines[-tail_n:])
+
+    progress_obj = None
+    progress_mtime_age_s = None
+    prog_path = os.path.join(job_dir, "progress.json")
+    if os.path.isfile(prog_path):
+        try:
+            st_p = os.stat(prog_path)
+            progress_mtime_age_s = round(max(0.0, now_wall - st_p.st_mtime), 2)
+            if st_p.st_size <= 65536:
+                with open(prog_path, "r", encoding="utf-8", errors="replace") as prfh:
+                    parsed_p = json.loads(prfh.read())
+                if isinstance(parsed_p, dict):
+                    progress_obj = parsed_p
+        except Exception:
+            pass
 
     gpu_info = None
     try:
@@ -503,6 +641,9 @@ else:
     except Exception:
         gpu_info = None
 
+    host_ram = _collect_host_ram()
+    pg_cpu_s, pg_rss_mb = _collect_proc_tree_metrics(seed_ids) if state == "running" else (None, None)
+
     out = {{
         "job": {job_id!r},
         "session": {session!r},
@@ -512,7 +653,15 @@ else:
         "lost": lost,
         "heartbeat_age_s": hb_age,
         "log_tail": log_tail,
+        "log_bytes": log_bytes,
+        "log_mtime_age_s": log_mtime_age_s,
+        "progress": progress_obj,
+        "progress_mtime_age_s": progress_mtime_age_s,
         "gpu": gpu_info,
+        "host_ram": host_ram,
+        "pg_cpu_s": pg_cpu_s,
+        "pg_rss_mb": pg_rss_mb,
+        "sample_mono_s": sample_mono_s,
     }}
     print({_PROGRESS_MARKER!r} + json.dumps(out), flush=True)
 """.strip()
@@ -533,6 +682,27 @@ else:
     return data
 
 
+def keepalive_ping(
+    session: str,
+    *,
+    timeout_s: float = 15.0,
+    config: OperatorConfig | None = None,
+    run_fn: Callable[..., ColabResult] = run_colab,
+) -> bool:
+    """Send a zero-overhead kernel keepalive ping to keep long-wait sessions warm and detect 404/401 drops early."""
+    clamped = min(max(5.0, float(timeout_s)), 30.0)
+    res = exec_code(
+        session,
+        f"print({_KEEPALIVE_MARKER!r}, flush=True)\n",
+        config=config,
+        timeout_s=clamped,
+        local_timeout_s=max(clamped + 5.0, 20.0),
+        retries=0,
+        run_fn=run_fn,
+    )
+    return _KEEPALIVE_MARKER in (res.stdout or "")
+
+
 def job_wait(
     session: str,
     job: str,
@@ -542,6 +712,8 @@ def job_wait(
     max_wait_s: float | None = None,
     lines: int = 40,
     base_dir: str = DEFAULT_JOBS_BASE_DIR,
+    keepalive_s: float = DEFAULT_KEEPALIVE_S,
+    disconnect_threshold: int = DEFAULT_DISCONNECT_THRESHOLD,
     config: OperatorConfig | None = None,
     run_fn: Callable[..., ColabResult] = run_colab,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -550,6 +722,11 @@ def job_wait(
 ) -> dict[str, Any]:
     """Poll `job_progress` until the job exits, session is preempted (exit 5), or `max_wait_s` expires.
 
+    - Sends lightweight keepalive heartbeats every `keepalive_s` (default 60s) when `poll_s > keepalive_s`,
+      preventing idle disconnects and detecting session drops well before a long poll sleep finishes.
+    - Early-stop disconnect guard: on consecutive `disconnect_threshold` (default 2) `404/401`
+      (`NOT_FOUND` / `AUTH`) responses, immediately fast-fails with a clear stderr alert and structured
+      `details={"disconnect_fast_fail": True, ...}` instead of spinning.
     - Exit code 5 (NOT_FOUND) is reserved strictly for Colab session loss/preemption.
     - If the job directory does not exist (`state == "missing"`), exits 1 (UNKNOWN) with
       `details={"state": "missing", ...}`.
@@ -557,8 +734,41 @@ def job_wait(
     err_out = stderr_stream if stderr_stream is not None else sys.stderr
     start_ts = clock_fn()
     last_report_ts = start_ts
+    threshold = max(1, int(disconnect_threshold))
+    keepalive_interval = max(0.0, float(keepalive_s))
 
     consecutive_transient = 0
+    consecutive_disconnect = 0
+    keepalive_pings = 0
+
+    def _raise_disconnect_fast_fail(exc: OperatorError, *, source: str) -> None:
+        waited = round(max(0.0, clock_fn() - start_ts), 3)
+        print(
+            f"[job-wait] FAST-FAIL: session '{session}' lost after {consecutive_disconnect} consecutive "
+            f"{exc.error_class.value} (404/401) responses ({source}); aborting wait immediately.",
+            file=err_out,
+            flush=True,
+        )
+        merged_details = {
+            **(exc.details or {}),
+            "disconnect_fast_fail": True,
+            "consecutive_disconnects": consecutive_disconnect,
+            "disconnect_threshold": threshold,
+            "disconnect_source": source,
+            "session": session,
+            "job": job,
+            "waited_s": waited,
+            "keepalive_pings": keepalive_pings,
+        }
+        raise OperatorError(
+            exc.error_class,
+            f"{exc.message} [fast-fail after {consecutive_disconnect} consecutive {exc.error_class.value} (404/401) errors]",
+            retryable=False,
+            exit_code=exc.exit_code,
+            raw_output=exc.raw_output,
+            details=merged_details,
+        ) from exc
+
     while True:
         try:
             info = job_progress(
@@ -570,7 +780,27 @@ def job_wait(
                 run_fn=run_fn,
             )
             consecutive_transient = 0
+            consecutive_disconnect = 0
         except OperatorError as exc:
+            if exc.error_class in (ErrorClass.NOT_FOUND, ErrorClass.AUTH):
+                consecutive_disconnect += 1
+                print(
+                    f"[job-wait] ALERT: session disconnect/auth signal ({consecutive_disconnect}/{threshold}) "
+                    f"polling '{job}' on '{session}' ({exc.error_class.value}): {exc.message}",
+                    file=err_out,
+                    flush=True,
+                )
+                if consecutive_disconnect >= threshold:
+                    _raise_disconnect_fast_fail(exc, source="job_progress")
+                elapsed = clock_fn() - start_ts
+                confirm_delay = min(DISCONNECT_CONFIRM_DELAY_S, max(0.0, float(poll_s)))
+                if max_wait_s is not None:
+                    confirm_delay = min(confirm_delay, max(0.0, max_wait_s - elapsed))
+                    if elapsed >= max_wait_s:
+                        _raise_disconnect_fast_fail(exc, source="job_progress")
+                if confirm_delay > 0:
+                    sleep_fn(confirm_delay)
+                continue
             if exc.error_class == ErrorClass.TRANSIENT and consecutive_transient < 5:
                 consecutive_transient += 1
                 backoff = min(30.0, 2.0 ** consecutive_transient)
@@ -586,6 +816,7 @@ def job_wait(
         state = info.get("state")
         if state == "exited":
             info["waited_s"] = round(max(0.0, clock_fn() - start_ts), 3)
+            info["keepalive_pings"] = keepalive_pings
             return info
         if state == "missing":
             raise OperatorError(
@@ -610,7 +841,7 @@ def job_wait(
             gpu_str = f"gpu_util={gpu['util']}% mem={gpu['mem_used']}MB" if gpu else "gpu=none"
             print(
                 f"[job-wait] job={job} state={state} elapsed={int(elapsed)}s "
-                f"hb_age={info.get('heartbeat_age_s')}s {gpu_str}",
+                f"hb_age={info.get('heartbeat_age_s')}s keepalives={keepalive_pings} {gpu_str}",
                 file=err_out,
                 flush=True,
             )
@@ -626,7 +857,54 @@ def job_wait(
                     retryable=True,
                     exit_code=ExitCode.WAIT_TIMEOUT,
                 )
-        sleep_fn(sleep_for)
+
+        if keepalive_interval > 0 and sleep_for > keepalive_interval:
+            remaining_sleep = sleep_for
+            early_probe = False
+            while remaining_sleep > keepalive_interval:
+                sleep_fn(keepalive_interval)
+                remaining_sleep -= keepalive_interval
+                elapsed_ka = clock_fn() - start_ts
+                if max_wait_s is not None and elapsed_ka >= max_wait_s:
+                    raise OperatorError(
+                        ErrorClass.WAIT_TIMEOUT,
+                        f"Timed out after {elapsed_ka:.1f}s waiting for job '{job}' on session '{session}'.",
+                        retryable=True,
+                        exit_code=ExitCode.WAIT_TIMEOUT,
+                    )
+                try:
+                    keepalive_ping(session, config=config, run_fn=run_fn)
+                    keepalive_pings += 1
+                    consecutive_disconnect = 0
+                    consecutive_transient = 0
+                except OperatorError as exc:
+                    if exc.error_class in (ErrorClass.NOT_FOUND, ErrorClass.AUTH):
+                        consecutive_disconnect += 1
+                        print(
+                            f"[job-wait] ALERT: session disconnect/auth signal ({consecutive_disconnect}/{threshold}) "
+                            f"during keepalive on '{session}' ({exc.error_class.value}): {exc.message}",
+                            file=err_out,
+                            flush=True,
+                        )
+                        if consecutive_disconnect >= threshold:
+                            _raise_disconnect_fast_fail(exc, source="keepalive")
+                        confirm_delay = min(DISCONNECT_CONFIRM_DELAY_S, remaining_sleep)
+                        if confirm_delay > 0:
+                            sleep_fn(confirm_delay)
+                        early_probe = True
+                        break
+                    if exc.error_class == ErrorClass.TRANSIENT:
+                        print(
+                            f"[job-wait] keepalive transient warning on '{session}': {exc.message}",
+                            file=err_out,
+                            flush=True,
+                        )
+                        continue
+                    raise
+            if not early_probe and remaining_sleep > 0:
+                sleep_fn(remaining_sleep)
+        else:
+            sleep_fn(sleep_for)
 
 
 def job_kill(
