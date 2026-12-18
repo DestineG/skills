@@ -88,6 +88,7 @@ function focusData() {
   const ids = new Set(
     cards.map((c) => c.event?.id || c.eventId || c.id).filter(isUUID),
   );
+  const groupsById = new Map();
   const events = Array.from(ids, (id) => {
     const e = sag("show", id);
     check(e.id === id, "FOCUS_MISMATCH");
@@ -95,6 +96,7 @@ function focusData() {
     const groups = cards.filter(
       (c) => (c.event?.id || c.eventId || c.id) === id,
     );
+    groupsById.set(id, groups);
     const tasks = (e.tasks || []).filter(
       (t) =>
         t.eventId === id &&
@@ -113,7 +115,74 @@ function focusData() {
     );
     return { ...e, tasks };
   });
-  return { focus, events };
+  return { groupsById, events };
+}
+
+function latestComment(task, groups) {
+  const comments = groups.flatMap((group) => [
+    ...(group.latestComments ?? []),
+    ...(group.event?.previewLatestComments ?? []),
+    ...(group.tasks?.find((t) => t.id === task.id)?.comments ?? []),
+  ]);
+  comments.push(...(task.comments ?? []));
+  const newest = comments
+    .filter(
+      (c) =>
+        c?.taskId === task.id &&
+        typeof c.content === "string" &&
+        c.content.trim() &&
+        !isSensitiveText(c.content) &&
+        Number.isFinite(Date.parse(c.createdAt)),
+    )
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+  if (!newest) return null;
+  const { content, createdAt, kind } = newest;
+  return { content, createdAt, kind };
+}
+
+function compactEvents({ events, groupsById }) {
+  return events.map(({ id, title, kind, priority, tasks }) => {
+    const groups = groupsById.get(id);
+    return {
+      id,
+      title,
+      kind,
+      priority,
+      isEventFocused: groups.some(
+        (g) => (g.isEventFocused ?? g.event?.isEventFocused) === true,
+      ),
+      tasks: tasks.map((task) => ({
+        id: task.id,
+        title: task.title,
+        status: task.status,
+        nodeKind: task.nodeKind,
+        latestComment: latestComment(task, groups),
+      })),
+    };
+  });
+}
+
+function compactBrief({ mode, readyTasks = [], workspace = {} }) {
+  const {
+    inboxPendingCount,
+    stalledProjectCount,
+    readyToArchiveProjectCount,
+    activeUnfocusedCount,
+  } = workspace;
+  return {
+    mode,
+    inboxPendingCount,
+    stalledProjectCount,
+    readyToArchiveProjectCount,
+    activeUnfocusedCount,
+    readyTasks: readyTasks.map(({ id, eventId, title, status, nodeKind }) => ({
+      id,
+      eventId,
+      title,
+      status,
+      nodeKind,
+    })),
+  };
 }
 // Compare words after Unicode normalization so punctuation and spacing on
 // paper do not have to match Sagnex. A shared event label cannot override
@@ -204,13 +273,13 @@ run((l, cmd) => {
   const plan = scan(l, "today", true),
     state = inspect(plan);
   if (cmd === "inspect") {
-    const { focus, events } = focusData(),
-      brief = sag("brief");
+    const events = compactEvents(focusData()),
+      brief = compactBrief(sag("brief"));
     const latestProgress = events.flatMap((e) =>
       (e.tasks || []).map((t) => ({
         eventId: e.id,
         taskId: t.id,
-        latest: t.headProgress ?? t.comments?.at(-1) ?? null,
+        latest: t.latestComment,
       })),
     );
     const pendingProposals = Object.values(l.notes)
@@ -218,7 +287,6 @@ run((l, cmd) => {
       .filter((p) => p.status === "pending").length;
     return {
       ...state,
-      focus,
       brief,
       events,
       latestProgress,

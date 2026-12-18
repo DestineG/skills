@@ -29,8 +29,8 @@ if(cmd==='read'||cmd==='diff'){
  fs.writeFileSync('db',JSON.stringify(db));if(db.crashAfter)process.exit(7);out(db.today)
 }else if(cmd==='focus')out({projects:[db.group||{event:{id:'33333333-3333-4333-8333-333333333333',isEventFocused:true}}]})
 else if(cmd==='list')out({events:[]})
-else if(cmd==='brief')out({})
-else if(cmd==='show')out({id,archivedAt:db.archived||null,revision:db.revision||3,title:'Real event',tasks:['11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222'].map(x=>({id:x,eventId:db.wrongEvent?'other':id,title:(db.titles||['task','another'])[x.startsWith('1')?0:1],archivedAt:db.taskArchived||null}))})
+else if(cmd==='brief')out(db.brief||{})
+else if(cmd==='show')out(db.event||{id,archivedAt:db.archived||null,revision:db.revision||3,title:'Real event',tasks:['11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222'].map(x=>({id:x,eventId:db.wrongEvent?'other':id,title:(db.titles||['task','another'])[x.startsWith('1')?0:1],archivedAt:db.taskArchived||null}))})
 else if(cmd==='task'||cmd==='comment'){
  const l=JSON.parse(fs.readFileSync('ledger.json'))
  const n=l.notes[cmd==='task'?'scratch':'today']
@@ -942,4 +942,83 @@ test("Release notes translation matches its full title despite the shorter Focus
   });
   assert.equal(result.ok, true);
   assert.equal(ledger().today.blockBindings.b.sagnexTaskTitle, db.titles[1]);
+});
+
+test("compact inspect selects the newest safe task comment and omits layout and head counts", (t) => {
+  const { db, call } = setup(t);
+  const id = bindings[0].sagnexEventId;
+  const taskId = bindings[0].sagnexTaskId;
+  const otherId = bindings[1].sagnexTaskId;
+  const commentAt = (minute, content) => ({
+    taskId,
+    content,
+    kind: "note",
+    createdAt: "2026-11-11T06:" + minute + ":00Z",
+  });
+  const latest = commentAt("26", "准备研究低精度kernel");
+  const large = "画布".repeat(25000);
+  db.group = {
+    event: {
+      id,
+      isEventFocused: true,
+      previewLatestComments: [commentAt("25", "previous")],
+      previewTasks: [large],
+    },
+    latestComments: [
+      commentAt("29", "密码是hidden"),
+      latest,
+      commentAt("30", "  "),
+      commentAt("23", "older"),
+      { ...commentAt("31", "unrelated"), taskId: "elsewhere" },
+    ],
+  };
+  const task = {
+    id: taskId,
+    eventId: id,
+    title: "task",
+    status: "ready",
+    nodeKind: "head",
+    headProgress: { completed: 4, total: 5 },
+    positionX: 123,
+    positionY: 456,
+  };
+  db.event = {
+    id,
+    title: "Event",
+    kind: "project",
+    priority: "high",
+    dependencies: [large],
+    layers: [large],
+    relations: [large],
+    tasks: [
+      { ...task, comments: [commentAt("24", "older task comment")] },
+      { ...task, id: otherId },
+    ],
+  };
+  db.brief = {
+    readyTasks: [{ ...task, description: large }],
+    workspace: { projects: [db.group], inboxPendingCount: 2 },
+  };
+  const r = call("inspect");
+  const expected = {
+    content: latest.content,
+    createdAt: latest.createdAt,
+    kind: "note",
+  };
+  assert.deepEqual(r.events[0].tasks[0].latestComment, expected);
+  assert.deepEqual(
+    r.latestProgress.find((p) => p.taskId === taskId).latest,
+    expected,
+  );
+  assert.equal(r.events[0].tasks[1].latestComment, null);
+  assert.equal(r.latestProgress.find((p) => p.taskId === otherId).latest, null);
+  assert.equal(r.brief.readyTasks[0].id, taskId);
+  assert.equal(r.brief.inboxPendingCount, 2);
+  assert.ok(!Object.hasOwn(r, "focus"));
+  const json = JSON.stringify(r);
+  assert.doesNotMatch(
+    json,
+    /headProgress|positionX|positionY|previewTasks|previewLatestComments|dependencies|layers|relations|hidden|unrelated/,
+  );
+  assert.ok(Buffer.byteLength(json) < 20000);
 });
