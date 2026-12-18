@@ -31,15 +31,17 @@ description: Bridge Sagnex v10 (long-term planning source of truth) and Slip (st
 
 1. **Inspect current state**:
    - Run `sagnex.cmd focus` and `sagnex.cmd brief` (or MCP equivalents) to read current Focus cards, in-progress/ready tasks, and recent progress.
+   - For each task selected into **`今日推进`**, fetch its task comments (e.g. `GET /api/tasks/<taskId>/comments` or `sagnex.cmd show <event>` / `history`) to check whether it has any progress comment.
    - Run `slip.exe read today` to get current `rev`, `casToken`, and check whether the user already has unsynced hand-written lines in `today`.
    - Run `node scripts/bridge-ledger.mjs status --note-id today`.
    - If `today.rev > lastSyncedRev` (the user edited `today` since last sync), first summarize any unsynced local lines or ask before replacing!
 2. **Draft clean human-readable blocks** (NO IDs, NO DSL, NO metadata tags):
    - Structure `today` cleanly using Slip's 4 flat blocks:
-     - `heading`: e.g. `今日推进` (max 3-4 concrete `check` items)
-     - `heading`: `顺手可做` (2-3 secondary `check` items)
+     - `heading`: `今日推进` (max 3-4 concrete `check` items).
+       - **Latest Progress Context Rule (Mandatory)**: For each `check` item inside `今日推进`, if its bound Sagnex task has **at least 1 progress comment**, immediately add **1** indented `text` block (`indent: 1`, block ID `b_<key>_ctx`, format `上次进展：<concise 1-line summary of the newest comment>`) directly beneath that `check` block. If the task has **no** comments, omit the indented block completely (NEVER write placeholders like `暂无进展`). Do **not** attach progress context blocks under `顺手推进` to keep secondary items compact.
+     - `heading`: `顺手推进` (2-4 secondary `check` items)
      - `divider`
-     - `text`: quiet routine line or leave space for freehand notes
+     - `text`: quiet routine line / light admin reminder (or leave space for freehand notes)
    - Generate deterministic short block IDs (e.g. `b_...`) or let `slip.exe replace` return the created block IDs.
 3. **Write to Slip safely (CAS + idempotency)**:
    - Call `slip.exe replace` (or `note_replace` MCP tool) with `expectedRev`, `archivePrevious: true` (so yesterday's sheet is always preserved in Slip history/archive), and a unique `requestId` (e.g. `pull-2026-12-18-01`).
@@ -64,6 +66,7 @@ description: Bridge Sagnex v10 (long-term planning source of truth) and Slip (st
      - Propose either adding a `comment` (default) OR calling `sagnex done` (only if the whole Sagnex task looks completed — always highlight and ask confirmation before calling `done`!).
    - `indentedNotesMapped`: User pressed `Tab` under a mapped task and wrote natural notes (`parentId` automatically inferred by `slip-core`).
      - Propose writing a concise progress `comment` onto the mapped `sagnexTaskId`.
+     - **Seeded Context Guard**: Never write back unchanged Agent-seeded `上次进展：...` (`b_*_ctx`) lines from Morning Pull (including during `SNAPSHOT_EXPIRED` full-read fallback); only sync newly added or user-edited indented notes.
    - `unmappedItems`: New freehand items written on `today` (or check `scratch` if the user asks).
      - Propose either routing to Sagnex Inbox/event OR leaving purely local in Slip.
 3. **Preview & Confirm before mutating Sagnex**:
