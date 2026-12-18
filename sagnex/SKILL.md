@@ -1,202 +1,176 @@
 ---
 name: sagnex
 description: >-
-  Manage Sagnex events, task dependency graphs (DAG), task progress, comments,
-  labels, backups, and activity digests via the `@sagnex/cli` tool. Use when
-  the user asks to check active events or ready tasks, plan a new event/task
-  graph, start/pause/complete tasks, add task comments, inspect history,
-  archive/restore events, search deeply across events, or generate daily/weekly
-  progress digests in Sagnex.
+  Manage Sagnex v10 events (project/domain/practice/collection), Focus working
+  set, task dependency graphs (DAG), task progress/moves/archives, typed
+  comments (note/decision/milestone), cross-event relations, timelines,
+  digests, and backups via `@sagnex/cli` or `@sagnex/mcp`. Use when the user
+  asks to check Focus workset or ready tasks, plan a new event/task graph,
+  start/pause/complete/move/archive tasks, record notes/decisions/milestones,
+  inspect history/timeline, manage relations/labels, search deeply, or generate
+  daily/weekly progress digests in Sagnex.
 ---
 
-# Skill: Sagnex Agent Operator
+# Skill: Sagnex Agent Operator (v10)
 
-Use the Sagnex CLI wrapper to inspect, plan, advance, and review events and task dependency graphs safely via Bearer API Token authentication.
+Use the Sagnex CLI wrapper (`@sagnex/cli`) or stdio MCP server (`@sagnex/mcp`) to inspect, plan, advance, reorganize, and review Sagnex v10 via Bearer API Token authentication.
 
 ## Invocation (Windows)
 
-Run all commands through the thin wrapper script:
+Run CLI commands through the thin wrapper script:
 
 ```powershell
 D:\Projects\tools\skills\sagnex\scripts\sagnex.cmd <command> [args...]
 ```
 
-All commands support:
+MCP server entry point (stdio, shares `~/.config/sagnex/config.json` & `@sagnex/sdk/node` profile/TLS/SSH config):
+
+```powershell
+node "D:\Projects\tools\Sagnex\packages\mcp\dist\index.js"
+```
+
+All CLI commands support:
 - `--profile <name>`: select a configured profile (`prod`, `prod-ssh`, `local`, etc.)
 - `--json`: emit structured JSON for programmatic parsing
+- `--idempotency-key <key>`: explicit idempotency key for write commands
+- `--expected-revision <n>`: optimistic CAS concurrency guard on revision-aware mutations
 
-For quick preflight checks before mutating operations (or when troubleshooting connectivity/auth):
+Preflight check (connectivity, auth, destructive 403 guardrail):
 
 ```powershell
 D:\Projects\tools\skills\sagnex\scripts\sagnex.cmd doctor
 ```
 
-## When to Use This Skill
+## Core v10 Mental Model
 
-1. **查看与总览**：用户询问“现在有哪些活跃事件 / 今天该做什么 / 哪些任务可以开始 / 某个事件进展如何”（使用 `brief`、`list`、`show`）。
-2. **规划与建图**：用户要求拆解目标、创建新事件及其任务依赖 DAG（使用 `plan --dry-run` 预览后再正式执行）。
-3. **推进与记录**：用户要求开始/暂停/完成任务、补充任务评论、查看流转历史、归档或恢复事件、管理标签（使用 `start`、`pause`、`done`、`comment`、`history`、`archive`、`restore`、`label`）。
-4. **检索、复盘与备份**：用户要求写日报/周报复盘、跨事件深度检索任务描述或评论、导出只读备份（使用 `digest`、`search --deep`、`backup export`）。
+- **Four orthogonal dimensions**:
+  - `kind`: `project` (阶段战役) | `domain` (长期能力) | `practice` (持续修炼) | `collection` (收件箱/愿望/事务清单)
+  - `status`: factual execution progress (`not_started` / `in_progress` / `paused` / `completed`)
+  - `priority`: resource allocation (`high` / `medium` / `low`)
+  - `focus`: L2 working set (`FocusItem`, event-level or task-level), completely decoupled from task status and DAG computation
+- **Non-blocking relations (`EventRelation`)**: `follows` (event → event) and `contributes_to` (event → event or event → task), separate from blocking `Dependency` edges.
+- **Typed comments (`CommentKind`)**: `note` | `decision` | `milestone` on either a task or an event.
+- **Soft archive / retire (no hard delete)**: prefer `archive` for events/tasks and `retire` (with reason) for dependencies to preserve full life-process history.
 
 ## Agent Operating Iron Rules (Mandatory)
 
-以下 5 条铁律在任何情况下都必须严格遵守：
+以下 6 条铁律在任何情况下都必须严格遵守：
 
-1. **模糊匹配绝不盲猜**：所有 `<event>` / `<task>` 参数支持完整 UUID、前 8 位短 ID 或标题子串；若命中多个候选，CLI 会列出候选并返回非零退出码。此时**绝不自行猜测**，必须向用户确认或改用明确的短 ID。
-2. **`plan` 建图前必须先 `--dry-run`**：使用 `plan` 批量创建事件与依赖图前，必须先执行 `--dry-run` 校验契约、环检测、标签解析与拓扑分层，向用户展示预览并确认无误后再真正落库。
-3. **遇 `409` 软依赖阻塞先展示再征求同意**：执行 `start` 或 `done` 时若遇到 `409 SOFT_DEPENDENCY_CONFIRMATION`，先向用户清晰展示未完成的前置任务清单，征得用户明确同意后再附加 `--force` 重试。
-4. **未开始任务直接标完成需先确认**：Sagnex 状态机不允许 `not_started -> completed` 直跳。若目标任务处于 `not_started`，必须先向用户确认是否使用 `done --from-not-started`（自动执行 `not_started -> in_progress -> completed` 两步流转）。
-5. **严禁绕过服务端破坏性硬护栏**：Bearer Token 默认被服务端硬护栏拦截以下高危操作（返回 `403` + `destructiveBlocked: true`），**不得尝试绕过、不得诱导修改服务端开关，也不要尝试通过其他方式覆盖或永久删除生产数据**：
+1. **模糊匹配绝不盲猜**：所有 `<event>` / `<task>` 参数支持完整 UUID、前 8 位短 ID 或标题子串；若命中多个候选（`AMBIGUOUS_MATCH`），绝不自行猜测，必须向用户确认或改用明确短 ID。
+2. **`plan` 建图与 `task move` 迁移前必须先预览**：
+   - `plan` 必须先执行 `--dry-run`（MCP 传 `input.dryRun: true`）校验契约、环检测与拓扑分层，确认后再正式执行。
+   - `task move` 跨事件迁移任务必须先执行预览（CLI 默认预览，加 `--apply` 才落库；MCP 先调 `sagnex_move_tasks_preview` 再传 `planHash` + 双端 `revision` 调 `sagnex_move_tasks_apply`），涉及边界依赖退役时必须展示清单并征得用户同意填写 `--retire-reason`。
+3. **遇 `409` 软依赖阻塞或并发版本冲突先确认**：
+   - 执行 `start` / `done` 遇到 `409 SOFT_DEPENDENCY_CONFIRMATION`，先向用户展示未完成前置任务，征得明确同意后再附加 `--force`（MCP `force: true`）。
+   - 遇到 `409 REVISION_CONFLICT`，先重新读取最新状态再向用户确认，不要盲目覆盖。
+4. **普通进展与完成严格区分**：日常行动完成默认写 `comment`（`note` / `decision` / `milestone`），绝不擅自把主任务标 `done`；v10 支持事务性直跳 `not_started -> completed`，但仍应在确认满足任务完成标准后才调用 `done`。
+5. **所有 MCP 持久写工具必须传稳定 `idempotencyKey`**：重试同一逻辑动作时复用同一个 `idempotencyKey`（`sagnex_plan_event` 仅在 `dryRun: true` 时可省略）。
+6. **严禁绕过服务端破坏性硬护栏**：Bearer Token 默认被服务端硬护栏拦截以下 7 个破坏性端点（返回 `403` + `destructiveBlocked: true`），**绝不得尝试绕过、诱导修改服务端开关或删除生产数据**：
    - `POST /api/backups/import`
    - `POST /api/webdav/backups/:name/restore`
    - `PUT /api/webdav/config`
    - `DELETE /api/webdav/backups/:name`
    - `DELETE /api/events/:id`
+   - `DELETE /api/tasks/:id`
+   - `DELETE /api/comments/:id`
    - 注：只读备份导出 `GET /api/backups/export`（`backup export`）始终可用。
 
-## Command Cheat Sheet
+## Command Cheat Sheet (`@sagnex/cli`)
 
 以下示例均以 `$sagnex = "D:\Projects\tools\skills\sagnex\scripts\sagnex.cmd"` 简写：
 
-### 1. Diagnostics & Profiles (`doctor`, `profile`)
+### 1. Diagnostics & Profiles
 ```powershell
-# 一键检查配置、/api/health 连通性、Token 鉴权与服务端破坏性硬护栏
 & $sagnex doctor
 & $sagnex doctor --profile prod-ssh
-
-# 查看可用 Profile 与当前生效配置
 & $sagnex profile list
 & $sagnex profile show
 ```
 
-### 2. Overview & Inspection (`brief`, `list`, `show`)
+### 2. Focus Working Set & Overview (`brief`, `focus`, `list`, `show`)
 ```powershell
-# 每日总览：活跃事件进度、进行中/已暂停任务、卡滞事件与可执行队列 (Ready Queue)
+# 默认仅输出 Focus 工作集；--all 看全盘；--cache 生成本地 L1 便签投影
 & $sagnex brief
+& $sagnex brief --all
+& $sagnex brief --cache
 
-# 列出事件（支持按状态/归档/标签/优先级/关键词过滤）
-& $sagnex list
-& $sagnex list --all
-& $sagnex list --archived
-& $sagnex list --status awaiting_progress --label "科研" --priority high --search "论文"
+# 管理 Focus 关注（不改变任务状态）
+& $sagnex focus list
+& $sagnex focus add <event> [--task <task>]
+& $sagnex focus rm <event> [--task <task>] [--all]
 
-# 查看单个事件的紧凑拓扑分层、依赖箭头、短 ID、状态与最新评论
+# 查询主存事件与单个事件详情
+& $sagnex list [--kind project|domain|practice|collection] [--focused] [--archived] [--priority high|medium|low] [--label <name>] [--search <q>]
 & $sagnex show <event-id-or-title>
-& $sagnex show "论文" --json
 ```
 
-### 3. Declarative DAG Planning (`plan`)
-先将计划写入 UTF-8 JSON 文件（推荐 `--file`，避免 PowerShell 引号转义问题），并**务必先 `--dry-run`**：
-
-```json
-{
-  "title": "示例事件标题",
-  "description": "事件背景与目标",
-  "priority": "medium",
-  "labels": ["科研"],
-  "tasks": [
-    { "key": "k1", "title": "调研文献", "description": "整理 10 篇核心论文" },
-    { "key": "k2", "title": "写初稿", "description": "完成方法与实验章节" }
-  ],
-  "edges": [
-    ["k1", "k2"]
-  ]
-}
-```
-
+### 3. Declarative Planning & Graph Editing (`plan`, `task`, `dep`, `layout`)
 ```powershell
-# 1) 必做：先干跑校验与预览拓扑（本地契约校验 + 环检测 + Dagre 坐标预计算）
+# 1) 必做：先干跑校验与预览拓扑
 & $sagnex plan --file plan.json --dry-run
-
-# 2) 确认无误后正式创建（或通过 stdin 传入）
+# 2) 确认无误后原子落库
 & $sagnex plan --file plan.json
-```
 
-> 若批量创建中途因网络异常中断，CLI 会自动将半成品事件重命名为 `[DRAFT-INCOMPLETE] ...` 并归档隔离，同时输出已创建的 `eventId` 与已完成步骤，避免污染活跃列表。
+# 任务增量编辑、节点类型切换（普通任务 / 可选头节点）、软归档/恢复与跨事件无损迁移
+& $sagnex task add <event> "新任务标题" [--desc "描述"] [--node-kind task|head]
+& $sagnex task edit <task> [--title "新标题"] [--desc "描述"] [--node-kind task|head]
+& $sagnex task archive <task> [--restore]
+& $sagnex task move <task1,task2> --to <target-event> [--from <source-event>]
+& $sagnex task move <task1,task2> --to <target-event> --apply [--retire-reason "拆分为独立项目"]
 
-### 4. Incremental Graph Editing & Layout (`task`, `dep`, `layout`)
-```powershell
-# 增量新增、编辑、删除任务（task delete 属于高影响操作，执行前先确认目标短 ID 与所属事件）
-& $sagnex task add <event> "新任务标题" --desc "任务描述" [--x 80 --y 80]
-& $sagnex task edit <task> [--title "新标题"] [--desc "新描述"] [--event <event>]
-& $sagnex task delete <task> [--event <event>]
-
-# 增删任务依赖边
+# 依赖边新增与软退役（保留历史）
 & $sagnex dep add <event> <source-task> <target-task>
-& $sagnex dep rm <event> <source-task> <target-task>
-& $sagnex dep rm <dependency-uuid>
+& $sagnex dep rm <dependency-uuid> --retire-reason "原因"
 
-# 重新排版事件画布（不传 --file 时按 Dagre 自动重排；传 --file 时读取 { positions: [{ taskId, positionX, positionY }] }，支持短 ID）
-& $sagnex layout <event>
-& $sagnex layout <event> --file positions.json
+# 重排画布
+& $sagnex layout <event> [--file positions.json]
 ```
 
-### 5. Task State Transitions & Comments (`start`, `pause`, `done`, `comment`, `history`)
+### 4. Progress, Typed Comments & Relations (`start`, `pause`, `done`, `comment`, `relation`, `history`)
 ```powershell
-# 开始任务（遇 409 软依赖阻塞时先汇报未完成前置任务，获准后再加 --force；可用 --event 限定所属事件）
-& $sagnex start <task> -m "开始推进" [--event <event>]
-& $sagnex start <task> --force -m "用户确认跳过前置依赖"
+& $sagnex start <task> [-m "开始推进"] [--force]
+& $sagnex pause <task> [-m "暂停原因"]
+& $sagnex done <task> [-m "验收结论"] [--force]
 
-# 暂停任务
-& $sagnex pause <task> -m "等待外部回复" [--event <event>]
+# 任务级或事件级评论（支持 note / decision / milestone）
+& $sagnex comment <task> "进展记录" [--kind note|decision|milestone]
+& $sagnex comment <event> "阶段方向决策" --event --kind decision
 
-# 完成任务（若任务为 not_started，确认后再加 --from-not-started；遇软依赖确认后再加 --force）
-& $sagnex done <task> -m "已完成并验证" [--event <event>]
-& $sagnex done <task> --from-not-started -m "直接补录完成"
+# 非阻塞关联（follows / contributes_to）
+& $sagnex relation add <event> follows <target-event>
+& $sagnex relation add <event> contributes_to <target-event-or-task> [--task]
+& $sagnex relation rm <relation-id>
 
-# 添加评论与查看状态变更历史
-& $sagnex comment <task> "补充进展或结论" [--event <event>]
-& $sagnex history <task> [--event <event>]
+& $sagnex history <task>
 ```
 
-### 6. Event Lifecycle & Labels (`event`, `archive`, `restore`, `label`)
+### 5. Event Lifecycle, Labels, Review & Backup
 ```powershell
-# 编辑事件标题/描述/标签/优先级（--labels 按名称解析，支持逗号分隔或空串清空；--priority 支持 high|medium|low），以及浅拷贝/深拷贝事件
-& $sagnex event edit <event> [--title "新标题"] [--desc "新描述"] [--labels "标签1,标签2"] [--priority high|medium|low]
-& $sagnex event copy <event> "新事件标题" [--mode deep|shallow]
-
-# 归档与恢复事件（安全可逆，不触发永久删除）
+& $sagnex event edit <event> [--title "..."] [--desc "..."] [--kind project|domain|practice|collection] [--priority high|medium|low] [--summary "..."] [--labels "HPC,LLM"]
+& $sagnex event copy <event> "新事件标题" [--mode shallow|deep]
 & $sagnex archive <event>
 & $sagnex restore <event>
 
-# 查看与创建标签
 & $sagnex label list
-& $sagnex label create "重要" --color "#ef4444" --icon "flag"
-```
+& $sagnex label create "HPC" --color "#2563eb" --icon "cpu"
 
-### 7. Review, Deep Search & Backup (`digest`, `search`, `backup export`)
-```powershell
-# 复盘摘要（基于单次只读快照聚合近期状态变更与评论，适合日报/周报）
 & $sagnex digest --since 7d
-& $sagnex digest --since 24h --json
-
-# 跨事件搜索（加 --deep 基于只读快照深度匹配任务标题、描述、评论与历史）
-& $sagnex search "部署"
-& $sagnex search "部署" --deep
-
-# 导出只读 JSON 备份
+& $sagnex timeline --since 30d
+& $sagnex search "关键词"
 & $sagnex backup export -o sagnex-backup.json
 ```
 
+## MCP Tools Summary (`@sagnex/mcp`, 15 Non-Destructive Tools)
+
+- **Read (5)**: `sagnex_brief`, `sagnex_query_events`, `sagnex_get_task`, `sagnex_search`, `sagnex_review`
+- **Write (10, require `idempotencyKey` except `dryRun`/preview)**: `sagnex_add_comments`, `sagnex_transition_task`, `sagnex_capture_inbox`, `sagnex_set_focus`, `sagnex_plan_event`, `sagnex_update_event`, `sagnex_mutate_task`, `sagnex_move_tasks_preview`, `sagnex_move_tasks_apply`, `sagnex_set_relation`
+
 ## Configuration & Profiles
 
-配置优先级：**CLI 参数**（`--profile` / `--url` / `--token` / `--ca-cert` / `--ssh-host` / `--config`）> **环境变量** > **配置文件**（默认 `~/.config/sagnex/config.json`，可用 `SAGNEX_CONFIG` 覆盖，凭证绝不入库）。
-
-环境变量：
-- `SAGNEX_CONFIG`: 自定义配置文件路径
-- `SAGNEX_PROFILE`: 默认 Profile 名称
-- `SAGNEX_URL`: 服务端 Base URL
-- `SAGNEX_TOKEN`: Bearer API Token
-- `SAGNEX_CA_CERT`: 自定义受信任 CA 证书路径（如 `545server1` 导出的 Caddy `root.crt`，**不得关闭 TLS 校验**）
-- `SAGNEX_SSH_HOST`: SSH 隧道主机名（如 `545server1`）
-
-常用 Profile 模式：
-- `prod`：直连公网 HTTPS + 自定义 `caCertPath` 校验证书（默认推荐，跨网络可用）。
-- `prod-ssh`：按需建立 `ssh -N -L` 临时本地转发到远端 `127.0.0.1:80`，命令退出后自动关闭隧道。
-- `local`：本地开发直连（如 `http://127.0.0.1:4784`）。
+配置优先级：**CLI 参数** > **环境变量**（`SAGNEX_CONFIG` / `SAGNEX_PROFILE` / `SAGNEX_URL` / `SAGNEX_TOKEN` / `SAGNEX_CA_CERT` / `SAGNEX_SSH_HOST`）> **配置文件**（`~/.config/sagnex/config.json`，凭证绝不入库）。
 
 ## Windows PowerShell 5.1 Safe Patterns
 
 - 不要使用 `&&` 或 `||`，改用 `;` 或换行并检查 `$LASTEXITCODE`。
-- 传入多行 JSON（如 `plan`）时优先写 UTF-8 文件后使用 `--file <path>`，避免 PowerShell 5.1 引号与编码破坏。
-- 若需将 `--json` 输出落盘再解析，优先使用 `cmd /c` 重定向或直接用 `backup export -o <path>`，避免 PowerShell 5.1 `>` 重定向写成 UTF-16LE。
+- 传入多行 JSON（如 `plan`）时优先写 UTF-8 文件后使用 `--file <path>`。
+- 若需将 `--json` 输出落盘，避免 PowerShell 5.1 `>` 写成 UTF-16LE（优先用 `backup export -o` 或 `Set-Content -Encoding utf8`）。
