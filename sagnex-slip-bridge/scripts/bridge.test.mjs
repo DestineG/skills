@@ -1,0 +1,945 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { sha16, isSensitiveText } from "./bridge-ledger.mjs";
+
+const mock = String.raw`
+import fs from 'node:fs'
+const a=process.argv.slice(2),[cmd,id]=a
+const db=JSON.parse(fs.readFileSync('db'))
+const out=x=>console.log(JSON.stringify(x))
+fs.appendFileSync('log',JSON.stringify(a)+'\n')
+if(db.steal&&cmd==='brief')fs.writeFileSync('bridge.lock',JSON.stringify({lockToken:'different'}))
+if(cmd==='read'||cmd==='diff'){
+ if(!['today','scratch'].includes(id))process.exit(8)
+ if(cmd==='diff'&&db.diff){out(db.diff);process.exit(0)}
+ if(cmd==='diff'){console.error('SNAPSHOT_EXPIRED');process.exit(1)}
+ out(db[id])
+}else if(cmd==='replace'){
+ const p=JSON.parse(fs.readFileSync(a[2]))
+ const intent=JSON.parse(fs.readFileSync('ledger.json')).notes.today.replaceIntent
+ if(!intent||intent.requestId!==p.requestId)process.exit(9)
+ if(db.crashBefore)process.exit(7)
+ fs.writeFileSync('request',JSON.stringify(p))
+ Object.assign(db.today,{blocks:p.blocks,rev:p.expectedRev+(db.step||1),contentHash:'aaaaaaaaaaaaaaaa',casToken:'new'})
+ if(db.bad)db.today.blocks[0].text='unexpected'
+ fs.writeFileSync('db',JSON.stringify(db));if(db.crashAfter)process.exit(7);out(db.today)
+}else if(cmd==='focus')out({projects:[db.group||{event:{id:'33333333-3333-4333-8333-333333333333',isEventFocused:true}}]})
+else if(cmd==='list')out({events:[]})
+else if(cmd==='brief')out({})
+else if(cmd==='show')out({id,archivedAt:db.archived||null,revision:db.revision||3,title:'Real event',tasks:['11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222'].map(x=>({id:x,eventId:db.wrongEvent?'other':id,title:(db.titles||['task','another'])[x.startsWith('1')?0:1],archivedAt:db.taskArchived||null}))})
+else if(cmd==='task'||cmd==='comment'){
+ const l=JSON.parse(fs.readFileSync('ledger.json'))
+ const n=l.notes[cmd==='task'?'scratch':'today']
+ if(!Object.values(n.pendingIntents).some(i=>i.idempotencyKey===a.at(-1)))process.exit(9)
+ if(cmd==='task'&&db.revision===4&&a[a.indexOf('--expected-revision')+1]!=='3')process.exit(4)
+ if(db.fail===cmd)process.exit(2)
+ out({ok:true})
+}else process.exit(7)
+`;
+const block = (id, text, type = "check", parentId = null) => ({
+  id,
+  text,
+  type,
+  parentId,
+  indent: parentId ? 1 : 0,
+  checked: false,
+});
+const base = [
+  block("a", "task"),
+  block("b_a_ctx", "上次进展：seed", "text", "a"),
+  { ...block("b", "another"), checked: true },
+];
+const bindings = [
+  {
+    blockId: "a",
+    sagnexEventId: "33333333-3333-4333-8333-333333333333",
+    sagnexTaskId: "11111111-1111-4111-8111-111111111111",
+  },
+  {
+    blockId: "b",
+    sagnexEventId: "33333333-3333-4333-8333-333333333333",
+    sagnexTaskId: "22222222-2222-4222-8222-222222222222",
+  },
+];
+function setup(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = (f) => path.join(dir, f);
+  const put = (f, x) =>
+    fs.writeFileSync(file(f), typeof x === "string" ? x : JSON.stringify(x));
+  const get = (f) => JSON.parse(fs.readFileSync(file(f)));
+  put("cli.mjs", mock);
+  put("cli.cmd", '@echo off\r\nnode "%~dp0cli.mjs" %*\r\n');
+  fs.mkdirSync(file("payloads"));
+  const env = {
+    ...process.env,
+    SAGNEX_SLIP_PAYLOAD_DIR: file("payloads"),
+    SAGNEX_SLIP_LEDGER_PATH: file("ledger.json"),
+    SAGNEX_SLIP_CLI_PATH: file("cli.mjs"),
+    SAGNEX_CLI_PATH: file("cli.cmd"),
+    SAGNEX_NOW_ISO: "2026-12-18T00:30:00Z",
+    SAGNEX_INBOX_EVENT_ID: "box",
+  };
+  const doc = (id) => ({
+    id,
+    rev: 1,
+    casToken: "tok",
+    contentHash: "bbbbbbbbbbbbbbbb",
+    updatedAt: "2026-12-17T19:59:59Z",
+    blocks: [],
+  });
+  const db = { today: doc("today"), scratch: doc("scratch") };
+  function call(cmd, p, flags = [], error) {
+    put("db", db);
+    const script = ["inspect", "apply", "commit-catchup"].includes(cmd)
+      ? "morning-pull"
+      : [
+            "collect",
+            "ack-local",
+            "commit-safe",
+            "record-proposals",
+            "resolve-proposal",
+          ].includes(cmd)
+        ? "evening-push"
+        : "bridge-ledger";
+    const stdin = typeof p === "string" ? p : p ? JSON.stringify(p) : "";
+    const r = spawnSync(
+      process.execPath,
+      [path.join(import.meta.dirname, script + ".mjs"), cmd, ...flags],
+      { cwd: dir, env, encoding: "utf8", input: stdin },
+    );
+    Object.assign(db, get("db"));
+    if (error) {
+      assert.notEqual(r.status, 0);
+      assert.match(r.stderr, error);
+      return;
+    }
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  }
+  function seed() {
+    db.today.blocks = structuredClone(base);
+    db.today.rev = 2;
+    db.today.blocks[0].checked = true;
+    call("record-pull", { blocks: base, bindings }, ["--rev", "1"]);
+  }
+  const log = () =>
+    fs
+      .readFileSync(file("log"), "utf8")
+      .trim()
+      .split("\n")
+      .map((x) => JSON.parse(x));
+  return {
+    call,
+    seed,
+    db,
+    get,
+    put,
+    file,
+    log,
+    ledger: () => get("ledger.json").notes,
+  };
+}
+const comment = (i) => ({
+  type: "comment_note",
+  noteId: "today",
+  blockId: i.blockId,
+  dedupeKey: i.dedupeKey,
+  sagnexTaskId: i.sagnexTaskId,
+  content: i.content,
+});
+const add = (i) => ({
+  ...i,
+  type: "inbox_task_add",
+  title: i.text,
+  expectedInboxRevision: 3,
+});
+test("corruption fails closed, live lock, stale recovery, v1 empty advance", (t) => {
+  const { call, put, file, get } = setup(t);
+  for (const raw of ["{", "{}", '{"schemaVersion":2,"notes":{}}']) {
+    put("ledger.json", raw);
+    call("status", null, [], /LEDGER_CORRUPT/);
+    assert.equal(fs.readFileSync(file("ledger.json"), "utf8"), raw);
+  }
+  put("ledger.json", {
+    schemaVersion: 1,
+    notes: {
+      today: { lastSyncedRev: 1, blockBindings: {}, committedKeys: {} },
+    },
+  });
+  put("bridge.lock", { pid: process.pid, timestamp: 1 });
+  call("status", null, [], /BRIDGE_LOCKED/);
+  put("bridge.lock", { pid: 99999999, timestamp: 1 });
+  assert.equal(
+    call("mark-synced", { committed: [] }, ["--rev", "4"]).lastSyncedRev,
+    1,
+  );
+  assert.equal(get("ledger.json").schemaVersion, 2);
+  assert.equal(
+    call("mark-synced", null, ["--rev", "4", "--allow-empty-advance"])
+      .lastSyncedRev,
+    4,
+  );
+});
+test("CAS, clean paper, archive and stable request", (t) => {
+  const { call, get, log, ledger } = setup(t);
+  const s = call("inspect");
+  assert.equal(s.canAutoReplace, true);
+  assert.equal(s.events.length, 1);
+  const p = { expectedRev: 1, expectedToken: "tok", blocks: base, bindings };
+  call("apply", { ...p, expectedToken: "x" }, [], /CAS_CONFLICT/);
+  for (const text of [
+    "!done",
+    "!pause",
+    "#T2",
+    "<!-- task:",
+    "7c60dd37-877b-4031-ab33-fbd3f9feefa5",
+  ])
+    call("apply", { ...p, blocks: [block("a", text)] }, [], /DIRTY_PAPER/);
+  assert.equal(call("apply", p).rev, 2);
+  assert.deepEqual(get("request"), {
+    expectedRev: 1,
+    expectedToken: "tok",
+    blocks: base,
+    noteId: "today",
+    archivePrevious: true,
+    requestId: "morning-pull-2026-12-18-r1",
+  });
+  assert.equal(ledger().today.baselineHash, "aaaaaaaaaaaaaaaa");
+  assert.ok(!log().flat().includes("scratch"));
+});
+for (const bad of [true, false])
+  test("replay match required " + bad, (t) => {
+    const { call, db } = setup(t);
+    db.step = bad ? 1 : 2;
+    db.bad = bad;
+    const r = call(
+      "apply",
+      { expectedRev: 1, expectedToken: "tok", blocks: base, bindings },
+      [],
+      /REPLAY_MISMATCH/,
+    );
+    assert.equal(r, undefined);
+  });
+test("04:00 boundary and catchup", (t) => {
+  const { seed, db, call, ledger } = setup(t);
+  seed();
+  const s = call("inspect");
+  assert.ok(s.needsCatchup);
+  const actions = s.catchup.map(comment);
+  db.today.updatedAt = "2026-12-17T20:00:00Z";
+  assert.equal(call("inspect").reason, "MORNING_LOCAL_EDITS");
+  call(
+    "apply",
+    { expectedRev: 2, expectedToken: "tok", blocks: base, bindings },
+    [],
+    /LOCAL_EDITS/,
+  );
+  call("commit-catchup", { actions }, [], /CATCHUP_NOT_ALLOWED/);
+  db.today.updatedAt = "2026-12-17T19:59:59Z";
+  assert.ok(call("commit-catchup", { actions }).canAutoReplace);
+  assert.equal(ledger().today.lastSyncedRev, 2);
+});
+test("expired snapshot, checkbox direction, seed, moved parent and redaction", (t) => {
+  const { seed, db, call, log } = setup(t);
+  seed();
+  db.today.blocks[2].checked = false;
+  db.today.blocks.push(
+    block("c", "note", "text", "a"),
+    block("d", "orphan", "text", "x"),
+    block("e", "sk-abcd", "text", "a"),
+  );
+  db.scratch.blocks = [block("f", "password=abcdef")];
+  const r = call("collect");
+  assert.equal(r.checkedMapped.length, 1);
+  assert.deepEqual(
+    r.indentedNotesMapped.map((i) => i.text),
+    ["note"],
+  );
+  assert.equal(r.sensitiveSkipped.length, 2);
+  assert.doesNotMatch(JSON.stringify(r), /abcd|seed/);
+  assert.deepEqual(
+    log()
+      .filter((a) => ["diff", "read"].includes(a[0]))
+      .map((a) => a.slice(0, 2)),
+    [
+      ["diff", "today"],
+      ["read", "today"],
+      ["read", "scratch"],
+    ],
+  );
+  db.today.blocks[0].text = "drift";
+  assert.equal(call("collect").checkedMapped.length, 0);
+  for (const key of [
+    "GHp_",
+    "gho_",
+    "AKIA",
+    "AIza",
+    "-----BEGIN ",
+    "Bearer abc",
+    "passwd=",
+    "secret=",
+    "api_key=",
+  ])
+    assert.ok(isSensitiveText(key));
+});
+test("allowlist, receipts before writes, retry and replay", (t) => {
+  const { seed, db, call, ledger, log } = setup(t);
+  seed();
+  db.scratch.blocks = [block("x", "buy bread")];
+  const r = call("collect"),
+    c = comment(r.checkedMapped[0]),
+    i = add(r.scratch[0]);
+  for (const a of [
+    { ...c, sagnexTaskId: "other" },
+    { ...c, type: "done" },
+    { ...i, eventId: "other" },
+    { ...i, title: "fake" },
+    { ...c, content: "Bearer key" },
+  ])
+    call(
+      "commit-safe",
+      { actions: [c, a] },
+      [],
+      /UNBOUND|FORBIDDEN|INVALID|UNSAFE/,
+    );
+  const actions = [c, i];
+  db.archived = "yes";
+  assert.equal(
+    call("commit-safe", { actions: [i] }).results[0].error,
+    "INBOX_ARCHIVED",
+  );
+  db.archived = null;
+  assert.equal(
+    call("commit-safe", { actions: [{ ...i, expectedInboxRevision: 2 }] })
+      .results[0].error,
+    "REVISION_CONFLICT",
+  );
+  db.fail = "comment";
+  assert.equal(call("commit-safe", { actions }).ok, false);
+  assert.equal(ledger().today.lastSyncedRev, 1);
+  assert.ok(ledger().today.pendingIntents[c.dedupeKey]);
+  db.fail = null;
+  assert.ok(call("commit-safe", { actions }).ok);
+  call("commit-safe", { actions });
+  const writes = log().filter((a) => ["task", "comment"].includes(a[0]));
+  const key =
+    "slip-ev-cmt-" +
+    sha16(c.dedupeKey + ":11111111-1111-4111-8111-111111111111");
+  assert.deepEqual(
+    writes.map((a) => a.at(-1)),
+    [key, "slip-ev-inb-" + sha16(i.dedupeKey), key],
+  );
+  assert.equal(ledger().today.lastSyncedRev, 2);
+  assert.equal(call("collect").scratch.length, 0);
+});
+test("pending, dismissal and changed fingerprint", (t) => {
+  const { db, call } = setup(t);
+  db.scratch.blocks = [block("x", "idea", "text")];
+  const p = {
+    ...call("collect").scratch[0],
+    category: "project",
+    title: "idea",
+    suggestedAction: "review",
+  };
+  call("record-proposals", { proposals: [p] });
+  assert.equal(call("collect").skipped[0].status, "pending");
+  assert.equal(call("inspect").pendingProposals, 1);
+  call("resolve-proposal", null, [
+    "--proposal-id",
+    "P1",
+    "--status",
+    "dismissed",
+  ]);
+  assert.equal(call("collect").skipped[0].status, "dismissed");
+  db.scratch.blocks[0].text = "edited";
+  assert.notEqual(call("collect").scratch[0].fingerprint, p.fingerprint);
+});
+test("v1 reconstructs the previous checkbox from a matching diff", (t) => {
+  const { db, put, call } = setup(t);
+  const blockBindings = {
+    a: { ...bindings[0] },
+  };
+  put("ledger.json", {
+    schemaVersion: 1,
+    notes: { today: { blockBindings, committedKeys: {}, lastSyncedRev: 1 } },
+  });
+  db.today.blocks = structuredClone(base);
+  db.today.blocks[0].checked = true;
+  db.today.rev = 2;
+  db.diff = {
+    noteId: "today",
+    fromRev: 1,
+    toRev: 2,
+    checkedChanged: [
+      { blockId: "a", before: false, after: true, text: "task" },
+    ],
+    added: [],
+    updated: [],
+    removed: [],
+  };
+  assert.equal(call("collect").checkedMapped.length, 1);
+  assert.equal(call("match-diff", db.diff).checkedMapped.length, 1);
+  db.diff.toRev = 3;
+  assert.equal(call("collect").checkedMapped.length, 0);
+});
+test("mixed catchup preserves unmapped handwriting after safe progress", (t) => {
+  const { db, seed, call, ledger } = setup(t);
+  seed();
+  db.today.blocks.push(block("local", "handwriting", "text"));
+  const s = call("inspect");
+  assert.ok(s.hasUnmappedLocalEdits);
+  const r = call("commit-catchup", { actions: s.catchup.map(comment) });
+  assert.ok(r.ok);
+  assert.equal(r.canAutoReplace, false);
+  assert.equal(ledger().today.lastSyncedRev, 1);
+  assert.equal(call("inspect").catchup.length, 0);
+});
+
+const pull = { expectedRev: 1, expectedToken: "tok", blocks: base, bindings };
+const proposal = (i, category = "project") => ({
+  ...i,
+  title: "review",
+  category,
+  suggestedAction: "ask",
+});
+test("apply binds only UUID tasks under current Focus and uses authoritative titles", (t) => {
+  const { call, db, ledger, log } = setup(t);
+  for (const patch of [
+    { sagnexTaskId: "arbitrary" },
+    { sagnexEventId: "other" },
+    { sagnexTaskId: bindings[0].sagnexEventId },
+    { sagnexEventId: bindings[1].sagnexTaskId },
+  ]) {
+    call(
+      "apply",
+      { ...pull, bindings: [{ ...bindings[0], ...patch }] },
+      [],
+      /INVALID_BINDING|NOT_IN_FOCUS/,
+    );
+  }
+  db.wrongEvent = true;
+  call("apply", pull, [], /NOT_IN_FOCUS/);
+  assert.equal(log().filter((a) => a[0] === "replace").length, 0);
+  db.wrongEvent = false;
+  call("apply", {
+    ...pull,
+    bindings: [{ ...bindings[0], sagnexTaskTitle: "forged" }],
+  });
+  assert.equal(ledger().today.blockBindings.a.sagnexTaskTitle, "task");
+  assert.equal(ledger().today.blockBindings.a.sagnexEventTitle, "Real event");
+});
+test("legacy free-form task binding cannot authorize a comment", (t) => {
+  const { seed, call, put, get } = setup(t);
+  seed();
+  const l = get("ledger.json");
+  l.notes.today.blockBindings.a.sagnexTaskId = "freeform";
+  put("ledger.json", l);
+  call("collect", null, [], /LEDGER_CORRUPT/);
+});
+test("same rev with changed hash cannot replace", (t) => {
+  const { call, db } = setup(t);
+  call("apply", pull);
+  db.today.contentHash = "cccccccccccccccc";
+  assert.equal(call("inspect").canAutoReplace, false);
+  call(
+    "apply",
+    { ...pull, expectedRev: 2, expectedToken: "new" },
+    [],
+    /BASELINE_HASH_DRIFT/,
+  );
+});
+for (const fail of ["crashBefore", "crashAfter"])
+  test("recover " + fail + " without duplicate archival", (t) => {
+    const { call, db, ledger, log } = setup(t);
+    db[fail] = true;
+    call("apply", pull, [], /CLI_FAILURE/);
+    const intent = ledger().today.replaceIntent;
+    assert.equal(intent.expectedRev, 1);
+    assert.ok(intent.plannedBlocksHash);
+    assert.equal(call("inspect").reason, "REPLACE_PENDING");
+    db[fail] = false;
+    call(
+      "apply",
+      {
+        ...pull,
+        blocks: [{ ...base[0], text: "task changed" }, ...base.slice(1)],
+      },
+      [],
+      /REPLACE_INTENT_CONFLICT/,
+    );
+    const r = call("apply", { resume: true });
+    assert.equal(r.requestId, intent.requestId);
+    assert.equal(r.rev, 2);
+    assert.equal(ledger().today.replaceIntent, null);
+    assert.equal(ledger().today.pullGen, 1);
+    assert.equal(
+      log().filter((a) => a[0] === "replace").length,
+      fail === "crashBefore" ? 2 : 1,
+    );
+  });
+test("Inbox retry reuses argv with revision 3 even after server reaches revision 4", (t) => {
+  const { call, db, ledger, log } = setup(t);
+  db.scratch.blocks = [block("x", "buy bread")];
+  const i = add(call("collect").scratch[0]);
+  db.fail = "task";
+  assert.equal(call("commit-safe", { actions: [i] }).ok, false);
+  const intent = ledger().scratch.pendingIntents[i.dedupeKey];
+  assert.equal(intent.expectedInboxRevision, 3);
+  db.revision = 4;
+  db.fail = null;
+  assert.equal(
+    call("commit-safe", { actions: [{ ...i, expectedInboxRevision: 4 }] }).ok,
+    true,
+  );
+  assert.deepEqual(
+    log().filter((a) => a[0] === "task"),
+    [intent.argv, intent.argv],
+  );
+  assert.equal(ledger().scratch.inboxCommittedBlocks.x.dedupeKey, i.dedupeKey);
+  db.scratch.blocks[0].text = "buy apples";
+  db.scratch.rev++;
+  const edited = call("collect").scratch[0];
+  assert.equal(edited.requiresProposal, true);
+  call("commit-safe", { actions: [add(edited)] }, [], /INVALID_INBOX_ACTION/);
+  assert.equal(
+    call("record-proposals", { proposals: [proposal(edited)] }).recorded.length,
+    1,
+  );
+  assert.equal(log().filter((a) => a[0] === "task").length, 2);
+});
+test("a new generation recognizes a second check and note on reused b_ncu", (t) => {
+  const { call, db } = setup(t);
+  const page = {
+    ...pull,
+    blocks: [block("b_ncu", "task")],
+    bindings: [{ ...bindings[0], blockId: "b_ncu" }],
+  };
+  const keys = [];
+  for (let i = 0; i < 2; i++) {
+    call("apply", {
+      ...page,
+      expectedRev: db.today.rev,
+      expectedToken: db.today.casToken,
+    });
+    db.today.blocks[0].checked = true;
+    db.today.blocks.push(block("note", "ok", "text", "b_ncu"));
+    db.today.rev++;
+    db.today.contentHash = sha16("checked" + i);
+    const r = call("collect"),
+      actions = [...r.checkedMapped, ...r.indentedNotesMapped].map(comment);
+    assert.equal(actions.length, 2);
+    assert.ok(call("commit-safe", { actions }).ok);
+    keys.push(...actions.map((a) => a.dedupeKey));
+  }
+  assert.equal(new Set(keys).size, 4);
+});
+test("Chinese credentials and long tokens are redacted and cannot be acknowledged", (t) => {
+  const { call, db } = setup(t);
+  const secrets = [
+    "密码：abc",
+    "验证码 1234",
+    "私钥: xxx",
+    "授权码=abc",
+    "密钥：123",
+    "口令 test",
+    "Q".repeat(48),
+  ];
+  db.scratch.blocks = secrets.map((s, i) => block("s" + i, s));
+  const r = call("collect");
+  assert.equal(r.sensitiveSkipped.length, secrets.length);
+  for (const secret of secrets) assert.ok(!JSON.stringify(r).includes(secret));
+  call(
+    "ack-local",
+    {
+      items: [
+        {
+          noteId: "scratch",
+          blockId: "s0",
+          dedupeKey: sha16("s0:" + secrets[0]),
+          fingerprint: sha16("s0:" + secrets[0]),
+        },
+      ],
+    },
+    [],
+    /INVALID_LOCAL_ACK/,
+  );
+});
+test("semantic ledger corruption fails closed and release checks lock token", (t) => {
+  const { seed, call, put, get, db } = setup(t);
+  seed();
+  const l = get("ledger.json");
+  for (const k of [
+    "blockBindings",
+    "committedKeys",
+    "pendingIntents",
+    "proposedKeys",
+    "dismissedKeys",
+    "reviewedLocalKeys",
+    "inboxCommittedBlocks",
+    "lastSyncedRev",
+  ]) {
+    const broken = structuredClone(l);
+    broken.notes.today[k] = k === "lastSyncedRev" ? -1 : [];
+    put("ledger.json", broken);
+    call("status", null, [], /LEDGER_CORRUPT/);
+    assert.deepEqual(get("ledger.json"), broken);
+  }
+  put("ledger.json", l);
+  db.steal = true;
+  call("inspect");
+  assert.equal(get("bridge.lock").lockToken, "different");
+});
+test("bounded stdin and payload directory confinement", (t) => {
+  const { call, put, file } = setup(t);
+  const data = { bindings: [] };
+  put("payloads/ok.json", data);
+  put("outside.json", data);
+  const args = ["--rev", "1", "--input-file"];
+  assert.ok(call("record-pull", null, [...args, file("payloads/ok.json")]).ok);
+  call(
+    "record-pull",
+    null,
+    [...args, "payloads/../outside.json"],
+    /INVALID_INPUT_PATH/,
+  );
+  call(
+    "commit-safe",
+    null,
+    ["--input-file", file("outside.json")],
+    /INVALID_INPUT_PATH/,
+  );
+  call(
+    "apply",
+    null,
+    ["--input-file", file("outside.json")],
+    /INVALID_INPUT_PATH/,
+  );
+  assert.ok(
+    call("record-pull", JSON.stringify(data).padEnd(256 * 1024), ["--rev", "1"])
+      .ok,
+  );
+  call(
+    "record-pull",
+    JSON.stringify(data).padEnd(256 * 1024 + 1),
+    ["--rev", "1"],
+    /INPUT_TOO_LARGE/,
+  );
+});
+test("acknowledging L4 and recording pending L3 unblocks the next morning", (t) => {
+  const { call, db, ledger } = setup(t);
+  db.today.blocks = [
+    block("idea", "idea", "text"),
+    block("local", "journal", "text"),
+  ];
+  db.scratch.blocks = [block("sub", "detail", "text", "idea")];
+  const r = call("collect");
+  call("record-proposals", { proposals: [proposal(r.unmappedToday[0])] });
+  assert.equal(call("inspect").canAutoReplace, false);
+  call("ack-local", { items: [r.unmappedToday[1], r.scratch[0]] });
+  assert.equal(ledger().today.lastSyncedRev, db.today.rev);
+  const s = call("inspect");
+  assert.ok(s.canAutoReplace);
+  assert.equal(s.pendingProposals, 1);
+  assert.equal(call("collect").scratch.length, 0);
+  call("apply", pull);
+  assert.equal(call("inspect").pendingProposals, 1);
+});
+test("automatic progress and a done proposal coexist independently", (t) => {
+  const { call, seed, ledger } = setup(t);
+  seed();
+  const i = call("collect").checkedMapped[0];
+  call("commit-safe", { actions: [comment(i)] });
+  const p = { proposals: [proposal(i, "done")] };
+  assert.equal(call("record-proposals", p).recorded.length, 1);
+  assert.equal(call("record-proposals", p).recorded.length, 0);
+  assert.equal(
+    ledger().today.proposedKeys[sha16("done:" + i.dedupeKey)].status,
+    "pending",
+  );
+  assert.equal(
+    ledger().today.committedKeys[i.dedupeKey].action,
+    "comment_note",
+  );
+});
+
+test("v1 without a baseline protects newer post-cutoff revisions even with an empty semantic diff", (t) => {
+  const { db, put, call } = setup(t);
+  put("ledger.json", {
+    schemaVersion: 1,
+    notes: {
+      today: { lastSyncedRev: 1, committedKeys: {}, blockBindings: {} },
+    },
+  });
+  db.today.blocks = base;
+  db.today.rev = 2;
+  db.today.updatedAt = "2026-12-17T20:00:00Z";
+  db.diff = {
+    fromRev: 1,
+    toRev: 2,
+    noteId: "today",
+    added: [],
+    removed: [],
+    updated: [],
+    checkedChanged: [],
+  };
+  assert.equal(call("inspect").reason, "MORNING_LOCAL_EDITS");
+  db.today.updatedAt = "2026-12-17T19:59:59Z";
+  assert.equal(call("inspect").canAutoReplace, true);
+  delete db.diff;
+  assert.equal(call("inspect").canAutoReplace, false);
+});
+test("local acknowledgement cannot silently discard L1 or L2", (t) => {
+  const { seed, db, call } = setup(t);
+  seed();
+  db.scratch.blocks = [block("id", "buy bread")];
+  const r = call("collect");
+  for (const item of [r.checkedMapped[0], r.scratch[0]])
+    call("ack-local", { items: [item] }, [], /INVALID_LOCAL_ACK/);
+});
+
+test("task Focus permits only the exact event and task pair", (t) => {
+  const { call, db, log } = setup(t);
+  const id = bindings[0].sagnexEventId;
+  const task = { id: bindings[0].sagnexTaskId, eventId: id };
+  db.group = {
+    event: { id, isEventFocused: true },
+    isEventFocused: false,
+    tasks: [task],
+  };
+  const s = call("inspect");
+  assert.deepEqual(
+    s.events[0].tasks.map((t) => t.id),
+    [task.id],
+  );
+  call("apply", pull, [], /NOT_IN_FOCUS/);
+  db.group = {
+    event: { id, isEventFocused: false },
+    tasks: [{ ...task, eventId: bindings[1].sagnexTaskId }],
+  };
+  call("apply", { ...pull, bindings: [bindings[0]] }, [], /NOT_IN_FOCUS/);
+  db.group.tasks = [task];
+  call("apply", { ...pull, bindings: [bindings[0]] });
+  assert.equal(log().filter((a) => a[0] === "replace").length, 1);
+});
+test("hash drift before cutoff cannot generate a comment or be advanced", (t) => {
+  const { call, db, log, ledger } = setup(t);
+  call("apply", pull);
+  db.today.blocks[0].checked = true;
+  db.today.contentHash = sha16("drift");
+  const s = call("inspect");
+  assert.equal(s.hashDrift, true);
+  assert.equal(s.reason, "BASELINE_HASH_DRIFT");
+  assert.equal(s.needsCatchup, false);
+  assert.equal(s.canAutoReplace, false);
+  assert.deepEqual(s.catchup, []);
+  const c = call("collect");
+  assert.deepEqual(c.driftedNotes, ["today"]);
+  assert.deepEqual(c.checkedMapped, []);
+  call("commit-catchup", { actions: [] }, [], /BASELINE_HASH_DRIFT/);
+  call("commit-safe", { actions: [], advanceTodayRev: 2 });
+  assert.equal(ledger().today.baselineHash, "aaaaaaaaaaaaaaaa");
+  assert.ok(!log().some((a) => a[0] === "comment"));
+});
+test("lost receipt reconciles the identical request after an unchecked box disappears", (t) => {
+  const { call, db, ledger, log } = setup(t);
+  call("apply", pull);
+  db.today.rev++;
+  db.today.contentHash = sha16("checked");
+  db.today.blocks[0].checked = true;
+  const action = comment(call("collect").checkedMapped[0]);
+  db.fail = "comment";
+  assert.equal(call("commit-safe", { actions: [action] }).ok, false);
+  const intent = ledger().today.pendingIntents[action.dedupeKey];
+  db.today.rev++;
+  db.today.contentHash = "aaaaaaaaaaaaaaaa";
+  db.today.blocks[0].checked = false;
+  db.fail = null;
+  assert.equal(call("inspect").reason, "PENDING_INTENTS");
+  assert.deepEqual(call("collect").checkedMapped, []);
+  assert.ok(call("commit-catchup", { actions: [] }).ok);
+  assert.deepEqual(ledger().today.pendingIntents, {});
+  assert.equal(
+    ledger().today.committedKeys[action.dedupeKey].idempotencyKey,
+    intent.idempotencyKey,
+  );
+  assert.deepEqual(
+    log().filter((a) => a[0] === "comment"),
+    [intent.argv, intent.argv],
+  );
+  assert.ok(call("inspect").canAutoReplace);
+});
+test("invalid baseline hash, receipt or binding is ledger corruption", (t) => {
+  const { seed, get, put, call } = setup(t);
+  seed();
+  const l = get("ledger.json");
+  for (const patch of [
+    { baselineHash: "fake" },
+    { committedKeys: { k: { action: "done" } } },
+    { committedKeys: { k: { syncedAt: "now" } } },
+    { committedKeys: { k: { action: "replace", syncedAt: "now" } } },
+    { blockBindings: { a: { sagnexTaskId: "not-a-uuid" } } },
+  ]) {
+    const broken = structuredClone(l);
+    Object.assign(broken.notes.today, patch);
+    put("ledger.json", broken);
+    call("status", null, [], /LEDGER_CORRUPT/);
+    assert.deepEqual(get("ledger.json"), broken);
+  }
+});
+test("spoken Chinese credentials cannot be collected or acknowledged", (t) => {
+  const { db, call } = setup(t);
+  const words = [
+    "密码是",
+    "口令是",
+    "验证码为",
+    "验证码是",
+    "密钥是",
+    "私钥为",
+  ];
+  db.scratch.blocks = words.map((w, i) => block("s" + i, w + "abc123", "text"));
+  const r = call("collect");
+  assert.equal(r.sensitiveSkipped.length, words.length);
+  assert.deepEqual(r.scratch, []);
+  assert.ok(!JSON.stringify(r).includes("abc123"));
+  const fingerprint = sha16("s0:" + db.scratch.blocks[0].text);
+  call(
+    "ack-local",
+    {
+      items: [
+        {
+          noteId: "scratch",
+          blockId: "s0",
+          dedupeKey: fingerprint,
+          fingerprint,
+        },
+      ],
+    },
+    [],
+    /INVALID_LOCAL_ACK/,
+  );
+});
+
+test("crossed Focus titles fail before replace, and first comments require live ownership once per event", (t) => {
+  const { call, db, ledger, log } = setup(t);
+  const crossed = {
+    ...pull,
+    blocks: [block("a", "Real event：another"), ...base.slice(1)],
+  };
+  call("apply", crossed, [], /BINDING_TITLE_MISMATCH/);
+  assert.equal(log().filter((a) => a[0] === "replace").length, 0);
+  call("apply", pull);
+  db.today.rev++;
+  db.today.contentHash = sha16("progress");
+  db.today.blocks[0].checked = true;
+  db.today.blocks.push(block("memo", "progress", "text", "a"));
+  const r = call("collect");
+  const actions = [...r.checkedMapped, ...r.indentedNotesMapped].map(comment);
+  assert.equal(actions.length, 2);
+  const count = () =>
+    log().filter((a) => a[0] === "show" && a[1] === bindings[0].sagnexEventId)
+      .length;
+  for (const field of ["wrongEvent", "archived", "taskArchived"]) {
+    db[field] = true;
+    const before = count();
+    const result = call("commit-safe", { actions });
+    assert.equal(result.ok, false);
+    assert.deepEqual(
+      result.results.map((i) => i.error),
+      ["TASK_OWNERSHIP_DRIFT", "TASK_OWNERSHIP_DRIFT"],
+    );
+    assert.equal(count(), before + 1);
+    assert.deepEqual(ledger().today.pendingIntents, {});
+    assert.deepEqual(ledger().today.committedKeys, {});
+    assert.equal(ledger().today.lastSyncedRev, 2);
+    db[field] = false;
+  }
+  assert.equal(log().filter((a) => a[0] === "comment").length, 0);
+  const before = count();
+  assert.equal(call("commit-safe", { actions }).ok, true);
+  assert.equal(count(), before + 1);
+  assert.equal(log().filter((a) => a[0] === "comment").length, 2);
+});
+test("v2 validates both UUIDs, calendar timestamps and action fields, while v1 isolates unusable identities", (t) => {
+  const { call, put, get, ledger } = setup(t);
+  const syncedAt = "2026-12-17T12:00:00.000Z";
+  const valid = {
+    action: "comment_note",
+    syncedAt,
+    sagnexTaskId: bindings[0].sagnexTaskId,
+    idempotencyKey: "receipt",
+  };
+  const legacy = { action: "comment", syncedAt, sagnexTaskId: null };
+  put("ledger.json", {
+    schemaVersion: 1,
+    notes: {
+      today: {
+        lastSyncedRev: 1,
+        blockBindings: {
+          good: bindings[0],
+          bad: { ...bindings[1], sagnexEventId: "invalid" },
+          missing: { sagnexEventId: bindings[1].sagnexEventId },
+        },
+        committedKeys: { legacy, ok: { ...valid, action: "comment" } },
+      },
+    },
+  });
+  call("mark-synced", { committed: [] }, ["--rev", "2"]);
+  assert.deepEqual(Object.keys(ledger().today.blockBindings), ["good"]);
+  assert.equal(ledger().today.legacyCommentKeys.legacy, true);
+  assert.deepEqual(Object.keys(ledger().today.committedKeys), ["ok"]);
+  const l = get("ledger.json");
+  for (const receipt of [
+    legacy,
+    { ...valid, syncedAt: "yesterday" },
+    { ...valid, syncedAt: "2026-02-30T12:00:00Z" },
+    { ...valid, syncedAt: "2026-12-18" },
+    { ...valid, sagnexTaskId: "bad" },
+    { ...valid, idempotencyKey: " " },
+    { action: "comment_note", syncedAt, sagnexTaskId: valid.sagnexTaskId },
+    { ...valid, action: "inbox_task_add", blockId: " " },
+    { action: "inbox_task_add", syncedAt, blockId: "x" },
+  ]) {
+    const broken = structuredClone(l);
+    broken.notes.today.committedKeys.k = receipt;
+    put("ledger.json", broken);
+    call("status", null, [], /LEDGER_CORRUPT/);
+    assert.deepEqual(get("ledger.json"), broken);
+  }
+  for (const field of ["sagnexEventId", "sagnexTaskId"]) {
+    const broken = structuredClone(l);
+    broken.notes.today.blockBindings.good[field] = null;
+    put("ledger.json", broken);
+    call("status", null, [], /LEDGER_CORRUPT/);
+  }
+});
+
+test("Release notes cannot bind to Release notes translation", (t) => {
+  const { call, db, log } = setup(t);
+  db.titles = ["Release notes", "Release notes translation"];
+  for (const text of ["Release notes", "Release n"]) {
+    call(
+      "apply",
+      { ...pull, blocks: [block("b", text)], bindings: [bindings[1]] },
+      [],
+      /BINDING_TITLE_MISMATCH/,
+    );
+  }
+  assert.ok(!log().some(([cmd]) => cmd === "replace"));
+});
+
+test("Release notes translation matches its full title despite the shorter Focus title", (t) => {
+  const { call, db, ledger } = setup(t);
+  db.titles = ["Release notes", "Release notes translation"];
+  const result = call("apply", {
+    ...pull,
+    blocks: [block("b", "Release notes translation")],
+    bindings: [bindings[1]],
+  });
+  assert.equal(result.ok, true);
+  assert.equal(ledger().today.blockBindings.b.sagnexTaskTitle, db.titles[1]);
+});
