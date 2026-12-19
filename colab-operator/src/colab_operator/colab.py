@@ -412,13 +412,40 @@ def stop_session(
     verify: bool = True,
     retries: int = 5,
     poll_interval_s: float = 2.0,
+    expected_endpoint: str | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     run_fn: Callable[..., ColabResult] = run_colab,
 ) -> dict[str, Any]:
     """Stop a Colab session idempotently and optionally verify removal via `sessions` + `usage`.
 
-    Raises OperatorError (non-zero exit) if `verify=True` and the session is still active after retries.
+    When `verify=True`, records the target session's endpoint before stopping (from `expected_endpoint`,
+    live `list_sessions`, or local `--colab-config`) and verifies that BOTH `session` name AND that
+    endpoint have disappeared (catching VMs whose local name was removed while still billing as `[?]`).
+
+    Raises OperatorError (non-zero exit) if `verify=True` and the session/endpoint is still active after retries.
     """
+    target_endpoints: set[str] = set()
+    if verify:
+        if expected_endpoint and expected_endpoint.strip():
+            target_endpoints.add(expected_endpoint.strip())
+        else:
+            try:
+                pre_active = list_sessions(config=config, run_fn=run_fn)
+                for item in pre_active:
+                    if item.get("name") == session and isinstance(item.get("endpoint"), str):
+                        ep = item["endpoint"].strip()
+                        if ep:
+                            target_endpoints.add(ep)
+            except OperatorError as pre_exc:
+                if pre_exc.error_class == ErrorClass.AUTH:
+                    raise
+        if not target_endpoints and config is not None and config.colab_config:
+            from colab_operator.ownership import read_session_endpoint_from_config
+
+            cfg_ep = read_session_endpoint_from_config(config.colab_config, session)
+            if cfg_ep:
+                target_endpoints.add(cfg_ep)
+
     already_gone = False
     try:
         run_fn(["stop", "-s", session], config=config, timeout_s=60.0)
@@ -429,11 +456,21 @@ def stop_session(
             raise
 
     verified = not verify
+    last_active: list[dict[str, Any]] = []
     if verify:
         for attempt in range(max(1, retries)):
             active = list_sessions(config=config, run_fn=run_fn)
-            names = {s["name"] for s in active}
-            if session not in names:
+            last_active = active
+            name_present = any(s.get("name") == session for s in active)
+            endpoint_present = bool(
+                target_endpoints
+                and any(
+                    isinstance(s.get("endpoint"), str)
+                    and s["endpoint"].strip() in target_endpoints
+                    for s in active
+                )
+            )
+            if not name_present and not endpoint_present:
                 verified = True
                 break
             if attempt + 1 < retries:
@@ -449,7 +486,7 @@ def stop_session(
             raise
         usage_after = None
 
-    result = {
+    result: dict[str, Any] = {
         "session": session,
         "stopped": True,
         "already_gone": already_gone,
@@ -459,6 +496,26 @@ def stop_session(
     }
 
     if verify and not verified:
+        surviving = [
+            s
+            for s in last_active
+            if s.get("name") == session
+            or (
+                target_endpoints
+                and isinstance(s.get("endpoint"), str)
+                and s["endpoint"].strip() in target_endpoints
+            )
+        ]
+        surviving_endpoints = [
+            str(s["endpoint"]).strip()
+            for s in surviving
+            if isinstance(s.get("endpoint"), str) and str(s["endpoint"]).strip()
+        ]
+        if surviving_endpoints:
+            result["endpoint"] = surviving_endpoints[0]
+            result["surviving_endpoints"] = surviving_endpoints
+        if surviving:
+            result["surviving_sessions"] = surviving
         raise OperatorError(
             ErrorClass.TRANSIENT,
             f"Session '{session}' is still listed as active after {retries} verification retries.",
@@ -495,18 +552,20 @@ def stop_orphans(
     active = list_sessions(config=config, run_fn=run_fn)
 
     unstoppable_orphans = [s for s in active if s.get("orphan") or s["name"] == "?"]
-    matched = [
-        s["name"]
+    matched_records = [
+        s
         for s in active
         if not s.get("orphan")
         and s["name"] != "?"
         and s["name"].startswith(prefix)
         and s["name"] not in excluded_set
     ]
+    matched = [s["name"] for s in matched_records]
 
     stopped: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
-    for name in matched:
+    for rec in matched_records:
+        name = rec["name"]
         try:
             res = stop_session(
                 name,
@@ -514,6 +573,7 @@ def stop_orphans(
                 verify=verify,
                 retries=retries,
                 poll_interval_s=poll_interval_s,
+                expected_endpoint=rec.get("endpoint"),
                 sleep_fn=sleep_fn,
                 run_fn=run_fn,
             )

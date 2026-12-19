@@ -30,6 +30,9 @@ uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator <comma
 | Binary | `--colab-bin` | `COLAB_BIN` | Override `colab` path (default: `%USERPROFILE%\.local\bin\colab.exe` -> system PATH) |
 | State file | `--colab-config` | `COLAB_CLI_CONFIG` | Isolate parallel agent session state (`colab --config`) |
 | Auth mode | `--auth` | `COLAB_OP_AUTH` | `oauth2` or `adc` |
+| Sibling configs | `--sibling-config` (repeatable) | `COLAB_OPERATOR_SIBLING_CONFIGS` (`;` on Windows / `:` on POSIX) | Sibling `colab --config` JSON paths sharing the same account |
+| Sibling config dir | `--sibling-config-dir` | `COLAB_OPERATOR_SIBLING_CONFIG_DIR` | Directory of sibling `colab --config` JSON files (excludes own config & `settings.json`) |
+| Account lock | `--account-lock` | `COLAB_OPERATOR_ACCOUNT_LOCK` | Optional OS advisory file lock serializing only `colab new` (never held across `--poll` sleep) |
 
 ## Critical Rules & Gotchas
 
@@ -52,8 +55,13 @@ uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator <comma
    - **Never** pass secrets (such as `HF_TOKEN`) via `colab exec --env` or `colab-operator exec --env`: `colab-cli` inlines `--env` values into Python code, which is recorded in `~/.config/colab-cli/history/*.jsonl` and IPython `In[]` history.
    - **Preferred**: pass secrets via `colab-operator job launch --env-file <path>` (a local file containing `KEY=VALUE` or `export KEY=VALUE` lines, ignoring blank lines and `#` comments) so secret values never appear on the local command line or process list. Non-secret overrides can still be passed via `--env KEY=VALUE` (merged on top of `--env-file`). `colab-operator` writes a local temporary file, uploads it via `colab upload` (contents API, which logs only the path), moves it to `<job_dir>/env` with `chmod 600`, deletes the local temp file in `finally`, and sources it silently inside `run.sh`.
    - `run.sh` also exports `MLR_JOB_DIR` and `MLR_STOP_FILE="$JOB_DIR/STOP"` so user scripts can poll `$MLR_STOP_FILE` and exit `75` cleanly on `job kill`.
-6. **Always Release Idle VMs**:
+6. **Always Release Idle VMs & Fail-Closed Status Cleanup**:
    - Idle Colab VMs burn compute units. Always call `stop -s NAME --verify` when finished, and use `stop --orphans --prefix mlr-` during preflight/recovery.
+   - `acquire` retains cleanup ownership of any newly created VM until the final `--status-file` is durably written (`flush` + `fsync` + atomic `os.replace`). If writing the final status file fails (e.g. Windows `PermissionError`), `acquire` automatically stops the newly created VM before raising; if `stop --verify` cannot verify removal, `acquire` retains ownership and fails closed with `cleanup_unverified=true` and `surviving_endpoints` (`retryable=false`) so no billable VM leaks silently.
+7. **Concurrent Same-Account Acquisition (`--sibling-config`)**:
+   - When multiple processes acquire VMs under the same Google account with separate `--colab-config` files, pass active sibling config paths via repeatable `--sibling-config <path>` (or `--sibling-config-dir <dir>` / `COLAB_OPERATOR_SIBLING_CONFIGS`).
+   - On `TRANSIENT` (e.g. HTTP 503/timeout) during `colab new`, `acquire` reads active endpoints from sibling configs (ignoring missing/corrupt/unreadable files and excluding its own config), subtracts known sibling `[?] <endpoint>` entries and their active assignments, and waits `--sibling-recheck` (default `3s`, `0s` disables) once if an unexplained assignment appears so a sibling racing to write its config file is recognized.
+   - True unknown orphans `[?] <endpoint>` still abort immediately with `ORPHAN_SUSPECTED` (`retryable=false`, exit `6`), and sibling VMs are never stopped. Optionally pass `--account-lock <path>` to serialize only the `colab new` critical section.
 
 ## Authentication & Recovery
 
@@ -90,6 +98,9 @@ uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator acquir
   --poll 120s `
   --report-every 10m `
   --status-file ".\acquire_status.json" `
+  --colab-config "$env:USERPROFILE\.config\colab-cli\track_a.json" `
+  --sibling-config "$env:USERPROFILE\.config\colab-cli\track_b.json" `
+  --sibling-recheck 3s `
   --json
 ```
 

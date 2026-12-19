@@ -192,6 +192,45 @@ def test_stop_verify_fails_nonzero_when_session_persists() -> None:
     assert exc_info.value.details["verified"] is False
 
 
+def test_stop_verify_fails_when_local_name_deleted_but_same_endpoint_survives_as_orphan() -> None:
+    """Round-2 #4: `stop --verify` records endpoint pre-stop and fails if that endpoint survives as `[?]`."""
+    stopped = False
+
+    def fake_run(args: list[str], **kwargs: Any) -> ColabResult:
+        nonlocal stopped
+        if args[0] == "stop":
+            stopped = True
+            return ColabResult(args, 0, "Stopped\n", "", 0.1, 1)
+        if args[0] == "sessions":
+            if not stopped:
+                return ColabResult(
+                    args,
+                    0,
+                    "[mlr-local] m-s-ep-alive | Hardware: H100 | Shape: Standard | Variant: GPU\n",
+                    "",
+                    0.1,
+                    1,
+                )
+            return ColabResult(
+                args,
+                0,
+                "[?] m-s-ep-alive | Hardware: H100 | Shape: Standard | Variant: GPU\n",
+                "",
+                0.1,
+                1,
+            )
+        if args[0] == "usage":
+            return ColabResult(args, 0, (FIXTURES / "usage_normal.txt").read_text(encoding="utf-8"), "", 0.1, 1)
+        raise AssertionError(f"Unexpected call: {args}")
+
+    with pytest.raises(OperatorError) as exc_info:
+        stop_session("mlr-local", verify=True, retries=2, run_fn=fake_run, sleep_fn=lambda _: None)
+    assert exc_info.value.exit_code == ExitCode.TRANSIENT
+    assert exc_info.value.details["verified"] is False
+    assert exc_info.value.details["endpoint"] == "m-s-ep-alive"
+    assert exc_info.value.details["surviving_endpoints"] == ["m-s-ep-alive"]
+
+
 def test_stop_orphans_prefix_exclude_and_unstoppable_orphans() -> None:
     """Audit O-1 & O-2: Match prefix, respect --exclude, and report `[?]` in unstoppable_orphans."""
     table = (FIXTURES / "sessions_table.txt").read_text(encoding="utf-8")

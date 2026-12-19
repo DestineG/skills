@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, NoReturn, Sequence
 
 from colab_operator.colab import (
     ColabResult,
@@ -20,12 +22,26 @@ from colab_operator.colab import (
 )
 from colab_operator.config import OperatorConfig, parse_duration
 from colab_operator.errors import ErrorClass, ExitCode, OperatorError
+from colab_operator.ownership import (
+    DEFAULT_SIBLING_RECHECK_S,
+    OrphanAssessment,
+    SiblingEndpoint,
+    account_file_lock,
+    assess_transient_orphan,
+    evaluate_recheck_orphan,
+    has_sibling_config_sources,
+    read_session_endpoint_from_config,
+    read_sibling_endpoints,
+    resolve_account_lock_path,
+    resolve_sibling_config_paths,
+)
 from colab_operator.usage import UsageInfo, get_usage
 
 ALLOWED_GPUS: frozenset[str] = frozenset({"T4", "L4", "G4", "H100", "A100"})
 ALLOWED_ACCELERATORS: frozenset[str] = ALLOWED_GPUS | {"CPU"}
 
 NEW_SESSION_TIMEOUT_S = 660.0
+DEFAULT_ACCOUNT_LOCK_TIMEOUT_S = NEW_SESSION_TIMEOUT_S + 30.0
 COLAB_REQUEST_TIMEOUT_ENV = "600"
 
 GPU_NVIDIA_SMI_PATTERNS: dict[str, re.Pattern[str]] = {
@@ -176,9 +192,27 @@ def _write_status_file(path: Path | None, payload: dict[str, Any]) -> None:
     if path is None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(serialized)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
 
 
 def _utc_now_iso() -> str:
@@ -204,6 +238,18 @@ def _safe_get_usage(
         return None
 
 
+def _safe_list_sessions(
+    config: OperatorConfig | None,
+    run_fn: Callable[..., ColabResult],
+) -> list[dict[str, Any]] | None:
+    try:
+        return list_sessions(config=config, run_fn=run_fn)
+    except OperatorError as exc:
+        if exc.error_class == ErrorClass.AUTH:
+            raise
+        return None
+
+
 def acquire_session(
     session: str,
     priority: str | Sequence[str],
@@ -217,6 +263,12 @@ def acquire_session(
     status_file: Path | None = None,
     reuse: bool = False,
     disconnect_threshold: int = 2,
+    sibling_configs: Sequence[str | Path] | None = None,
+    sibling_config_dir: str | Path | None = None,
+    sibling_recheck_s: float = DEFAULT_SIBLING_RECHECK_S,
+    account_lock: str | Path | None = None,
+    account_lock_timeout_s: float = DEFAULT_ACCOUNT_LOCK_TIMEOUT_S,
+    env: Mapping[str, str] | None = None,
     config: OperatorConfig | None = None,
     run_fn: Callable[..., ColabResult] = run_colab,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -229,11 +281,15 @@ def acquire_session(
     - Rejects duplicate session name unless `reuse=True` (GUARDRAIL / exit 8).
     - Aborts immediately on AUTH error (exit 3) without trying remaining accelerators.
     - Uses >= 600s timeout and COLAB_CLI_REQUEST_TIMEOUT for `colab new`; on TRANSIENT
-      errors checks `sessions` + `usage` and aborts with `orphan_suspected=True` if an
-      unknown assignment appeared on the backend.
+      errors checks `sessions` + `usage` against known sibling `--colab-config` endpoints
+      (with optional `sibling_recheck_s` grace wait) and aborts with `orphan_suspected=True`
+      only if an unexplained assignment appeared on the backend.
+    - Optionally serializes the `colab new` critical window with `account_lock` (never held
+      across backoff sleeps).
     - Verifies GPU model via `nvidia-smi` and stops+retries on mismatch.
     - Enforces `max_rate` if given (stops+retries if usage rate exceeds cap).
-    - Enforces `max_wait_s` (exit 10) and cleans up any created session before exiting.
+    - Enforces `max_wait_s` (exit 10) and cleans up any created session before exiting,
+      including if writing the final `status_file` fails.
     - Writes periodic JSON updates to `status_file` and progress lines to stderr.
     """
     err_out = stderr_stream if stderr_stream is not None else sys.stderr
@@ -281,7 +337,31 @@ def acquire_session(
         )
         return result_data
 
-    baseline_session_keys = {(s["name"], s.get("endpoint", "")) for s in existing_sessions}
+    own_colab_config = config.colab_config if config is not None else None
+    sibling_sources_configured = has_sibling_config_sources(
+        sibling_configs=sibling_configs,
+        sibling_config_dir=sibling_config_dir,
+        exclude_config=own_colab_config,
+        env=env,
+    )
+    resolved_account_lock = resolve_account_lock_path(account_lock, env=env)
+    recheck_wait_s = max(0.0, float(sibling_recheck_s))
+
+    def _load_sibling_endpoints() -> dict[str, SiblingEndpoint]:
+        if not sibling_sources_configured:
+            return {}
+        paths = resolve_sibling_config_paths(
+            sibling_configs=sibling_configs,
+            sibling_config_dir=sibling_config_dir,
+            exclude_config=own_colab_config,
+            env=env,
+        )
+        return read_sibling_endpoints(paths, exclude_config=own_colab_config)
+
+    initial_baseline_keys: set[tuple[str, str]] = {
+        (s["name"], s.get("endpoint", "")) for s in existing_sessions
+    }
+    known_baseline_sibling_keys: set[tuple[str, str]] = set()
     usage_before = _safe_get_usage(config, run_fn)
     baseline_assignments = (
         usage_before.active_assignments if usage_before is not None else len(existing_sessions)
@@ -291,24 +371,75 @@ def acquire_session(
     last_report_ts = start_ts
     attempts: list[dict[str, Any]] = []
     created_sessions: set[str] = set()
+    created_session_endpoints: dict[str, str] = {}
     round_num = 0
+    current_round_last: dict[str, str] = {}
+    had_prior_transient = False
+    last_transient_gpu: str | None = None
     verify_disconnect_limit = max(1, int(disconnect_threshold))
     consecutive_verify_disconnects = 0
 
-    def _cleanup_created() -> None:
+    def _find_live_endpoint(sess_name: str, cleanup_exc: BaseException) -> str | None:
+        if isinstance(cleanup_exc, OperatorError):
+            raw_ep = cleanup_exc.details.get("endpoint")
+            if isinstance(raw_ep, str) and raw_ep.strip():
+                return raw_ep.strip()
+            raw_eps = cleanup_exc.details.get("surviving_endpoints")
+            if isinstance(raw_eps, list):
+                for item in raw_eps:
+                    if isinstance(item, str) and item.strip():
+                        return item.strip()
+        try:
+            live_sessions = _safe_list_sessions(config, run_fn)
+        except Exception:
+            live_sessions = None
+        if live_sessions:
+            for rec in live_sessions:
+                if rec.get("name") == sess_name and isinstance(rec.get("endpoint"), str):
+                    ep = rec["endpoint"].strip()
+                    if ep:
+                        return ep
+        recorded_ep = created_session_endpoints.get(sess_name)
+        if recorded_ep:
+            return recorded_ep
+        return read_session_endpoint_from_config(own_colab_config, sess_name)
+
+    def _cleanup_created() -> list[dict[str, Any]]:
+        unverified: list[dict[str, Any]] = []
         for sess_name in list(created_sessions):
             try:
                 stop_session(
                     sess_name,
                     config=config,
                     verify=True,
+                    expected_endpoint=created_session_endpoints.get(sess_name),
                     run_fn=run_fn,
                     sleep_fn=sleep_fn,
                 )
-            except OperatorError:
-                pass
-            finally:
                 created_sessions.discard(sess_name)
+                created_session_endpoints.pop(sess_name, None)
+            except Exception as cleanup_exc:
+                # Retain ownership in `created_sessions` when stop cannot be verified!
+                live_endpoint = _find_live_endpoint(sess_name, cleanup_exc)
+                record: dict[str, Any] = {
+                    "session": sess_name,
+                    "endpoint": live_endpoint,
+                    "error": str(cleanup_exc),
+                    "error_class": (
+                        cleanup_exc.error_class.value
+                        if isinstance(cleanup_exc, OperatorError)
+                        else type(cleanup_exc).__name__
+                    ),
+                    "verified": False,
+                }
+                unverified.append(record)
+                print(
+                    f"[acquire] ERROR: cleanup stop UNVERIFIED for live session '{sess_name}' "
+                    f"(endpoint={live_endpoint or 'unknown'}): {cleanup_exc}",
+                    file=err_out,
+                    flush=True,
+                )
+        return unverified
 
     def _emit_status(
         state: str,
@@ -316,6 +447,8 @@ def acquire_session(
         next_in_s: float | None,
         *,
         orphan_suspected: bool = False,
+        extra_fields: Mapping[str, Any] | None = None,
+        best_effort: bool = False,
     ) -> None:
         elapsed = max(0.0, clock_fn() - start_ts)
         payload: dict[str, Any] = {
@@ -334,17 +467,253 @@ def acquire_session(
             payload["unlock_s"] = unlock_s
         if orphan_suspected:
             payload["orphan_suspected"] = True
-        _write_status_file(status_file, payload)
+        if extra_fields:
+            payload.update(extra_fields)
+        try:
+            _write_status_file(status_file, payload)
+        except OSError as io_exc:
+            if not best_effort:
+                raise
+            print(
+                f"[acquire] WARNING: failed to write status file '{status_file}' "
+                f"(state={state}): {io_exc}",
+                file=err_out,
+                flush=True,
+            )
+
+    def _raise_cleanup_unverified(
+        unverified: list[dict[str, Any]],
+        *,
+        cause: BaseException | None,
+        round_last: dict[str, str],
+        reason: str = "",
+    ) -> NoReturn:
+        surviving_endpoints = [
+            str(item["endpoint"])
+            for item in unverified
+            if isinstance(item.get("endpoint"), str) and str(item["endpoint"]).strip()
+        ]
+        sess_names = ", ".join(str(item["session"]) for item in unverified)
+        ep_note = f" (surviving_endpoints={surviving_endpoints})" if surviving_endpoints else ""
+        cause_desc = f"{type(cause).__name__}: {cause}" if cause is not None else reason
+        details: dict[str, Any] = {
+            "cleanup_unverified": True,
+            "session": session,
+            "unverified_sessions": unverified,
+            "surviving_endpoints": surviving_endpoints,
+            "remaining_created_sessions": sorted(created_sessions),
+        }
+        if cause is not None:
+            details["cause_type"] = type(cause).__name__
+            details["cause_message"] = str(cause)
+            if isinstance(cause, OperatorError) and cause.details:
+                details["cause_details"] = dict(cause.details)
+        elif reason:
+            details["reason"] = reason
+
+        if not isinstance(cause, OSError):
+            _emit_status(
+                "cleanup_unverified",
+                round_last,
+                None,
+                extra_fields={
+                    "cleanup_unverified": True,
+                    "surviving_endpoints": surviving_endpoints,
+                    "unverified_sessions": unverified,
+                },
+                best_effort=True,
+            )
+
+        err_class = (
+            cause.error_class
+            if isinstance(cause, OperatorError) and cause.error_class == ErrorClass.AUTH
+            else ErrorClass.TRANSIENT
+        )
+        exit_code = (
+            cause.exit_code
+            if isinstance(cause, OperatorError) and cause.error_class == ErrorClass.AUTH
+            else ExitCode.TRANSIENT
+        )
+        raise OperatorError(
+            err_class,
+            f"Cleanup stop could not be verified for live session(s) [{sess_names}]{ep_note} "
+            f"after {cause_desc}; aborting without releasing ownership to prevent billing leak.",
+            retryable=False,
+            exit_code=exit_code,
+            details=details,
+        ) from cause
+
+    def _check_and_abort_if_orphan(
+        post_sessions: list[dict[str, Any]],
+        post_usage: UsageInfo | None,
+        *,
+        accel_label: str,
+        attempt_ts: str,
+        round_last: dict[str, str],
+        cause_exc: OperatorError | None,
+        delayed_from_prior_transient: bool = False,
+    ) -> tuple[OrphanAssessment, list[dict[str, Any]], UsageInfo | None]:
+        effective_baseline_keys = initial_baseline_keys | known_baseline_sibling_keys
+        sibling_eps = _load_sibling_endpoints()
+        initial_assessment: OrphanAssessment = assess_transient_orphan(
+            post_sessions,
+            post_usage,
+            baseline_session_keys=effective_baseline_keys,
+            baseline_assignments=baseline_assignments,
+            sibling_endpoints=sibling_eps,
+        )
+
+        assessment = initial_assessment
+        final_sessions = post_sessions
+        final_usage = post_usage
+        recheck_error: str | None = None
+
+        if (
+            initial_assessment.orphan_suspected
+            and sibling_sources_configured
+            and recheck_wait_s > 0
+        ):
+            sleep_fn(recheck_wait_s)
+            recheck_sessions: list[dict[str, Any]] | None = None
+            recheck_usage: UsageInfo | None = None
+            try:
+                recheck_sessions = list_sessions(config=config, run_fn=run_fn)
+            except Exception as recheck_exc:
+                recheck_error = f"sessions_recheck_failed: {recheck_exc}"
+            if recheck_sessions is not None:
+                try:
+                    recheck_usage = get_usage(config=config, run_fn=run_fn)
+                except Exception as recheck_exc:
+                    recheck_error = f"usage_recheck_failed: {recheck_exc}"
+
+            # Fail-closed: ONLY re-evaluate when BOTH sessions and usage probes succeed cleanly,
+            # and NEVER clear an initially observed unknown endpoint unless a valid sibling claims it.
+            if recheck_sessions is not None and recheck_usage is not None:
+                recheck_sib_eps = _load_sibling_endpoints()
+                recheck_assessment, unclaimed_initial = evaluate_recheck_orphan(
+                    initial_assessment,
+                    recheck_sessions,
+                    recheck_usage,
+                    baseline_session_keys=effective_baseline_keys,
+                    baseline_assignments=baseline_assignments,
+                    sibling_endpoints=recheck_sib_eps,
+                )
+                assessment = recheck_assessment
+                final_usage = recheck_usage
+                if unclaimed_initial:
+                    recheck_error = "unclaimed_initial_unknown_persists"
+                    final_sessions = recheck_sessions if recheck_sessions else post_sessions
+                else:
+                    final_sessions = recheck_sessions
+
+        if assessment.orphan_suspected:
+            attempts.append(
+                {
+                    "ts": attempt_ts,
+                    "gpu": accel_label,
+                    "result": "ORPHAN_SUSPECTED",
+                }
+            )
+            round_last[accel_label] = "ORPHAN_SUSPECTED"
+            _emit_status(
+                "orphan_suspected",
+                round_last,
+                None,
+                orphan_suspected=True,
+                best_effort=True,
+            )
+            orphan_details: dict[str, Any] = {
+                "orphan_suspected": True,
+                "session": session,
+                "gpu": accel_label,
+                "baseline_assignments": baseline_assignments,
+                "expected_max_assignments": assessment.expected_max_assignments,
+                "active_assignments": assessment.active_assignments,
+                "new_unknown_sessions": [
+                    {"name": name, "endpoint": ep}
+                    for name, ep in sorted(assessment.new_unknown)
+                ],
+                "known_sibling_endpoints": sorted(
+                    assessment.active_sibling_endpoints.keys()
+                ),
+                "sessions": final_sessions,
+            }
+            if delayed_from_prior_transient:
+                orphan_details["delayed_from_prior_transient"] = True
+            if recheck_error is not None:
+                orphan_details["recheck_error"] = recheck_error
+            msg = (
+                f"Delayed unexpected active assignment(s) detected on round {round_num} after "
+                f"prior transient `colab new` failure for '{session}' ({accel_label}); "
+                f"aborting to prevent duplicate VMs."
+                if delayed_from_prior_transient
+                else f"Transient error during `colab new` for '{session}' ({accel_label}) "
+                f"and backend shows unexpected active assignment(s); aborting to prevent duplicate VMs."
+            )
+            err = OperatorError(
+                ErrorClass.TRANSIENT,
+                msg,
+                retryable=False,
+                exit_code=ExitCode.TRANSIENT,
+                details=orphan_details,
+            )
+            if cause_exc is not None:
+                raise err from cause_exc
+            raise err
+
+        return assessment, final_sessions, final_usage
 
     try:
         while True:
             round_num += 1
             round_last: dict[str, str] = {}
+            current_round_last = round_last
             if round_num > 1:
+                need_round_sessions = sibling_sources_configured or had_prior_transient
+                round_sessions = (
+                    _safe_list_sessions(config, run_fn) if need_round_sessions else None
+                )
                 refreshed_before = _safe_get_usage(config, run_fn)
-                if refreshed_before is not None:
-                    usage_before = refreshed_before
-                    baseline_assignments = refreshed_before.active_assignments
+
+                if had_prior_transient:
+                    # Never silently absorb a delayed unknown orphan from a prior round's TRANSIENT
+                    # failure into baseline before issuing another `colab new`!
+                    delayed_assessment, _, delayed_usage = _check_and_abort_if_orphan(
+                        round_sessions if round_sessions is not None else [],
+                        refreshed_before,
+                        accel_label=last_transient_gpu or priority_list[0],
+                        attempt_ts=_utc_now_iso(),
+                        round_last=round_last,
+                        cause_exc=None,
+                        delayed_from_prior_transient=True,
+                    )
+                    if delayed_usage is not None:
+                        usage_before = delayed_usage
+                        baseline_assignments = delayed_usage.active_assignments
+                    elif round_sessions is not None:
+                        baseline_assignments = len(round_sessions)
+                    initial_baseline_keys &= set(delayed_assessment.post_keys)
+                    known_baseline_sibling_keys = (
+                        (known_baseline_sibling_keys & set(delayed_assessment.post_keys))
+                        | set(delayed_assessment.known_new_siblings)
+                    )
+                else:
+                    if refreshed_before is not None:
+                        usage_before = refreshed_before
+                        baseline_assignments = refreshed_before.active_assignments
+                    elif round_sessions is not None:
+                        baseline_assignments = len(round_sessions)
+                    if sibling_sources_configured and round_sessions is not None:
+                        round_keys = {
+                            (s["name"], s.get("endpoint", "")) for s in round_sessions
+                        }
+                        round_sib_eps = _load_sibling_endpoints()
+                        initial_baseline_keys &= round_keys
+                        known_baseline_sibling_keys = {
+                            (name, ep)
+                            for name, ep in round_keys
+                            if name == "?" and ep and ep in round_sib_eps
+                        }
 
             for accel in priority_list:
                 elapsed = clock_fn() - start_ts
@@ -363,59 +732,132 @@ def acquire_session(
                     new_args.append("--high-mem")
 
                 attempt_ts = _utc_now_iso()
+                post_lock_timed_out_elapsed: float | None = None
                 try:
-                    run_fn(
-                        new_args,
-                        config=config,
-                        timeout_s=NEW_SESSION_TIMEOUT_S,
-                        env_extra={"COLAB_CLI_REQUEST_TIMEOUT": COLAB_REQUEST_TIMEOUT_ENV},
-                        retries=0,
-                    )
+                    effective_lock_timeout_s = account_lock_timeout_s
+                    if resolved_account_lock is not None:
+                        remaining_before_lock = max(0.0, max_wait_s - (clock_fn() - start_ts))
+                        effective_lock_timeout_s = min(
+                            account_lock_timeout_s, remaining_before_lock
+                        )
+                    with account_file_lock(
+                        resolved_account_lock,
+                        timeout_s=effective_lock_timeout_s,
+                        clock_fn=clock_fn,
+                        sleep_fn=sleep_fn,
+                    ):
+                        if resolved_account_lock is not None:
+                            post_lock_elapsed = clock_fn() - start_ts
+                            if post_lock_elapsed >= max_wait_s:
+                                post_lock_timed_out_elapsed = post_lock_elapsed
+                            elif had_prior_transient:
+                                lock_sessions = _safe_list_sessions(config, run_fn)
+                                lock_usage = _safe_get_usage(config, run_fn)
+                                lock_assessment, _, lock_final_usage = _check_and_abort_if_orphan(
+                                    lock_sessions if lock_sessions is not None else [],
+                                    lock_usage,
+                                    accel_label=last_transient_gpu or accel,
+                                    attempt_ts=_utc_now_iso(),
+                                    round_last=round_last,
+                                    cause_exc=None,
+                                    delayed_from_prior_transient=True,
+                                )
+                                if lock_final_usage is not None:
+                                    usage_before = lock_final_usage
+                                    baseline_assignments = lock_final_usage.active_assignments
+                                elif lock_sessions is not None:
+                                    baseline_assignments = len(lock_sessions)
+                                initial_baseline_keys &= set(lock_assessment.post_keys)
+                                known_baseline_sibling_keys = (
+                                    (known_baseline_sibling_keys & set(lock_assessment.post_keys))
+                                    | set(lock_assessment.known_new_siblings)
+                                )
+                        if post_lock_timed_out_elapsed is None:
+                            run_fn(
+                                new_args,
+                                config=config,
+                                timeout_s=NEW_SESSION_TIMEOUT_S,
+                                env_extra={
+                                    "COLAB_CLI_REQUEST_TIMEOUT": COLAB_REQUEST_TIMEOUT_ENV
+                                },
+                                retries=0,
+                            )
+                            # Session was created on Colab backend; track it immediately for guaranteed cleanup.
+                            created_sessions.add(session)
+                            created_ep = read_session_endpoint_from_config(
+                                own_colab_config, session
+                            )
+                            if created_ep:
+                                created_session_endpoints[session] = created_ep
                 except OperatorError as exc:
+                    if exc.details.get("orphan_suspected"):
+                        raise
+                    if exc.details.get("account_lock_timeout"):
+                        now_elapsed = clock_fn() - start_ts
+                        if now_elapsed >= max_wait_s:
+                            _emit_status("timeout", round_last, None, best_effort=True)
+                            raise OperatorError(
+                                ErrorClass.WAIT_TIMEOUT,
+                                f"Timed out after {now_elapsed:.1f}s waiting for account lock "
+                                f"'{resolved_account_lock}' (max_wait_s={max_wait_s}s exceeded)",
+                                retryable=True,
+                                exit_code=ExitCode.WAIT_TIMEOUT,
+                                details={
+                                    "account_lock_timeout": True,
+                                    "lock_path": str(resolved_account_lock),
+                                },
+                            ) from exc
+                        attempts.append(
+                            {"ts": attempt_ts, "gpu": accel, "result": "ACCOUNT_LOCK_TIMEOUT"}
+                        )
+                        round_last[accel] = "ACCOUNT_LOCK_TIMEOUT"
+                        _emit_status("failed", round_last, None, best_effort=True)
+                        raise
                     if exc.error_class == ErrorClass.AUTH:
                         attempts.append({"ts": attempt_ts, "gpu": accel, "result": "AUTH"})
                         round_last[accel] = "AUTH"
-                        _emit_status("auth_error", round_last, None)
+                        _emit_status("auth_error", round_last, None, best_effort=True)
                         raise
                     if exc.error_class == ErrorClass.TRANSIENT:
-                        # O-4: Verify whether backend silently allocated a VM before timeout/disconnect.
+                        # O-4 + concurrent sibling awareness: verify whether backend silently allocated
+                        # an unexplained VM before timeout/503/disconnect.
                         post_sessions = list_sessions(config=config, run_fn=run_fn)
                         post_usage = _safe_get_usage(config, run_fn)
-                        post_keys = {(s["name"], s.get("endpoint", "")) for s in post_sessions}
-                        new_unknown = post_keys - baseline_session_keys
-                        assignments_increased = (
-                            post_usage is not None
-                            and post_usage.active_assignments > baseline_assignments
+                        assessment, post_sessions, post_usage = _check_and_abort_if_orphan(
+                            post_sessions,
+                            post_usage,
+                            accel_label=accel,
+                            attempt_ts=attempt_ts,
+                            round_last=round_last,
+                            cause_exc=exc,
                         )
-                        if new_unknown or assignments_increased:
-                            attempts.append(
-                                {
-                                    "ts": attempt_ts,
-                                    "gpu": accel,
-                                    "result": "ORPHAN_SUSPECTED",
-                                }
-                            )
-                            round_last[accel] = "ORPHAN_SUSPECTED"
-                            _emit_status("orphan_suspected", round_last, None, orphan_suspected=True)
-                            raise OperatorError(
-                                ErrorClass.TRANSIENT,
-                                f"Transient error during `colab new` for '{session}' ({accel}) "
-                                f"and backend shows unexpected active assignment(s); aborting to prevent duplicate VMs.",
-                                retryable=False,
-                                exit_code=ExitCode.TRANSIENT,
-                                details={
-                                    "orphan_suspected": True,
-                                    "session": session,
-                                    "gpu": accel,
-                                    "baseline_assignments": baseline_assignments,
-                                    "active_assignments": (
-                                        post_usage.active_assignments if post_usage else None
-                                    ),
-                                    "sessions": post_sessions,
-                                },
-                            ) from exc
+                        had_prior_transient = True
+                        last_transient_gpu = accel
 
-                        attempts.append({"ts": attempt_ts, "gpu": accel, "result": "TRANSIENT"})
+                        if post_usage is not None:
+                            initial_baseline_keys &= set(assessment.post_keys)
+                            known_baseline_sibling_keys = (
+                                (known_baseline_sibling_keys & set(assessment.post_keys))
+                                | set(assessment.known_new_siblings)
+                            )
+                            usage_before = post_usage
+                            baseline_assignments = post_usage.active_assignments
+
+                        attempt_entry: dict[str, Any] = {
+                            "ts": attempt_ts,
+                            "gpu": accel,
+                            "result": "TRANSIENT",
+                        }
+                        if assessment.active_sibling_endpoints:
+                            matched_eps = sorted(assessment.active_sibling_endpoints.keys())
+                            attempt_entry["sibling_endpoints"] = matched_eps
+                            print(
+                                f"[acquire] Transient error on {accel}; active backend endpoint(s) "
+                                f"{', '.join(matched_eps)} matched sibling config(s); continuing.",
+                                file=err_out,
+                                flush=True,
+                            )
+                        attempts.append(attempt_entry)
                         round_last[accel] = "TRANSIENT"
                         _emit_status("acquiring", round_last, None)
                         continue
@@ -428,11 +870,22 @@ def acquire_session(
                         {"ts": attempt_ts, "gpu": accel, "result": exc.error_class.value}
                     )
                     round_last[accel] = exc.error_class.value
-                    _emit_status("failed", round_last, None)
+                    _emit_status("failed", round_last, None, best_effort=True)
                     raise
 
-                # Session was created on Colab backend; track it for guaranteed cleanup.
-                created_sessions.add(session)
+                if post_lock_timed_out_elapsed is not None:
+                    _emit_status("timeout", round_last, None, best_effort=True)
+                    raise OperatorError(
+                        ErrorClass.WAIT_TIMEOUT,
+                        f"Timed out after {post_lock_timed_out_elapsed:.1f}s waiting for account lock "
+                        f"before `colab new` (max_wait_s={max_wait_s}s exceeded)",
+                        retryable=True,
+                        exit_code=ExitCode.WAIT_TIMEOUT,
+                        details={
+                            "account_lock_timeout": True,
+                            "lock_path": str(resolved_account_lock),
+                        },
+                    )
 
                 # Verify actual GPU hardware via nvidia-smi (protects against silent fallback).
                 nvidia_smi_name = ""
@@ -443,9 +896,13 @@ def acquire_session(
                         )
                     except OperatorError as exc:
                         if exc.error_class == ErrorClass.AUTH:
-                            _cleanup_created()
+                            unverified = _cleanup_created()
+                            if unverified:
+                                _raise_cleanup_unverified(unverified, cause=exc, round_last=round_last)
                             raise
-                        _cleanup_created()
+                        unverified = _cleanup_created()
+                        if unverified:
+                            _raise_cleanup_unverified(unverified, cause=exc, round_last=round_last)
                         attempts.append(
                             {
                                 "ts": attempt_ts,
@@ -470,7 +927,9 @@ def acquire_session(
                                     file=err_out,
                                     flush=True,
                                 )
-                                _emit_status("disconnect_fast_fail", round_last, None)
+                                _emit_status(
+                                    "disconnect_fast_fail", round_last, None, best_effort=True
+                                )
                                 raise OperatorError(
                                     ErrorClass.NOT_FOUND,
                                     f"Session '{session}' was lost right after acquire "
@@ -494,7 +953,14 @@ def acquire_session(
                     consecutive_verify_disconnects = 0
 
                     if not verify_gpu_name(accel, nvidia_smi_name):
-                        _cleanup_created()
+                        unverified = _cleanup_created()
+                        if unverified:
+                            _raise_cleanup_unverified(
+                                unverified,
+                                cause=None,
+                                round_last=round_last,
+                                reason=f"GPU mismatch (expected {accel}, got '{nvidia_smi_name}')",
+                            )
                         attempts.append(
                             {
                                 "ts": attempt_ts,
@@ -527,7 +993,14 @@ def acquire_session(
                     and effective_vm_rate is not None
                     and effective_vm_rate > max_rate
                 ):
-                    _cleanup_created()
+                    unverified = _cleanup_created()
+                    if unverified:
+                        _raise_cleanup_unverified(
+                            unverified,
+                            cause=None,
+                            round_last=round_last,
+                            reason=f"CU burn rate {effective_vm_rate}/hr exceeded max_rate {max_rate}/hr",
+                        )
                     attempts.append(
                         {
                             "ts": attempt_ts,
@@ -551,9 +1024,7 @@ def acquire_session(
                     }
                 )
                 round_last[accel] = "OK"
-                created_sessions.discard(session)
-                _emit_status("acquired", round_last, 0.0)
-                return {
+                result_payload = {
                     "session": session,
                     "gpu": accel,
                     "nvidia_smi_name": nvidia_smi_name,
@@ -563,12 +1034,24 @@ def acquire_session(
                     "usage_before": usage_before.to_dict() if usage_before else None,
                     "usage_after": usage_after.to_dict() if usage_after else None,
                 }
+                # Retain cleanup ownership until the final status file is durably written;
+                # if writing fails (e.g. Windows PermissionError), except BaseException stops the VM.
+                _emit_status("acquired", round_last, 0.0)
+                created_sessions.discard(session)
+                return result_payload
 
             elapsed = clock_fn() - start_ts
             remaining = max_wait_s - elapsed
             if remaining <= 0:
-                _cleanup_created()
-                _emit_status("timeout", round_last, None)
+                unverified = _cleanup_created()
+                if unverified:
+                    _raise_cleanup_unverified(
+                        unverified,
+                        cause=None,
+                        round_last=round_last,
+                        reason=f"max_wait_s ({max_wait_s}s) expired",
+                    )
+                _emit_status("timeout", round_last, None, best_effort=True)
                 raise OperatorError(
                     ErrorClass.WAIT_TIMEOUT,
                     f"Timed out after {elapsed:.1f}s waiting to acquire any of {priority_list}",
@@ -591,6 +1074,22 @@ def acquire_session(
                 last_report_ts = now_ts
 
             sleep_fn(sleep_for)
-    except Exception:
-        _cleanup_created()
+    except BaseException as exc:
+        if isinstance(exc, OperatorError) and exc.details.get("cleanup_unverified"):
+            raise
+        unverified = _cleanup_created()
+        if unverified:
+            if isinstance(exc, Exception):
+                _raise_cleanup_unverified(unverified, cause=exc, round_last=current_round_last)
+            surviving_eps = [
+                str(item["endpoint"])
+                for item in unverified
+                if isinstance(item.get("endpoint"), str) and str(item["endpoint"]).strip()
+            ]
+            print(
+                f"[acquire] CRITICAL: cleanup_unverified=True after {type(exc).__name__}; "
+                f"remaining_created_sessions={sorted(created_sessions)} surviving_endpoints={surviving_eps}",
+                file=err_out,
+                flush=True,
+            )
         raise

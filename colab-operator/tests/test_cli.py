@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 from typing import Any
@@ -288,3 +289,80 @@ def test_skill_docs_enforce_long_task_runner_rule() -> None:
     assert "colab-ml-runner" in op_skill
     assert "--keepalive" in op_skill
     assert "--disconnect-threshold" in op_skill
+    assert "--sibling-config" in op_skill
+    assert "--sibling-config-dir" in op_skill
+    assert "--sibling-recheck" in op_skill
+    assert "--account-lock" in op_skill
+    assert "COLAB_OPERATOR_SIBLING_CONFIGS" in op_skill
+
+
+def test_cli_acquire_forwards_sibling_and_account_lock_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """CLI `acquire` forwards repeatable --sibling-config, --sibling-config-dir, --sibling-recheck, and --account-lock."""
+    captured: dict[str, Any] = {}
+    sib1 = tmp_path / "track_b.json"
+    sib2 = tmp_path / "track_c.json"
+    sib_dir = tmp_path / "configs"
+    lock_path = tmp_path / "account.lock"
+
+    def fake_acquire(**kw: Any) -> dict[str, Any]:
+        captured.update(kw)
+        return {
+            "session": kw["session"],
+            "gpu": "H100",
+            "nvidia_smi_name": "NVIDIA H100 80GB HBM3",
+            "reused": False,
+            "attempts": [],
+            "waited_s": 0.5,
+            "usage_before": None,
+            "usage_after": None,
+        }
+
+    monkeypatch.setattr(cli, "acquire_session", fake_acquire)
+    result = runner.invoke(
+        cli.app,
+        [
+            "acquire",
+            "-s",
+            "mlr-sib-cli",
+            "--priority",
+            "H100,A100",
+            "--sibling-config",
+            str(sib1),
+            "--sibling-config",
+            str(sib2),
+            "--sibling-config-dir",
+            str(sib_dir),
+            "--sibling-recheck",
+            "5s",
+            "--account-lock",
+            str(lock_path),
+            "--json",
+        ],
+    )
+    assert result.exit_code == ExitCode.OK
+    lines = [ln for ln in result.stdout.splitlines() if ln.strip()]
+    assert len(lines) == 1
+    payload = json.loads(lines[0])
+    assert payload["ok"] is True
+    assert captured["sibling_configs"] == [sib1, sib2]
+    assert captured["sibling_config_dir"] == sib_dir
+    assert captured["sibling_recheck_s"] == 5.0
+    assert captured["account_lock"] == lock_path
+
+
+def test_static_no_reverse_dependency_on_colab_ml_runner() -> None:
+    """colab-operator Python source must have ZERO reverse imports/dependencies on colab_ml_runner."""
+    src_dir = Path(__file__).parent.parent / "src" / "colab_operator"
+    for py_file in src_dir.rglob("*.py"):
+        content = py_file.read_text(encoding="utf-8")
+        assert "colab_ml_runner" not in content, f"Forbidden reverse reference in {py_file}"
+        tree = ast.parse(content, filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("colab_ml_runner"), f"Forbidden import in {py_file}"
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert not mod.startswith("colab_ml_runner"), f"Forbidden import-from in {py_file}"

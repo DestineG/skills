@@ -200,6 +200,35 @@ def cmd_acquire(
     ),
     status_file: Path | None = typer.Option(None, "--status-file", help="Write periodic JSON status to this path."),
     reuse: bool = typer.Option(False, "--reuse", help="Reuse session if it already exists."),
+    sibling_config: list[Path] = typer.Option(
+        [],
+        "--sibling-config",
+        help=(
+            "Path to a sibling `colab --config` session JSON sharing the same Google account "
+            "(repeatable; merges with COLAB_OPERATOR_SIBLING_CONFIGS)."
+        ),
+    ),
+    sibling_config_dir: Path | None = typer.Option(
+        None,
+        "--sibling-config-dir",
+        help=(
+            "Directory of sibling `colab --config` JSON files "
+            "(falls back to COLAB_OPERATOR_SIBLING_CONFIG_DIR; excludes own config and settings.json)."
+        ),
+    ),
+    sibling_recheck: str = typer.Option(
+        "3s",
+        "--sibling-recheck",
+        help="Grace wait before re-checking sibling configs on TRANSIENT orphan check (e.g. 3s, 0s disables).",
+    ),
+    account_lock: Path | None = typer.Option(
+        None,
+        "--account-lock",
+        help=(
+            "Optional local advisory file lock serializing only the `colab new` window across "
+            "concurrent processes (falls back to COLAB_OPERATOR_ACCOUNT_LOCK)."
+        ),
+    ),
     as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON to stdout."),
     proxy: str | None = typer.Option(None, "--proxy", help="HTTP/HTTPS proxy URL."),
     colab_bin: str | None = typer.Option(None, "--colab-bin", help="Explicit path to colab binary."),
@@ -222,6 +251,10 @@ def cmd_acquire(
             unlock=unlock,
             status_file=status_file,
             reuse=reuse,
+            sibling_configs=sibling_config or None,
+            sibling_config_dir=sibling_config_dir,
+            sibling_recheck_s=parse_duration(sibling_recheck),
+            account_lock=account_lock,
             config=cfg,
         )
 
