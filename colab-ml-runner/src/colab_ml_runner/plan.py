@@ -352,7 +352,14 @@ class ExperimentPlan:
     handoff_timeout_min: float = DEFAULT_HANDOFF_TIMEOUT_MIN
     plan_sha256: str = ""
     raw_toml: str = ""
+    raw_bytes: bytes = b""
     source_path: Path | None = None
+
+    def raw_toml_bytes(self) -> bytes:
+        """Return exact UTF-8 bytes of the original plan file (preserving LF or CRLF)."""
+        if self.raw_bytes:
+            return self.raw_bytes
+        return (self.raw_toml or "").encode("utf-8")
 
     def default_profile(self) -> GpuProfileSpec:
         return GpuProfileSpec(
@@ -485,7 +492,14 @@ def load_plan(path: Path | str) -> ExperimentPlan:
             exit_code=ExitCode.USAGE,
         )
     raw_bytes = p.read_bytes()
-    raw_text = raw_bytes.decode("utf-8")
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RunnerError(
+            ErrorClass.USAGE,
+            f"Invalid UTF-8 in {p}: {exc}",
+            exit_code=ExitCode.USAGE,
+        ) from exc
     plan_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
     try:
@@ -497,7 +511,21 @@ def load_plan(path: Path | str) -> ExperimentPlan:
             exit_code=ExitCode.USAGE,
         ) from exc
 
-    return parse_plan_dict(data, plan_sha256=plan_sha256, raw_toml=raw_text, source_path=p)
+    return parse_plan_dict(
+        data,
+        plan_sha256=plan_sha256,
+        raw_toml=raw_text,
+        raw_bytes=raw_bytes,
+        source_path=p,
+    )
+
+
+def write_plan_copy(plan: ExperimentPlan, dest: Path | str) -> Path:
+    """Write the exact raw bytes of `plan` without OS newline translation (preserves LF/CRLF & plan_sha256)."""
+    p = Path(dest)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(plan.raw_toml_bytes())
+    return p
 
 
 def parse_plan_dict(
@@ -505,6 +533,7 @@ def parse_plan_dict(
     *,
     plan_sha256: str = "",
     raw_toml: str = "",
+    raw_bytes: bytes = b"",
     source_path: Path | None = None,
 ) -> ExperimentPlan:
     validate_against_schema(data, "plan.schema.json")
@@ -856,6 +885,7 @@ def parse_plan_dict(
         handoff_timeout_min=handoff_timeout_min,
         plan_sha256=plan_sha256,
         raw_toml=raw_toml,
+        raw_bytes=raw_bytes,
         source_path=source_path,
     )
 

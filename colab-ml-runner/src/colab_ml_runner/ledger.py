@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -15,6 +16,9 @@ from colab_ml_runner.state import parse_iso_utc, utc_now_iso
 
 DEFAULT_MIN_ACCOUNT_BALANCE_CU: float = 50.0
 _ACTIVE_VM_STATES = frozenset({"PROVISIONING", "RUNNING", "HOLDING", "COLLECTING", "HANDOFF_WAIT"})
+_SIBLING_CONFIG_STATES = frozenset(
+    {"STAGE0", "ACQUIRING", "PROVISIONING", "RUNNING", "HOLDING", "PREEMPTED", "COLLECTING", "HANDOFF_WAIT", "TEARDOWN"}
+)
 
 
 def resolve_min_account_balance(plan_value: float | None = None) -> float:
@@ -213,9 +217,93 @@ def discover_live_sibling_runs(
                 "gpu": str(cur["gpu"]).upper(),
                 "nvidia_smi_name": sib_smi,
                 "official_rate_per_hr": sib_measured_rate,
+                "colab_config": cfg.get("colab_config"),
             }
         )
     return siblings
+
+
+def discover_sibling_colab_configs(
+    state_root: Path | None,
+    *,
+    current_run_key: str,
+    colab_config: str | None = None,
+    account_id: str | None = None,
+    now_dt: datetime | None = None,
+    stale_s: float = 600.0,
+    current_host: str | None = None,
+) -> list[str]:
+    """Return deduplicated active sibling `--colab-config` paths under the same account scope.
+
+    Used to forward `--sibling-config <PATH>` to `colab-operator acquire` so concurrent tracks on
+    the same Google account never false-trip TRANSIENT orphan checks (Backlog #2).
+    """
+    if state_root is None:
+        return []
+    runs_dir = Path(state_root) / "runs"
+    if not runs_dir.is_dir():
+        return []
+
+    my_scope = account_scope_key(colab_config=colab_config, account_id=account_id)
+    own_norm = _normalize_scope_path(colab_config)
+    ref_now = now_dt or datetime.now(timezone.utc)
+    host = current_host if current_host is not None else socket.gethostname()
+
+    seen_norms: set[str] = set()
+    if own_norm:
+        seen_norms.add(own_norm)
+    configs: list[str] = []
+
+    for run_dir in sorted(runs_dir.iterdir()):
+        if not run_dir.is_dir():
+            continue
+        sp = run_dir / "run_state.json"
+        if not sp.is_file():
+            continue
+        try:
+            data = json.loads(sp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        rk = str(data.get("run_key") or "")
+        if not rk or rk == current_run_key:
+            continue
+        if str(data.get("state") or "") not in _SIBLING_CONFIG_STATES:
+            continue
+
+        cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
+        sib_scope = account_scope_key(
+            colab_config=cfg.get("colab_config"),
+            account_id=cfg.get("account_id"),
+        )
+        if sib_scope != my_scope:
+            continue
+
+        lock = data.get("lock") if isinstance(data.get("lock"), dict) else {}
+        hb_raw = lock.get("heartbeat_at")
+        if lock.get("pid") is None or not hb_raw:
+            continue
+        try:
+            age_s = (ref_now - parse_iso_utc(str(hb_raw))).total_seconds()
+        except Exception:
+            continue
+        if age_s > stale_s:
+            continue
+
+        sib_host = cfg.get("colab_config_host")
+        if sib_host is not None and str(sib_host) != host:
+            continue
+        raw_cfg = cfg.get("colab_config")
+        if not isinstance(raw_cfg, str) or not raw_cfg.strip():
+            continue
+        norm_cfg = _normalize_scope_path(raw_cfg)
+        if not norm_cfg or norm_cfg in seen_norms:
+            continue
+        seen_norms.add(norm_cfg)
+        configs.append(raw_cfg.strip())
+
+    return configs
 
 
 def resolve_effective_vm_rate(

@@ -197,12 +197,23 @@ class GitAdapter:
         allow_dirty: bool = False,
         create_branch: bool = False,
         patch_dir: Path | None = None,
+        dry_run: bool = False,
     ) -> GitSnapshotInfo:
-        """Enforce G2 exp-branch and clean-tree guardrails."""
+        """Enforce G2 exp-branch and clean-tree guardrails.
+
+        When ``dry_run=True``, NEVER mutates git branches (skips ``git switch -c`` while still validating
+        the candidate ``exp/*`` branch name) and writes any ``dirty.patch`` only into the caller-supplied
+        ephemeral ``patch_dir``.
+        """
         branch = self.current_branch()
         if not branch.startswith("exp/"):
             if create_branch:
-                branch = self.create_exp_branch(task)
+                if dry_run:
+                    date_tag = datetime.now(timezone.utc).strftime("%Y%m%d")
+                    branch = f"exp/{task}-{date_tag}"
+                    validate_exp_branch(branch)
+                else:
+                    branch = self.create_exp_branch(task)
             else:
                 validate_exp_branch(branch)
         else:

@@ -98,6 +98,10 @@ class OperatorAdapter:
         status_file: Path | str | None = None,
         reuse: bool = False,
         unlock: dict[str, float | int] | str | None = None,
+        sibling_configs: Sequence[str | Path] | None = None,
+        sibling_config_dir: Path | str | None = None,
+        sibling_recheck: str | None = None,
+        account_lock: Path | str | None = None,
     ) -> dict[str, Any]:
         args = [
             "acquire",
@@ -136,6 +140,17 @@ class OperatorAdapter:
                 unlock_str = ",".join(parts)
             if unlock_str:
                 args.extend(["--unlock", unlock_str])
+        if sibling_configs:
+            for sc in sibling_configs:
+                s_str = str(sc).strip()
+                if s_str:
+                    args.extend(["--sibling-config", s_str])
+        if sibling_config_dir is not None and str(sibling_config_dir).strip():
+            args.extend(["--sibling-config-dir", str(sibling_config_dir).strip()])
+        if sibling_recheck is not None and str(sibling_recheck).strip():
+            args.extend(["--sibling-recheck", str(sibling_recheck).strip()])
+        if account_lock is not None and str(account_lock).strip():
+            args.extend(["--account-lock", str(account_lock).strip()])
         try:
             wait_s = _parse_duration_s(max_wait)
         except ValueError:

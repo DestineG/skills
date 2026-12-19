@@ -27,6 +27,7 @@ from colab_ml_runner.ledger import (
 )
 from colab_ml_runner.observability import RunObserver, evaluate_step_gpu_alert, get_current_observer
 from colab_ml_runner.plan import ExperimentPlan, StepSpec
+from colab_ml_runner.runtime_overrides import apply_budget_override_if_present
 from colab_ml_runner.state import StateStore, parse_iso_utc, utc_now_iso
 
 T = TypeVar("T")
@@ -288,6 +289,35 @@ class StepExecutor:
 
     def _obs(self) -> RunObserver | None:
         return self.observer if self.observer is not None else get_current_observer()
+
+    def apply_pending_budget_override(
+        self,
+        *,
+        active_step_id: str | None = None,
+        attempt_num: int = 0,
+        session: str | None = None,
+        gpu: str | None = None,
+        fallback_balance: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically consume `<run_dir>/BUDGET_OVERRIDE.json` if present and update `self.plan` in place."""
+        run_dir = getattr(self.state, "state_path", None)
+        if run_dir is None:
+            return None
+        updated_plan, audit = apply_budget_override_if_present(
+            plan=self.plan,
+            state=self.state,
+            ledger=self.ledger,
+            run_dir=run_dir.parent,
+            active_step_id=active_step_id,
+            attempt_num=attempt_num,
+            session=session,
+            gpu=gpu,
+            fallback_balance=fallback_balance,
+            status_callback=self.status_callback,
+            observer=self._obs(),
+        )
+        self.plan = updated_plan
+        return audit
 
     def reset_session_state(self) -> None:
         """Reset per-VM watcher, prefetch, and incremental budget clock after preemption or VM replacement (P0-1)."""
@@ -564,6 +594,16 @@ class StepExecutor:
         vm_born_at_iso: str | None = None,
     ) -> str:
         """Returns 'ok' | 'soft_stop' | 'hard_abort' | 'session_rotate'. Uses dual-track piecewise CU attribution."""
+        # Consume any pending runtime `extend` (`BUDGET_OVERRIDE.json`) before evaluating limits
+        cur_step_id = (self.state.data.get("current") or {}).get("active_step")
+        self.apply_pending_budget_override(
+            active_step_id=str(cur_step_id) if cur_step_id else None,
+            attempt_num=attempt_num,
+            session=session,
+            gpu=gpu,
+            fallback_balance=cu_before,
+        )
+
         now_mono = self.clock_fn()
         now_iso = utc_now_iso()
         now_dt = parse_iso_utc(now_iso)
@@ -594,15 +634,16 @@ class StepExecutor:
             # P0-4: Cooperative soft_stop on max_gpu_hours (instead of 5s hard kill)
             return "soft_stop"
 
-        # P0-4 + Route A: Proactive Colab 24h session rotation (default 23.3h) using inherited vm_born_at
-        if self.plan.session_max_hours > 0 and vm_age_h >= self.plan.session_max_hours:
+        # P0-4 + Route A: Proactive Colab 24h session rotation (hard-clamped <= 23.3h) using inherited vm_born_at
+        eff_session_max_h = min(float(self.plan.session_max_hours), 23.3) if self.plan.session_max_hours > 0 else 0.0
+        if eff_session_max_h > 0 and vm_age_h >= eff_session_max_h:
             self.ledger.append(
                 "session_rotate",
                 attempt=attempt_num,
                 session=session,
                 gpu=gpu,
                 note=(
-                    f"proactive 24h rotation triggered (vm_age={vm_age_h:.2f}h >= {self.plan.session_max_hours}h, "
+                    f"proactive 24h rotation triggered (vm_age={vm_age_h:.2f}h >= {eff_session_max_h}h, "
                     f"run_elapsed={elapsed_h:.2f}h)"
                 ),
             )
@@ -1400,6 +1441,21 @@ class StepExecutor:
         try:
             while True:
                 iter_start = self.clock_fn()
+
+                # Backlog #3: Apply any live `BUDGET_OVERRIDE.json` and ALWAYS sync active step timeout_min
+                # from latest `self.plan.steps` (even if consumed earlier during `_check_budget_and_wall`)!
+                self.apply_pending_budget_override(
+                    active_step_id=step.id,
+                    attempt_num=attempt_num,
+                    session=session,
+                    gpu=gpu,
+                    fallback_balance=cu_before,
+                )
+                for updated_st in self.plan.steps:
+                    if updated_st.id == step.id:
+                        step = updated_st
+                        step_timeout_s = max(1.0, float(step.timeout_min) * 60.0)
+                        break
 
                 # P1-7: Cooperative soft-stop when runs/<key>/ABORT sentinel is present
                 if abort_sentinel.exists():

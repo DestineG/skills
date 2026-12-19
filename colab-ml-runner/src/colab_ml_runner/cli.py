@@ -47,6 +47,14 @@ from colab_ml_runner.observability import (
     parse_duration_s,
 )
 from colab_ml_runner.plan import ExperimentPlan, collect_plan_warnings, load_plan, render_default_plan_toml
+from colab_ml_runner.runtime_overrides import (
+    apply_cli_overrides_to_plan,
+    read_handoff_override,
+    read_pending_budget_override,
+    restore_plan_from_state,
+    submit_budget_override,
+    submit_handoff_override,
+)
 from colab_ml_runner.stages import RunOrchestrator, default_state_root, sweep_orphans
 from colab_ml_runner.state import (
     TERMINAL_STATES,
@@ -152,7 +160,7 @@ def cmd_init(
             )
         content = render_default_plan_toml(task)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(content, encoding="utf-8")
+        out.write_text(content, encoding="utf-8", newline="\n")
         return {"task": task, "path": str(out.resolve())}
 
     _execute("init", as_json, verbose, _run)
@@ -239,63 +247,16 @@ def cmd_run(
 
     def _run() -> dict[str, Any]:
         plan = load_plan(plan_path)
-        if (
-            gpu_priority
-            or cu_budget is not None
-            or max_gpu_hours is not None
-            or on_step_fail is not None
-            or hold_timeout_min is not None
-            or on_done is not None
-            or handoff_window is not None
-        ):
-            gpus = tuple(validate_gpu_priority(gpu_priority.split(","))) if gpu_priority else plan.gpu_priority
-            eff_on_fail = plan.on_step_fail
-            if on_step_fail is not None:
-                eff_on_fail = on_step_fail.strip().lower()
-                if eff_on_fail not in HOLD_POLICIES:
-                    raise RunnerError(
-                        ErrorClass.USAGE,
-                        f"Invalid --on-step-fail {on_step_fail!r}; expected one of {', '.join(HOLD_POLICIES)}.",
-                        exit_code=ExitCode.USAGE,
-                    )
-            eff_hold_min = plan.hold_timeout_min
-            if hold_timeout_min is not None:
-                if hold_timeout_min <= 0 or hold_timeout_min > MAX_HOLD_TIMEOUT_MIN:
-                    raise RunnerError(
-                        ErrorClass.USAGE,
-                        f"Invalid --hold-timeout-min {hold_timeout_min}; must be in (0, {MAX_HOLD_TIMEOUT_MIN}].",
-                        exit_code=ExitCode.USAGE,
-                    )
-                eff_hold_min = float(hold_timeout_min)
-            eff_on_done = plan.on_done
-            if on_done is not None:
-                eff_on_done = on_done.strip().lower()
-                if eff_on_done not in HANDOFF_POLICIES:
-                    raise RunnerError(
-                        ErrorClass.USAGE,
-                        f"Invalid --on-done {on_done!r}; expected one of {', '.join(HANDOFF_POLICIES)}.",
-                        exit_code=ExitCode.USAGE,
-                    )
-            eff_handoff_min = plan.handoff_timeout_min
-            if handoff_window is not None:
-                eff_handoff_min = parse_handoff_window_min(handoff_window)
-                if on_done is not None and eff_on_done == "teardown":
-                    raise RunnerError(
-                        ErrorClass.USAGE,
-                        "Cannot combine --on-done teardown with --handoff-window.",
-                        exit_code=ExitCode.USAGE,
-                    )
-                eff_on_done = "handoff"
-            plan = dataclasses.replace(
-                plan,
-                gpu_priority=gpus,
-                cu_budget=cu_budget if cu_budget is not None else plan.cu_budget,
-                max_gpu_hours=max_gpu_hours if max_gpu_hours is not None else plan.max_gpu_hours,
-                on_step_fail=eff_on_fail,
-                hold_timeout_min=eff_hold_min,
-                on_done=eff_on_done,
-                handoff_timeout_min=eff_handoff_min,
-            )
+        plan, launch_overrides = apply_cli_overrides_to_plan(
+            plan,
+            gpu_priority=gpu_priority,
+            cu_budget=cu_budget,
+            max_gpu_hours=max_gpu_hours,
+            on_step_fail=on_step_fail,
+            hold_timeout_min=hold_timeout_min,
+            on_done=on_done,
+            handoff_window=handoff_window,
+        )
 
         report_every_s = parse_duration_s(report_every)
         eff_colab_cfg = _resolve_cli_colab_config(colab_config)
@@ -315,6 +276,7 @@ def cmd_run(
             dry_run=dry_run,
             skip_local_smoke=skip_local_smoke,
             reuse_vm_from=reuse_vm_from,
+            launch_overrides=launch_overrides or None,
         )
 
     _execute("run", as_json, verbose, _run, state_dir=state_dir)
@@ -329,6 +291,24 @@ def cmd_resume(
         "--gpu-override",
         help="Override GPU priority (comma-separated, e.g. A100 or G4,A100) without modifying plan SHA.",
     ),
+    cu_budget: float | None = typer.Option(None, "--cu-budget", help="Optional explicit CU budget override on resume."),
+    max_gpu_hours: float | None = typer.Option(
+        None, "--max-gpu-hours", help="Optional explicit max GPU hours override on resume."
+    ),
+    on_step_fail: str | None = typer.Option(
+        None, "--on-step-fail", help="Optional explicit failure policy override ('teardown' | 'hold')."
+    ),
+    hold_timeout_min: float | None = typer.Option(
+        None, "--hold-timeout-min", help="Optional explicit hold timeout override in minutes (<= 15)."
+    ),
+    on_done: str | None = typer.Option(
+        None, "--on-done", help="Optional explicit post-COLLECTING policy override ('teardown' | 'handoff')."
+    ),
+    handoff_window: str | None = typer.Option(
+        None,
+        "--handoff-window",
+        help="Optional explicit HANDOFF_WAIT window override on resume (e.g. '10m'; cap 15m; implies --on-done handoff).",
+    ),
     force: bool = typer.Option(False, "--force", help="Override an active lock held by another process."),
     report_every: str = typer.Option("15m", "--report-every", help="Progress log interval."),
     colab_config: str | None = typer.Option(
@@ -340,7 +320,7 @@ def cmd_resume(
     as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
 ) -> None:
-    """Resume an interrupted or AWAITING_DECISION run, skipping completed steps and reattaching live sessions."""
+    """Resume an interrupted or AWAITING_DECISION run, restoring persisted overrides and reattaching live sessions."""
 
     def _run() -> dict[str, Any]:
         sp = _state_path_for(run_key, state_dir)
@@ -348,7 +328,17 @@ def cmd_resume(
             raise RunnerError(ErrorClass.NOT_FOUND, f"Run state not found for '{run_key}'", exit_code=ExitCode.NOT_FOUND)
         state = StateStore.load(sp)
         p_path = plan_path or (sp.parent / "plan.toml")
-        plan = load_plan(p_path)
+        base_plan = load_plan(p_path)
+        restored_plan = restore_plan_from_state(base_plan, state.data)
+        plan, resume_overrides = apply_cli_overrides_to_plan(
+            restored_plan,
+            cu_budget=cu_budget,
+            max_gpu_hours=max_gpu_hours,
+            on_step_fail=on_step_fail,
+            hold_timeout_min=hold_timeout_min,
+            on_done=on_done,
+            handoff_window=handoff_window,
+        )
         override_list = validate_gpu_priority(gpu_override.split(",")) if gpu_override else None
         report_every_s = parse_duration_s(report_every)
         eff_colab_cfg = _resolve_cli_colab_config(colab_config, state.data)
@@ -361,7 +351,13 @@ def cmd_resume(
             report_every_s=report_every_s,
             status_callback=lambda msg: sys.stderr.write(msg + "\n"),
         )
-        return orch.run(plan, resume_state=state, force_resume=force, gpu_override=override_list)
+        return orch.run(
+            plan,
+            resume_state=state,
+            force_resume=force,
+            gpu_override=override_list,
+            resume_overrides=resume_overrides or None,
+        )
 
     _execute("resume", as_json, verbose, _run, state_dir=state_dir)
 
@@ -451,6 +447,9 @@ def cmd_status(
             "cu": cu_view,
             "teardown": state.data.get("teardown"),
             "gpu_history": state.data.get("gpu_history", []),
+            "budget_overrides": state.data.get("budget_overrides", []),
+            "pending_budget_override": read_pending_budget_override(sp.parent),
+            "pending_handoff_override": read_handoff_override(sp.parent),
             "hold": state.data.get("hold"),
             "handoff": state.data.get("handoff"),
             "reused_vm_from": state.data.get("reused_vm_from"),
@@ -642,6 +641,86 @@ def cmd_release(
         return submit_release(run_key=run_key, state_root=root, reason=reason)
 
     _execute("release", as_json, verbose, _run, state_dir=state_dir)
+
+
+@app.command("extend")
+def cmd_extend(
+    run_key: str = typer.Argument(..., help="Run key (<task>-<commit12>) of a live or paused run."),
+    cu_budget: float | None = typer.Option(
+        None,
+        "--cu-budget",
+        help="New effective CU budget (raises by default; lowering requires --force; respects min_account_balance).",
+    ),
+    max_gpu_hours: float | None = typer.Option(
+        None,
+        "--max-gpu-hours",
+        help="New effective max GPU hours (raises by default; lowering requires --force; hard cap <= 23.3h).",
+    ),
+    step_timeout_min: int | None = typer.Option(
+        None,
+        "--step-timeout-min",
+        help="New effective step timeout in minutes (raises by default; lowering requires --force; hard cap <= 23.3h).",
+    ),
+    step_id: str | None = typer.Option(
+        None,
+        "--step",
+        help="Optional target step_id for --step-timeout-min (defaults to active step, or pending steps if none active).",
+    ),
+    reason: str = typer.Option("runtime_extend", "--reason", help="Audit reason recorded in cu_ledger.jsonl and run_state.json."),
+    force: bool = typer.Option(False, "--force", help="Allow lowering limits (still enforces min_account_balance and 23.3h ceiling)."),
+    state_dir: Path | None = typer.Option(None, "--state-dir", help="Override local state directory."),
+    as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+) -> None:
+    """Atomically write BUDGET_OVERRIDE.json so a live run updates cu_budget / max_gpu_hours / step.timeout_min without mutating plan.toml."""
+
+    def _run() -> dict[str, Any]:
+        root = state_dir or default_state_root()
+        return submit_budget_override(
+            run_key=run_key,
+            state_root=root,
+            cu_budget=cu_budget,
+            max_gpu_hours=max_gpu_hours,
+            step_timeout_min=step_timeout_min,
+            step_id=step_id,
+            reason=reason,
+            force=force,
+        )
+
+    _execute("extend", as_json, verbose, _run, state_dir=state_dir)
+
+
+@app.command("set-handoff")
+def cmd_set_handoff(
+    run_key: str = typer.Argument(..., help="Run key (<task>-<commit12>) of an active run."),
+    window: str | None = typer.Option(
+        None,
+        "--window",
+        help="Hold warm VM in HANDOFF_WAIT after COLLECTING for up to this window (e.g. '10m', '300s'; default 10m; cap <= 15m).",
+    ),
+    cancel: bool = typer.Option(
+        False,
+        "--cancel",
+        help="Revoke post-COLLECTING handoff (removes/cancels HANDOFF_OVERRIDE.json so run tears down normally).",
+    ),
+    reason: str = typer.Option("runtime_set_handoff", "--reason", help="Audit reason recorded in run_state & ledger."),
+    state_dir: Path | None = typer.Option(None, "--state-dir", help="Override local state directory."),
+    as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+) -> None:
+    """Atomically write/remove HANDOFF_OVERRIDE.json so a running on_done='teardown' run can enter interactive HANDOFF_WAIT (<= 15m)."""
+
+    def _run() -> dict[str, Any]:
+        root = state_dir or default_state_root()
+        return submit_handoff_override(
+            run_key=run_key,
+            state_root=root,
+            window=window,
+            cancel=cancel,
+            reason=reason,
+        )
+
+    _execute("set-handoff", as_json, verbose, _run, state_dir=state_dir)
 
 
 @app.command("abort")

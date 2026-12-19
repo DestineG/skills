@@ -53,6 +53,7 @@ HANDOFF_POLICIES: tuple[str, ...] = ("teardown", "handoff")
 DEFAULT_ON_DONE = "teardown"
 DEFAULT_HANDOFF_TIMEOUT_MIN = 10.0
 MAX_HANDOFF_TIMEOUT_MIN = 15.0
+HARD_SESSION_ROTATION_CEILING_H = 23.3
 MIN_HANDOFF_SESSION_HEADROOM_H = 2.0
 HANDOFF_POLL_INTERVAL_S = 2.0
 HANDOFF_ARMED_TIMEOUT_S = 15.0
@@ -474,6 +475,7 @@ def evaluate_handoff_eligibility(
     cu_tripped: bool,
     abort_exists: bool,
     session_alive: bool,
+    runtime_override: bool = False,
 ) -> tuple[bool, str]:
     """Return ``(eligible, reason)`` deciding whether Run 1 may enter `HANDOFF_WAIT` after `COLLECTING`."""
     policy = str(on_done or DEFAULT_ON_DONE)
@@ -488,12 +490,14 @@ def evaluate_handoff_eligibility(
     if not session_alive:
         return False, "session is not alive"
 
-    # Hard 24h rotation headroom gate (>= 2.0h remaining before session_max_hours)
-    remaining_rot_h = float(session_max_hours) - float(vm_age_h)
+    # Hard 24h rotation headroom gate (>= 2.0h remaining before min(session_max_hours, 23.3h))
+    eff_session_max_h = min(float(session_max_hours), HARD_SESSION_ROTATION_CEILING_H)
+    remaining_rot_h = eff_session_max_h - float(vm_age_h)
     if remaining_rot_h < MIN_HANDOFF_SESSION_HEADROOM_H:
         return (
             False,
-            f"remaining 24h session rotation headroom ({remaining_rot_h:.2f}h) < {MIN_HANDOFF_SESSION_HEADROOM_H:.1f}h",
+            f"remaining 24h session rotation headroom ({remaining_rot_h:.2f}h) < {MIN_HANDOFF_SESSION_HEADROOM_H:.1f}h "
+            f"(effective ceiling={eff_session_max_h:.2f}h)",
         )
 
     eff_window_h = (
@@ -501,10 +505,10 @@ def evaluate_handoff_eligibility(
         if (policy != "handoff" and has_prequeued_claim)
         else (float(handoff_timeout_min) / 60.0)
     )
-    if float(vm_age_h) + eff_window_h >= float(session_max_hours):
+    if float(vm_age_h) + eff_window_h >= eff_session_max_h:
         return (
             False,
-            f"handoff window exceeds session_max_hours ({vm_age_h:.2f}h + {eff_window_h:.2f}h >= {session_max_hours:.2f}h)",
+            f"handoff window exceeds session rotation ceiling ({vm_age_h:.2f}h + {eff_window_h:.2f}h >= {eff_session_max_h:.2f}h)",
         )
 
     rate = max(0.0, float(own_rate_per_hr))
@@ -537,10 +541,15 @@ def evaluate_handoff_eligibility(
                 False,
                 f"remaining CU budget ({remaining_cu:.2f}) < 1.5x handoff window cost ({window_cu_needed:.2f})",
             )
-        if not listener_ok:
+        if not listener_ok and not runtime_override:
             return False, "no live wait-event listener watching for HANDOFF_WAIT and no pre-queued claim (unattended run -> teardown)"
 
-    mode_label = "prequeued_claim" if has_prequeued_claim else f"interactive({handoff_timeout_min:g}m)"
+    if has_prequeued_claim:
+        mode_label = "prequeued_claim"
+    elif runtime_override:
+        mode_label = f"runtime_override({handoff_timeout_min:g}m)"
+    else:
+        mode_label = f"interactive({handoff_timeout_min:g}m)"
     return (
         True,
         f"eligible ({mode_label}, gpu={str(gpu).upper()}, remaining_rotation_h={remaining_rot_h:.2f}h)",
@@ -837,7 +846,7 @@ def validate_source_for_claimant(
         if src_cfg.get("session_max_hours") is not None
         else src_plan_fb.get("session_max_hours", 23.3)
     )
-    eff_sess_max_h = min(src_sess_max_h, float(plan.session_max_hours))
+    eff_sess_max_h = min(src_sess_max_h, float(plan.session_max_hours), HARD_SESSION_ROTATION_CEILING_H)
     vm_age_h = max(0.0, (ref_now - parse_iso_utc(vm_born_at)).total_seconds()) / 3600.0
     remaining_rot_h = eff_sess_max_h - vm_age_h
     if remaining_rot_h < MIN_HANDOFF_SESSION_HEADROOM_H:

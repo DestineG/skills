@@ -89,7 +89,7 @@ For automated ML training, evaluation, and benchmark runs (e.g. `colab-ml-runner
 - **Branch naming**: Run only on `exp/*` (e.g. `git switch -c exp/<task>-<yyyymmdd>`). Reject non-`exp/*` branches (`main`, `master`, upstream PR branches).
 - **Clean tree / dirty capture**: Require `git status --porcelain` to be empty. Only when `--allow-dirty` is explicitly passed, capture a diff patch and record its SHA-256 (`patch_sha256`).
 - **Pin & archive**: Pin commit with `git rev-parse HEAD` and archive via `git archive --format=tar HEAD`.
-- **Default NO push**: Do NOT push `exp/*` branches by default — reproducibility relies on Drive code snapshots (`code-<commit12>.tar.zst` + `.sha256`).
+- **Default NO push**: Do NOT push `exp/*` branches by default — reproducibility relies on Drive code snapshots (`code-<commit12>.tar` + `.sha256`).
 - **Opt-in push (`--push-branch`)**: Allowed only to `origin` on `exp/*` after verifying ownership via read-only `gh`: `gh repo view --json nameWithOwner,isFork,owner` must match `gh api user --jq .login` (personal repo or own fork). If force-updating `exp/*`, use `--force-with-lease` only.
 
 ### Forbidden Commands in Automated Runs

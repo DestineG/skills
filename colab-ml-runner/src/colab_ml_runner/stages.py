@@ -12,6 +12,7 @@ import re
 import shlex
 import signal
 import socket
+import tempfile
 import threading
 import time
 import urllib.error
@@ -36,6 +37,7 @@ from colab_ml_runner.handoff import (
     HANDOFF_CLAIM_FILENAME,
     HANDOFF_POLL_INTERVAL_S,
     HANDOFF_REJECTED_FILENAME,
+    HARD_SESSION_ROTATION_CEILING_H,
     MAX_HANDOFF_TIMEOUT_MIN,
     MIN_HANDOFF_SESSION_HEADROOM_H,
     build_handoff_clean_script,
@@ -71,6 +73,8 @@ from colab_ml_runner.hot_patch import (
 )
 from colab_ml_runner.ledger import (
     CULedger,
+    account_scope_key,
+    discover_sibling_colab_configs,
     resolve_clean_acquire_rate,
     resolve_min_account_balance,
     resolve_prior_gpu_rate,
@@ -85,7 +89,13 @@ from colab_ml_runner.observability import (
     observer_scope,
     prepare_truncated_events_file,
 )
-from colab_ml_runner.plan import ExperimentPlan, GpuProfileSpec, StepSegment
+from colab_ml_runner.plan import ExperimentPlan, GpuProfileSpec, StepSegment, write_plan_copy
+from colab_ml_runner.runtime_overrides import (
+    HANDOFF_OVERRIDE_FILENAME,
+    apply_budget_override_if_present,
+    read_handoff_override,
+    restore_plan_from_state,
+)
 from colab_ml_runner.state import (
     TERMINAL_STATES,
     HeartbeatHandle,
@@ -557,6 +567,35 @@ class RunOrchestrator:
     def _run_dir(self, run_key: str) -> Path:
         return self.state_root / "runs" / run_key
 
+    def _build_acquire_sibling_kwargs(self, state: StateStore) -> dict[str, Any]:
+        """Discover same-account sibling `--colab-config` paths for `colab-operator acquire` (Backlog #2)."""
+        cfg = state.data.get("config") if isinstance(state.data.get("config"), dict) else {}
+        own_colab_cfg = cfg.get("colab_config") or getattr(self.operator, "colab_config", None)
+        acct_id = cfg.get("account_id") or os.environ.get("COLAB_MLR_ACCOUNT_ID")
+        sibling_cfgs = discover_sibling_colab_configs(
+            self.state_root,
+            current_run_key=state.run_key,
+            colab_config=own_colab_cfg,
+            account_id=acct_id,
+            now_dt=self.wall_now_fn(),
+        )
+        kwargs: dict[str, Any] = {}
+        env_lock = (os.environ.get("COLAB_MLR_ACCOUNT_LOCK") or "").strip()
+        if sibling_cfgs:
+            kwargs["sibling_configs"] = sibling_cfgs
+            recheck = (os.environ.get("COLAB_MLR_SIBLING_RECHECK") or "").strip()
+            if recheck:
+                kwargs["sibling_recheck"] = recheck
+            if env_lock:
+                kwargs["account_lock"] = env_lock
+            else:
+                scope_key = account_scope_key(colab_config=own_colab_cfg, account_id=acct_id)
+                safe_scope = re.sub(r"[^a-zA-Z0-9._-]+", "_", scope_key)
+                kwargs["account_lock"] = str(self.state_root / "locks" / f"{safe_scope}.acquire.lock")
+        elif env_lock:
+            kwargs["account_lock"] = env_lock
+        return kwargs
+
     def _mirror_state(self, state: StateStore, ledger: CULedger) -> None:
         obs = self._obs()
         # Skill v0.3: Strip host-local colab_config paths before Drive upload, closing the temp file
@@ -795,7 +834,7 @@ class RunOrchestrator:
             ]
 
         plan_local = run_dir / "plan.toml"
-        plan_local.write_text(plan.raw_toml or "", encoding="utf-8")
+        write_plan_copy(plan, plan_local)
         self.bridge.drive_upload(plan_local, f"runs/{state.run_key}/plan.toml")
 
         if not plan.inputs:
@@ -809,6 +848,10 @@ class RunOrchestrator:
         state.save()
 
         usage0 = self.operator.usage()
+        if usage0.get("balance") is not None and isinstance(state.data.get("cu"), dict):
+            state.data["cu"]["last_balance"] = float(usage0["balance"])
+            state.data["cu"]["last_check_ts"] = utc_now_iso()
+            state.save()
         ledger.append(
             "stage0_start",
             attempt=0,
@@ -862,7 +905,14 @@ class RunOrchestrator:
 
             if missing_inputs:
                 # Decision D1: Stage 0 CPU via `colab-operator acquire --priority CPU`
-                self.operator.acquire(session=prep_session, priority=["CPU"], max_wait="30m", poll="30s")
+                stage0_acq_kwargs: dict[str, Any] = {
+                    "session": prep_session,
+                    "priority": ["CPU"],
+                    "max_wait": "30m",
+                    "poll": "30s",
+                }
+                stage0_acq_kwargs.update(self._build_acquire_sibling_kwargs(state))
+                self.operator.acquire(**stage0_acq_kwargs)
                 cpu_acquired = True
                 self.bridge.bootstrap(prep_session)
 
@@ -2683,6 +2733,15 @@ class RunOrchestrator:
         if eff_on_step_fail != "hold":
             return "ineligible", {"reason": "on_step_fail is 'teardown' (default)"}
 
+        # Consume any pending runtime `extend` before evaluating hold budget/wall headroom
+        executor.apply_pending_budget_override(
+            active_step_id=failed_step_id,
+            attempt_num=attempt_num,
+            session=session,
+            gpu=gpu,
+        )
+        plan = executor.plan
+
         obs = self._obs()
         run_dir = self._run_dir(state.run_key)
         abort_sentinel = run_dir / "ABORT"
@@ -2967,10 +3026,52 @@ class RunOrchestrator:
         claim_path = run_dir / HANDOFF_CLAIM_FILENAME
         armed_path = run_dir / HANDOFF_ARMED_FILENAME
         release_req_path = run_dir / RELEASE_REQUEST_FILENAME
+        handoff_override_path = run_dir / HANDOFF_OVERRIDE_FILENAME
         abort_sentinel = run_dir / "ABORT"
 
+        # Consume any pending runtime `extend` (`BUDGET_OVERRIDE.json`) before evaluating handoff headroom
+        executor.apply_pending_budget_override(
+            attempt_num=attempt_num,
+            session=session,
+            gpu=gpu,
+            fallback_balance=cu_before,
+        )
+        plan = executor.plan
+
+        # Backlog #1: Check runtime `HANDOFF_OVERRIDE.json` at COLLECTING -> TEARDOWN decision point
+        ho_override = read_handoff_override(run_dir)
+        eff_on_done = plan.on_done
+        eff_handoff_timeout_min = plan.handoff_timeout_min
+        runtime_ho_override = False
+        if ho_override is not None:
+            if ho_override["action"] == "enable":
+                eff_on_done = "handoff"
+                eff_handoff_timeout_min = float(ho_override["window_min"])
+                runtime_ho_override = True
+                ledger.append(
+                    "handoff_override",
+                    attempt=attempt_num,
+                    session=session,
+                    gpu=gpu,
+                    note=f"action=enable window_min={eff_handoff_timeout_min:g} reason={ho_override.get('reason')}",
+                )
+            elif ho_override["action"] == "cancel":
+                eff_on_done = "teardown"
+                runtime_ho_override = False
+                ledger.append(
+                    "handoff_override",
+                    attempt=attempt_num,
+                    session=session,
+                    gpu=gpu,
+                    note=f"action=cancel reason={ho_override.get('reason')}",
+                )
+                try:
+                    handoff_override_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
         has_prequeued_claim = claim_path.exists()
-        if plan.on_done != "handoff" and not has_prequeued_claim:
+        if eff_on_done != "handoff" and not has_prequeued_claim:
             return "ineligible", {"reason": "on_done is 'teardown' (default)"}
 
         obs = self._obs()
@@ -3027,8 +3128,8 @@ class RunOrchestrator:
                     )
 
         eligible, elig_reason = evaluate_handoff_eligibility(
-            on_done=plan.on_done,
-            handoff_timeout_min=plan.handoff_timeout_min,
+            on_done=eff_on_done,
+            handoff_timeout_min=eff_handoff_timeout_min,
             has_prequeued_claim=has_prequeued_claim,
             listener_ok=listener_ok,
             gpu=gpu,
@@ -3046,8 +3147,14 @@ class RunOrchestrator:
             cu_tripped=bool(cu_d.get("tripped")),
             abort_exists=abort_sentinel.exists(),
             session_alive=bool(session),
+            runtime_override=runtime_ho_override,
         )
         if not eligible:
+            if runtime_ho_override:
+                try:
+                    handoff_override_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             if has_prequeued_claim:
                 _ex, c_data, _err = read_json_file_retry(claim_path, retries=2, delay_s=0.02)
                 if isinstance(c_data, dict):
@@ -3072,10 +3179,35 @@ class RunOrchestrator:
                 self.status_callback(msg)
             return "ineligible", {"reason": elig_reason}
 
+        # Race guard (Issue #5): re-check HANDOFF_OVERRIDE.json right before transitioning into HANDOFF_WAIT
+        # in case `set-handoff --cancel` landed after our initial read above.
+        recheck_ho_ov = read_handoff_override(run_dir)
+        if recheck_ho_ov is not None and recheck_ho_ov.get("action") == "cancel" and not has_prequeued_claim:
+            cancel_reason = str(recheck_ho_ov.get("reason") or "runtime_cancel_handoff")
+            try:
+                handoff_override_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            ledger.append(
+                "handoff_override",
+                attempt=attempt_num,
+                session=session,
+                gpu=gpu,
+                note=f"action=cancel (pre-transition race caught) reason={cancel_reason}",
+            )
+            state.data["handoff"] = {
+                "active": False,
+                "eligible": False,
+                "rejected_reason": f"cancelled via set-handoff --cancel ({cancel_reason})",
+                "rejected_at": utc_now_iso(),
+            }
+            state.save()
+            return "ineligible", {"reason": f"cancelled ({cancel_reason})"}
+
         # Enter RunState.HANDOFF_WAIT (sole VM owner; all 5 teardown layers remain armed!)
-        is_interactive = plan.on_done == "handoff"
+        is_interactive = eff_on_done == "handoff"
         timeout_min = (
-            min(float(plan.handoff_timeout_min), MAX_HANDOFF_TIMEOUT_MIN)
+            min(float(eff_handoff_timeout_min), MAX_HANDOFF_TIMEOUT_MIN)
             if is_interactive
             else round(max(float(self.handoff_armed_timeout_s), 15.0) / 60.0, 4)
         )
@@ -3096,6 +3228,7 @@ class RunOrchestrator:
             "transferring": False,
             "eligible": True,
             "mode": "interactive" if is_interactive else "prequeued_claim",
+            "runtime_override": bool(runtime_ho_override),
             "session": session,
             "gpu": gpu,
             "vm_born_at": vm_born_at_iso,
@@ -3138,7 +3271,7 @@ class RunOrchestrator:
         last_budget_mono: float | None = None
 
         def _cleanup_handoff_files() -> None:
-            for fp in (release_req_path, armed_path):
+            for fp in (release_req_path, armed_path, handoff_override_path):
                 try:
                     fp.unlink(missing_ok=True)
                 except OSError:
@@ -3171,11 +3304,16 @@ class RunOrchestrator:
             if abort_sentinel.exists():
                 return _finish_handoff_teardown("aborted", "ABORT sentinel detected during HANDOFF_WAIT")
 
-            # 2. Explicit release request (atomic os.replace claim)
+            # 2. Explicit release request (atomic os.replace claim) or runtime set-handoff --cancel
             rel_claimed, rel_payload = claim_request_file(release_req_path)
             if rel_claimed:
                 rel_reason = str((rel_payload or {}).get("reason") or "user_release")
                 return _finish_handoff_teardown("released", rel_reason, rel_payload)
+            cur_ho_ov = read_handoff_override(run_dir)
+            if cur_ho_ov is not None and cur_ho_ov.get("action") == "cancel":
+                return _finish_handoff_teardown(
+                    "released", str(cur_ho_ov.get("reason") or "handoff_cancelled"), cur_ho_ov
+                )
 
             # 3. Check for HANDOFF_CLAIM.json (O_EXCL-created by Run 2)
             if claim_path.exists():
@@ -3238,10 +3376,11 @@ class RunOrchestrator:
                             born_offset_s + max(0.0, self.clock_fn() - attempt_start_mono),
                             max(0.0, (now_check_dt - born_dt).total_seconds()),
                         ) / 3600.0
-                        if (float(plan.session_max_hours) - vm_age_now_h) < MIN_HANDOFF_SESSION_HEADROOM_H:
+                        eff_rot_ceil_h = min(float(plan.session_max_hours), HARD_SESSION_ROTATION_CEILING_H)
+                        if (eff_rot_ceil_h - vm_age_now_h) < MIN_HANDOFF_SESSION_HEADROOM_H:
                             reason_hr = (
-                                f"remaining 24h rotation headroom ({plan.session_max_hours - vm_age_now_h:.2f}h) "
-                                f"< {MIN_HANDOFF_SESSION_HEADROOM_H:.1f}h"
+                                f"remaining 24h rotation headroom ({eff_rot_ceil_h - vm_age_now_h:.2f}h) "
+                                f"< {MIN_HANDOFF_SESSION_HEADROOM_H:.1f}h (effective ceiling={eff_rot_ceil_h:.2f}h)"
                             )
                             _notify_claim_rejected(run2_key, claim_id, reason_hr)
                             release_claim_if_owned(claim_path, claim_id)
@@ -3496,10 +3635,12 @@ class RunOrchestrator:
                     born_offset_s + max(0.0, now_mono - attempt_start_mono),
                     max(0.0, (self.wall_now_fn() - born_dt).total_seconds()),
                 ) / 3600.0
-                if (float(plan.session_max_hours) - vm_age_loop_h) < MIN_HANDOFF_SESSION_HEADROOM_H:
+                eff_rot_ceil_h = min(float(plan.session_max_hours), HARD_SESSION_ROTATION_CEILING_H)
+                if (eff_rot_ceil_h - vm_age_loop_h) < MIN_HANDOFF_SESSION_HEADROOM_H:
                     return _finish_handoff_teardown(
                         "headroom_exhausted",
-                        f"remaining 24h rotation headroom fell below {MIN_HANDOFF_SESSION_HEADROOM_H:.1f}h",
+                        f"remaining 24h rotation headroom fell below {MIN_HANDOFF_SESSION_HEADROOM_H:.1f}h "
+                        f"(effective ceiling={eff_rot_ceil_h:.2f}h)",
                     )
                 if not executor._is_session_alive(session):
                     return _finish_handoff_teardown("preempted", f"session '{session}' lost during HANDOFF_WAIT")
@@ -3680,11 +3821,13 @@ class RunOrchestrator:
                             vm_age_h = max(
                                 0.0, (self.wall_now_fn() - parse_iso_utc(ack_vm_born)).total_seconds()
                             ) / 3600.0
-                            if (float(plan.session_max_hours) - vm_age_h) < MIN_HANDOFF_SESSION_HEADROOM_H:
+                            eff_rot_ceil_h = min(float(plan.session_max_hours), HARD_SESSION_ROTATION_CEILING_H)
+                            if (eff_rot_ceil_h - vm_age_h) < MIN_HANDOFF_SESSION_HEADROOM_H:
                                 raise RunnerError(
                                     ErrorClass.GUARDRAIL,
                                     f"Refusing ACK from '{source_run_key}': remaining 24h headroom "
-                                    f"({plan.session_max_hours - vm_age_h:.2f}h) < {MIN_HANDOFF_SESSION_HEADROOM_H:.1f}h.",
+                                    f"({eff_rot_ceil_h - vm_age_h:.2f}h) < {MIN_HANDOFF_SESSION_HEADROOM_H:.1f}h "
+                                    f"(effective ceiling={eff_rot_ceil_h:.2f}h).",
                                     exit_code=ExitCode.GUARDRAIL,
                                     retryable=False,
                                 )
@@ -4525,6 +4668,8 @@ class RunOrchestrator:
         gpu_override: list[str] | None = None,
         skip_local_smoke: bool = False,
         reuse_vm_from: str | None = None,
+        launch_overrides: dict[str, Any] | None = None,
+        resume_overrides: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Execute a full (or resumed) experiment run with 5-layer GPU teardown guarantee."""
         obs = self.observer or RunObserver(state_root=self.state_root, clock_fn=self.clock_fn)
@@ -4541,6 +4686,8 @@ class RunOrchestrator:
                 gpu_override=gpu_override,
                 skip_local_smoke=skip_local_smoke,
                 reuse_vm_from=reuse_vm_from,
+                launch_overrides=launch_overrides,
+                resume_overrides=resume_overrides,
             )
 
     def _run_with_observer(
@@ -4557,12 +4704,16 @@ class RunOrchestrator:
         gpu_override: list[str] | None = None,
         skip_local_smoke: bool = False,
         reuse_vm_from: str | None = None,
+        launch_overrides: dict[str, Any] | None = None,
+        resume_overrides: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         is_resume = resume_state is not None
         hb_handle: HeartbeatHandle | None = None
         pending_gpu_override: list[str] | None = (
             validate_gpu_priority(list(gpu_override)) if gpu_override else None
         )
+        if is_resume and resume_state is not None:
+            plan = restore_plan_from_state(plan, resume_state.data, explicit_overrides=resume_overrides)
         obs.log_info(
             f"Run start task={plan.task} resume={is_resume} dry_run={dry_run} "
             f"gpu_priority={list(plan.gpu_priority)} cu_budget={plan.cu_budget} "
@@ -4587,16 +4738,129 @@ class RunOrchestrator:
             op_cfg = getattr(self.operator, "colab_config", None)
             if op_cfg:
                 state.set_colab_config(op_cfg, save=False)
+            if resume_overrides:
+                cfg = state.data.setdefault("config", {})
+                cfg["gpu_priority"] = list(plan.gpu_priority)
+                cfg["cu_budget"] = float(plan.cu_budget)
+                cfg["max_gpu_hours"] = float(plan.max_gpu_hours)
+                cfg["on_step_fail"] = plan.on_step_fail
+                cfg["hold_timeout_min"] = float(plan.hold_timeout_min)
+                cfg["on_done"] = plan.on_done
+                cfg["handoff_timeout_min"] = float(plan.handoff_timeout_min)
+                resume_ts_iso = utc_now_iso()
+                resume_ns = time.time_ns()
+                cfg.setdefault("resume_overrides", []).append({"ts": resume_ts_iso, **dict(resume_overrides)})
+                # Issue #3: Persist per-field suppression watermarks so even if initial claim of a stale
+                # pre-resume BUDGET_OVERRIDE.json fails transiently (e.g. Windows lock), later ticks still
+                # suppress stale pre-resume values while allowing brand-new post-resume `extend` calls!
+                wms = cfg.setdefault("resume_override_watermarks", {})
+                for ov_k in resume_overrides:
+                    wms[str(ov_k)] = {"ts": resume_ts_iso, "ns": resume_ns}
+                if isinstance(state.data.get("cu"), dict):
+                    state.data["cu"]["budget"] = float(plan.cu_budget)
             state.touch_heartbeat()
             hb_handle = state.start_heartbeat_thread(
                 interval_s=self.heartbeat_interval_s,
                 error_callback=_hb_err_cb,
             )
             ledger = CULedger(run_dir / "cu_ledger.jsonl", run_key)
+            # Apply any queued runtime `BUDGET_OVERRIDE.json` immediately on resume, while letting
+            # explicit `resume` CLI overrides strictly win over stale pending fields!
+            suppressed_resume_fields = set(resume_overrides.keys()) if resume_overrides else set()
+            plan, _ = apply_budget_override_if_present(
+                plan=plan,
+                state=state,
+                ledger=ledger,
+                run_dir=run_dir,
+                suppress_fields=suppressed_resume_fields,
+                status_callback=self.status_callback,
+                observer=obs,
+            )
             self._reconcile_steps_from_drive(plan, state)
             if pending_gpu_override:
                 state.record_gpu_override(pending_gpu_override)
                 state.save()
+        elif dry_run:
+            # Bug 3 + Issue #8 fix: Completely isolate --dry-run in an ephemeral temp dir so it NEVER pollutes
+            # `<state_root>/runs/<run_key>` or `<state_root>/tmp_patches`, NEVER mutates git branches
+            # (`git switch -c`), NEVER pushes branches, and NEVER calls real orphan VM cleanup!
+            repo_root = Path(getattr(self.git, "repo_dir", None) or Path.cwd()).resolve()
+            with tempfile.TemporaryDirectory(prefix=f"mlr-dry-{plan.task[:24]}-") as dry_tmp:
+                dry_dir = Path(dry_tmp)
+                git_info = self.git.preflight_check(
+                    task=plan.task,
+                    allow_dirty=allow_dirty,
+                    create_branch=create_branch,
+                    patch_dir=dry_dir / "tmp_patches",
+                    dry_run=True,
+                )
+                run_key = make_run_key(plan.task, git_info.short)
+                state = StateStore.create_initial(
+                    state_path=dry_dir / "run_state.json",
+                    run_key=run_key,
+                    task=plan.task,
+                    commit_sha=git_info.sha,
+                    commit_short=git_info.short,
+                    branch=git_info.branch,
+                    dirty=git_info.dirty,
+                    patch_sha256=git_info.patch_sha256,
+                    plan_sha256=plan.plan_sha256,
+                    gpu_priority=list(plan.gpu_priority),
+                    cu_budget=plan.cu_budget,
+                    max_gpu_hours=plan.max_gpu_hours,
+                    step_ids=[s.id for s in plan.steps],
+                    colab_config=getattr(self.operator, "colab_config", None),
+                    transfer_backend=plan.transfer_backend or getattr(self.bridge, "backend", "drive-api"),
+                    cu_budget_mode=plan.cu_budget_mode,
+                    min_account_balance=resolve_min_account_balance(plan.min_account_balance),
+                    account_delta_cap=plan.account_delta_cap,
+                )
+                ledger = CULedger(dry_dir / "cu_ledger.jsonl", run_key)
+                state.transition(RunState.PREFLIGHT, note="dry_run preflight checks")
+                doc = self.operator.doctor()
+                if not doc.get("healthy", True):
+                    raise RunnerError(
+                        ErrorClass.AUTH,
+                        "operator doctor reported unhealthy environment",
+                        exit_code=ExitCode.AUTH,
+                        details=doc,
+                    )
+                usage0 = self.operator.usage()
+                ledger.append(
+                    "preflight",
+                    attempt=0,
+                    balance=usage0.get("balance"),
+                    rate_per_hr=usage0.get("rate_per_hr"),
+                    active_assignments=usage0.get("active_assignments"),
+                    own_sessions=0,
+                    note="dry_run (orphan cleanup skipped)",
+                )
+                handoff_preview: dict[str, Any] | None = None
+                if reuse_vm_from:
+                    handoff_preview = validate_source_for_claimant(
+                        source_run_key=reuse_vm_from,
+                        state_root=self.state_root,
+                        plan=plan,
+                        claimant_colab_config=getattr(self.operator, "colab_config", None),
+                        claimant_repo_dir=repo_root,
+                        gpu_override=pending_gpu_override,
+                        now_dt=self.wall_now_fn(),
+                        pid_alive=self.pid_alive,
+                    )
+                self._preflight_local_smoke(plan, state, ledger, skip=skip_local_smoke)
+                state.release_lock()
+                dry_out: dict[str, Any] = {
+                    "run_key": run_key,
+                    "dry_run": True,
+                    "commit": state.data["commit"],
+                    "plan": plan.to_dict(),
+                    "state": state.state.value,
+                    "orphan_cleanup_skipped": True,
+                }
+                if handoff_preview is not None:
+                    dry_out["reuse_vm_from"] = reuse_vm_from
+                    dry_out["handoff_check"] = handoff_preview
+                return dry_out
         else:
             git_info = self.git.preflight_check(
                 task=plan.task,
@@ -4627,6 +4891,8 @@ class RunOrchestrator:
                     suffix += 1
                 run_dir.rename(archive_dir)
             run_dir.mkdir(parents=True, exist_ok=True)
+            if plan.raw_toml_bytes():
+                write_plan_copy(plan, run_dir / "plan.toml")
             obs.bind_run_dir(run_dir, run_key=run_key, is_resume=False)
             state = StateStore.create_initial(
                 state_path=run_dir / "run_state.json",
@@ -4661,8 +4927,12 @@ class RunOrchestrator:
             state.data["config"]["venv_path"] = plan.venv_path
             state.data["config"]["high_mem"] = bool(plan.high_mem)
             state.data["config"]["session_max_hours"] = float(plan.session_max_hours)
+            state.data["config"]["on_step_fail"] = plan.on_step_fail
+            state.data["config"]["hold_timeout_min"] = float(plan.hold_timeout_min)
             state.data["config"]["on_done"] = plan.on_done
             state.data["config"]["handoff_timeout_min"] = float(plan.handoff_timeout_min)
+            if launch_overrides:
+                state.data["config"]["launch_overrides"] = dict(launch_overrides)
             if plan.source_path is not None:
                 try:
                     rel_plan = plan.source_path.resolve().relative_to(repo_root).as_posix()
@@ -4692,6 +4962,9 @@ class RunOrchestrator:
                         details=doc,
                     )
                 usage0 = self.operator.usage()
+                if usage0.get("balance") is not None:
+                    state.data["cu"]["last_balance"] = float(usage0["balance"])
+                    state.data["cu"]["last_check_ts"] = utc_now_iso()
                 sweep_res = sweep_orphans(operator=self.operator, state_root=self.state_root, ledger=ledger)
                 if sweep_res.get("contaminated"):
                     state.data["cu"]["contaminated"] = True
@@ -4709,9 +4982,8 @@ class RunOrchestrator:
                     state.data["cu"]["contaminated"] = True
 
                 # Route A: 0-CU compatibility & liveness preflight when --reuse-vm-from is requested
-                handoff_preview: dict[str, Any] | None = None
                 if reuse_vm_from:
-                    handoff_preview = validate_source_for_claimant(
+                    validate_source_for_claimant(
                         source_run_key=reuse_vm_from,
                         state_root=self.state_root,
                         plan=plan,
@@ -4727,22 +4999,6 @@ class RunOrchestrator:
 
                 if push_branch:
                     self.git.push_exp_branch(git_info.branch)
-
-                if dry_run:
-                    hb_handle.stop()
-                    state.release_lock()
-                    obs.record_run_end(final_state=state.state.value, note="dry_run completed")
-                    dry_out: dict[str, Any] = {
-                        "run_key": run_key,
-                        "dry_run": True,
-                        "commit": state.data["commit"],
-                        "plan": plan.to_dict(),
-                        "state": state.state.value,
-                    }
-                    if handoff_preview is not None:
-                        dry_out["reuse_vm_from"] = reuse_vm_from
-                        dry_out["handoff_check"] = handoff_preview
-                    return dry_out
             except Exception as exc:
                 hb_handle.stop()
                 state.transition(RunState.FAILED, note="preflight failed")
@@ -5016,6 +5272,57 @@ class RunOrchestrator:
                         active_gpu = str(cur.get("gpu") or "")
                         run_id = str(cur.get("run_id") or "")
                         vm_info = self.bridge.vm_info(active_session)
+                        effective_venv = self._probe_venv(active_session, plan.venv_path)
+
+                        # Issue #7: Infer true intended terminal outcome before collecting/handoff — NEVER force
+                        # a failed, aborted, budget-tripped, or incomplete-step run into DONE / HANDOFF_WAIT!
+                        inferred_target = RunState.DONE
+                        inferred_note = "collected on resume"
+                        td_block = state.data.get("teardown") if isinstance(state.data.get("teardown"), dict) else {}
+                        recorded_target = str(td_block.get("target_state") or "").strip().upper()
+                        steps_map = state.data.get("steps") if isinstance(state.data.get("steps"), dict) else {}
+                        cu_map = state.data.get("cu") if isinstance(state.data.get("cu"), dict) else {}
+                        hold_map = state.data.get("hold") if isinstance(state.data.get("hold"), dict) else {}
+                        abort_present = (run_dir / "ABORT").exists()
+
+                        if recorded_target == RunState.ABORTED.value or abort_present or bool(cu_map.get("tripped")):
+                            inferred_target = RunState.ABORTED
+                            inferred_note = str(
+                                td_block.get("target_note")
+                                or ("CU budget circuit-breaker tripped" if cu_map.get("tripped") else "aborted before COLLECTING")
+                            )
+                        elif recorded_target == RunState.FAILED.value:
+                            inferred_target = RunState.FAILED
+                            inferred_note = str(td_block.get("target_note") or "step failed before COLLECTING")
+                        else:
+                            failed_ids = [
+                                st.id for st in plan.steps if str((steps_map.get(st.id) or {}).get("status") or "") == "failed"
+                            ]
+                            stopped_ids = [
+                                st.id for st in plan.steps if str((steps_map.get(st.id) or {}).get("status") or "") == "stopped"
+                            ]
+                            incomplete_ids = [
+                                st.id for st in plan.steps if str((steps_map.get(st.id) or {}).get("status") or "") != "done"
+                            ]
+                            if failed_ids:
+                                inferred_target = RunState.FAILED
+                                first_err = (steps_map.get(failed_ids[0]) or {}).get("last_error")
+                                inferred_note = f"step '{failed_ids[0]}' failed before COLLECTING" + (
+                                    f": {first_err}" if first_err else ""
+                                )
+                            elif stopped_ids:
+                                inferred_target = RunState.ABORTED
+                                first_err = (steps_map.get(stopped_ids[0]) or {}).get("last_error")
+                                inferred_note = f"step '{stopped_ids[0]}' stopped before COLLECTING" + (
+                                    f": {first_err}" if first_err else ""
+                                )
+                            elif incomplete_ids:
+                                inferred_target = RunState.FAILED
+                                inferred_note = f"incomplete required steps before COLLECTING: {', '.join(incomplete_ids)}"
+                            elif str(hold_map.get("resolution") or "") in ("timeout", "released", "patch_failed"):
+                                inferred_target = RunState.FAILED
+                                inferred_note = f"unresolved hold ({hold_map.get('resolution')}) before COLLECTING"
+
                         collected = self._collect_outputs(
                             plan=plan,
                             state=state,
@@ -5025,13 +5332,71 @@ class RunOrchestrator:
                             gpu=active_gpu,
                             run_id=run_id,
                             vm_info=vm_info,
-                            effective_venv=self._probe_venv(active_session, plan.venv_path),
-                            target_status="done",
+                            effective_venv=effective_venv,
+                            target_status=inferred_target.value.lower(),
                         )
                         state.data["teardown"]["collected"] = collected
-                        final_target_state = RunState.DONE if collected else RunState.FAILED
-                        final_note = "collected on resume" if collected else "manifest missing after collect"
-                        state.transition(RunState.TEARDOWN, note=final_note)
+                        state.save()
+                        if inferred_target == RunState.DONE:
+                            final_target_state = RunState.DONE if collected else RunState.FAILED
+                            final_note = inferred_note if collected else "manifest missing after collect"
+                        else:
+                            final_target_state = inferred_target
+                            final_note = inferred_note
+                        # Honor post-COLLECTING handoff ONLY when all required steps succeeded and manifest verified!
+                        if collected and final_target_state == RunState.DONE and active_session and active_gpu:
+                            res_att_meta = next(
+                                (a for a in state.data.get("attempts", []) if a.get("attempt") == active_attempt),
+                                {"acquired_at": utc_now_iso(), "cu_before": None},
+                            )
+                            res_vm_born_at = str(
+                                res_att_meta.get("vm_born_at")
+                                or cur.get("vm_born_at")
+                                or res_att_meta.get("acquired_at")
+                                or utc_now_iso()
+                            )
+                            ho_status, ho_info = self._enter_and_wait_handoff(
+                                plan=plan,
+                                state=state,
+                                ledger=ledger,
+                                executor=executor,
+                                session=active_session,
+                                gpu=active_gpu,
+                                run_id=run_id,
+                                attempt_num=active_attempt,
+                                attempt_started_iso=str(res_att_meta.get("acquired_at") or utc_now_iso()),
+                                vm_born_at_iso=res_vm_born_at,
+                                attempt_start_mono=attempt_start_mono,
+                                cu_before=res_att_meta.get("cu_before"),
+                                vm_info=vm_info,
+                                effective_venv=effective_venv,
+                                cur_att_meta=res_att_meta,
+                            )
+                            if ho_status == "handed_off":
+                                active_session = None
+                                teardown_completed = True
+                                atexit.unregister(_emergency_stop)
+                                if hb_handle is not None:
+                                    hb_handle.stop()
+                                ho_target = str((ho_info or {}).get("run2_key") or "")
+                                final_note = f"collected on resume; handed off session to {ho_target}"
+                                state.transition(RunState.DONE, note=final_note)
+                                state.release_lock()
+                                obs.record_run_end(
+                                    final_state=RunState.DONE.value,
+                                    note=final_note,
+                                    cu_summary=ledger.summarize_total(),
+                                )
+                                self._mirror_state(state, ledger)
+                                self._upload_diagnostics(state, RunState.DONE, obs)
+                            else:
+                                if ho_status != "ineligible":
+                                    final_note = (
+                                        f"collected on resume (handoff {ho_status}: {(ho_info or {}).get('reason', '')})"
+                                    )
+                                state.transition(RunState.TEARDOWN, note=final_note)
+                        else:
+                            state.transition(RunState.TEARDOWN, note=final_note)
                 elif session_alive:
                     reattach_mode = True
                     active_session = sess_name
@@ -5198,6 +5563,8 @@ class RunOrchestrator:
                         cu_block["current_attempt_contaminated"] = bool(acq_is_concurrent)
                         cu_block["last_check_ts"] = acq_ts
                         cu_block["mode"] = plan.cu_budget_mode
+                        if cu_before_val is not None:
+                            cu_block["last_balance"] = float(cu_before_val)
                         if clean_acq_rate is not None:
                             cu_block["effective_rate_per_hr"] = clean_acq_rate
                             cu_block["rate_source"] = clean_acq_src
@@ -5241,6 +5608,10 @@ class RunOrchestrator:
                     else:
                         candidate_session = f"mlr-{plan.task}-a{active_attempt}"
                         usage_before = self.operator.usage()
+                        if usage_before.get("balance") is not None and isinstance(state.data.get("cu"), dict):
+                            state.data["cu"]["last_balance"] = float(usage_before["balance"])
+                            state.data["cu"]["last_check_ts"] = utc_now_iso()
+                            state.save()
                         ledger.append(
                             "acquire_start",
                             attempt=active_attempt,
@@ -5267,6 +5638,7 @@ class RunOrchestrator:
                         }
                         if unlock_map:
                             acq_kwargs["unlock"] = unlock_map
+                        acq_kwargs.update(self._build_acquire_sibling_kwargs(state))
 
                         acquire_start_mono = self.clock_fn()
                         try:
@@ -5423,6 +5795,8 @@ class RunOrchestrator:
                         cu_block["current_attempt_contaminated"] = bool(acq_is_concurrent)
                         cu_block["last_check_ts"] = acq_ts
                         cu_block["mode"] = plan.cu_budget_mode
+                        if cu_before_val is not None:
+                            cu_block["last_balance"] = float(cu_before_val)
                         if clean_acq_rate is not None:
                             cu_block["effective_rate_per_hr"] = clean_acq_rate
                             cu_block["rate_source"] = clean_acq_src
@@ -5653,6 +6027,7 @@ class RunOrchestrator:
                             reattach_step = None
 
                             while True:
+                                step = next((s for s in plan.steps if s.id == step.id), step)
                                 outcome = executor.run_step(
                                     step=step,
                                     session=active_session,  # type: ignore[arg-type]
@@ -5665,6 +6040,7 @@ class RunOrchestrator:
                                     reattach_job=use_reattach,
                                     vm_born_at_iso=cur_vm_born_at_iso,
                                 )
+                                plan = executor.plan
                                 use_reattach = None
 
                                 if outcome.status == "done":
@@ -5888,6 +6264,8 @@ class RunOrchestrator:
                     final_note = "all steps completed"
 
                 # COLLECTING
+                state.data["teardown"]["target_state"] = final_target_state.value
+                state.data["teardown"]["target_note"] = final_note
                 state.transition(RunState.COLLECTING, note="collecting outputs and building manifest")
                 collected = False
                 try:

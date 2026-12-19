@@ -250,6 +250,13 @@
         "additionalProperties": true
       }
     },
+    "budget_overrides": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
     "excluded_gpus": {
       "type": "array",
       "items": { "type": "string" }
