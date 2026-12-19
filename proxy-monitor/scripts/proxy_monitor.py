@@ -1279,6 +1279,8 @@ def get_process_info(pid: int) -> tuple[bool, str | None]:
             rparen = text.rfind(")")
             if rparen != -1:
                 fields = text[rparen + 2 :].split()
+                if fields and fields[0] == "Z":
+                    return False, None  # Exited but not yet reaped by the parent.
                 if len(fields) >= 20:
                     return True, fields[19]
         except Exception:
@@ -2841,10 +2843,37 @@ def _spawn_detached_daemon(
     return False, f"Timed out waiting for daemon startup (see {paths['log']})"
 
 
+def _terminate_and_wait(pid: int, create_time: str | None) -> bool:
+    """Confirm exit of the original process, regardless of the signal result."""
+    try:
+        terminate_pid(pid)
+    except OSError:
+        # The process may have exited between the liveness check and the signal.
+        pass
+    deadline = time.monotonic() + 3.0
+    while is_pid_alive(pid, create_time):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def _stop_failure(pid: int) -> dict[str, Any]:
+    return {
+        "was_running": True,
+        "stopped": False,
+        "pid": pid,
+        "error": f"Failed to stop daemon: PID {pid} is still running.",
+    }
+
+
 def _stop_daemon(state_dir: Path, *, reason: str = "stopped", timeout: float = 15.0) -> dict[str, Any]:
     """Stop active daemon via graceful sentinel with OS terminate fallback."""
     paths = state_paths(state_dir)
     if not paths["db"].exists():
+        pid_info = read_pid_file(paths["pid"])
+        if pid_info and is_pid_alive(pid_info.get("pid"), pid_info.get("create_time")):
+            return _stop_failure(int(pid_info["pid"]))
         remove_file_quiet(paths["pid"])
         remove_file_quiet(paths["stop"])
         return {"was_running": False, "stopped": False, "reason": "no_database"}
@@ -2861,14 +2890,16 @@ def _stop_daemon(state_dir: Path, *, reason: str = "stopped", timeout: float = 1
 
         if active is None:
             if pid_info and is_pid_alive(pid_info.get("pid"), pid_info.get("create_time")):
+                pid = int(pid_info["pid"])
+                ct = pid_info.get("create_time")
                 paths["stop"].write_text(reason, encoding="utf-8")
                 deadline = time.monotonic() + float(timeout)
                 while time.monotonic() < deadline:
-                    if not is_pid_alive(pid_info.get("pid"), pid_info.get("create_time")):
+                    if not is_pid_alive(pid, ct):
                         break
                     time.sleep(0.2)
-                if is_pid_alive(pid_info.get("pid"), pid_info.get("create_time")):
-                    terminate_pid(int(pid_info["pid"]))
+                if is_pid_alive(pid, ct) and not _terminate_and_wait(pid, ct):
+                    return _stop_failure(pid)
             remove_file_quiet(paths["pid"])
             remove_file_quiet(paths["stop"])
             return {"was_running": False, "stopped": True, "reason": "not_running"}
@@ -2900,10 +2931,8 @@ def _stop_daemon(state_dir: Path, *, reason: str = "stopped", timeout: float = 1
 
         if is_pid_alive(pid, ct):
             forced = True
-            terminate_pid(int(pid))
-            wait_kill = time.monotonic() + 3.0
-            while time.monotonic() < wait_kill and is_pid_alive(pid, ct):
-                time.sleep(0.1)
+            if not _terminate_and_wait(int(pid), ct):
+                return _stop_failure(pid)
 
         end_ts = _now_epoch()
         with tx_immediate(conn):
@@ -4103,6 +4132,9 @@ def cmd_start(args: argparse.Namespace, state_dir: Path, cfg: dict[str, Any], fm
 
 def cmd_stop(args: argparse.Namespace, state_dir: Path, _cfg: dict[str, Any], fmt: str) -> int:
     res = _stop_daemon(state_dir, reason="stopped", timeout=float(args.timeout))
+    if "error" in res:
+        _emit({"ok": False, **res}, lambda: f"Error: {res['error']}", fmt)
+        return EXIT_ERROR
     payload = {"ok": True, **res}
 
     def _render() -> str:
@@ -4124,6 +4156,9 @@ def cmd_switch(args: argparse.Namespace, state_dir: Path, cfg: dict[str, Any], f
         return EXIT_CONFLICT
 
     stop_res = _stop_daemon(state_dir, reason="switched", timeout=float(args.timeout))
+    if "error" in stop_res:
+        _emit({"ok": False, **stop_res}, lambda: f"Error: {stop_res['error']}", fmt)
+        return EXIT_ERROR
 
     eff_cfg = dict(cfg)
     if speed_hours is not None:

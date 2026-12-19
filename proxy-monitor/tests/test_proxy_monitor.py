@@ -1483,6 +1483,12 @@ class TestLifecycle(StateDirCase):
         self.assertFalse(pm.is_pid_alive(None))
         self.assertFalse(pm.is_pid_alive(0))
 
+    def test_unreaped_linux_process_has_exited(self):
+        with mock.patch.object(pm, "sys", platform="linux"), \
+                mock.patch.object(pm, "os"), mock.patch.object(pm, "Path") as path:
+            path.return_value.read_text.return_value = "4242 (daemon) Z " + "0 " * 19
+            self.assertFalse(pm.is_pid_alive(4242))
+
     def test_status_active_with_drift_warning(self):
         conn = self.db()
         seed_run(conn, "ele/美高专3", T0, 9, stop_reason="active", pid=os.getpid(),
@@ -1564,6 +1570,112 @@ class TestLifecycle(StateDirCase):
         self.assertEqual(rc, 0)
         self.assertEqual(calls, [("stop", "switched"), ("spawn", "ele/日本1")])
         self.assertEqual((data["previous"], data["source"]), ("ele/美高专3", "ele/日本1"))
+
+    @contextlib.contextmanager
+    def _mock_daemon(self, *, active=True):
+        with contextlib.closing(self.db()) as conn:
+            if active:
+                seed_run(conn, "old", T0, 1, stop_reason="active", pid=4242, pid_ct="123")
+        pm.write_pid_file(self.state / "monitor.pid", {"pid": 4242, "create_time": "123"})
+        with mock.patch.object(pm, "get_process_info", return_value=(True, "123")) as process, \
+                mock.patch.object(pm, "terminate_pid", return_value=False) as terminate, \
+                mock.patch.object(pm, "_spawn_detached_daemon",
+                                  return_value=(True, {"pid": 77, "run_id": 2})) as spawn, \
+                mock.patch.object(pm, "time", wraps=time) as clock:
+            # Exercise the polling loop without real sleeps.
+            clock.monotonic.side_effect = iter(range(100))
+            clock.sleep.return_value = None
+            yield process, terminate, spawn
+
+    def _run_state(self):
+        with contextlib.closing(self.db()) as conn:
+            return tuple(conn.execute(
+                "SELECT stop_reason, ended_at, last_heartbeat_at FROM runs"
+            ).fetchone())
+
+    def test_switch_refuses_live_pid_after_failed_termination(self):
+        with self._mock_daemon() as (_, terminate, spawn):
+            rc, data, _ = self.cli("switch", "new", "--timeout", "0")
+        terminate.assert_called_once_with(4242)
+        spawn.assert_not_called()
+        self.assertEqual(rc, pm.EXIT_ERROR)
+        self.assertFalse(data["ok"])
+        self.assertIn("4242", data["error"])
+        self.assertEqual(self._run_state(), ("active", None, T0))
+        self.assertEqual(pm.read_pid_file(self.state / "monitor.pid")["pid"], 4242)
+
+    def test_stop_requires_exit_even_if_termination_reported_success(self):
+        with self._mock_daemon() as (_, terminate, spawn):
+            terminate.return_value = True
+            rc, _, output = self.cli("stop", "--timeout", "0", json_out=False)
+        terminate.assert_called_once_with(4242)
+        spawn.assert_not_called()
+        self.assertEqual(rc, pm.EXIT_ERROR)
+        self.assertIn("4242", output)
+        self.assertEqual(self._run_state(), ("active", None, T0))
+
+    def test_switch_refuses_live_pid_file_without_active_row(self):
+        with self._mock_daemon(active=False) as (_, terminate, spawn):
+            rc, data, _ = self.cli("switch", "new", "--timeout", "0")
+        terminate.assert_called_once_with(4242)
+        spawn.assert_not_called()
+        self.assertEqual(rc, pm.EXIT_ERROR)
+        self.assertFalse(data["ok"])
+        self.assertTrue((self.state / "monitor.pid").exists())
+
+    def test_switch_preserves_live_pid_when_database_missing(self):
+        with self._mock_daemon(active=False) as (_, terminate, spawn):
+            self.db_path.unlink()
+            rc, data, _ = self.cli("switch", "new")
+        terminate.assert_not_called()
+        spawn.assert_not_called()
+        self.assertEqual(rc, pm.EXIT_ERROR)
+        self.assertIn("4242", data["error"])
+        self.assertTrue((self.state / "monitor.pid").exists())
+
+    def test_switch_records_exit_before_starting_target(self):
+        with self._mock_daemon() as (process, terminate, spawn):
+            def exit_process(pid):
+                process.side_effect = [(True, "123"), (False, None)]
+                return True
+
+            def start_target(state_dir, source, *args, **kwargs):
+                self.assertEqual(source, "new")
+                reason, ended, heartbeat = self._run_state()
+                self.assertEqual(reason, "switched")
+                self.assertIsNotNone(ended)
+                self.assertEqual(ended, heartbeat)
+                return True, {"pid": 77, "run_id": 2}
+
+            terminate.side_effect = exit_process
+            spawn.side_effect = start_target
+            rc, data, _ = self.cli("switch", "new", "--timeout", "0")
+        self.assertEqual(rc, pm.EXIT_OK, data)
+        spawn.assert_called_once()
+        self.assertEqual((data["previous"], data["source"], data["pid"]), ("old", "new", 77))
+        self.assertFalse((self.state / "monitor.pid").exists())
+        self.assertFalse((self.state / "monitor.stop").exists())
+
+    def test_stop_handles_exit_during_termination(self):
+        with self._mock_daemon() as (process, terminate, _):
+            def already_gone(pid):
+                process.return_value = (False, None)
+                raise ProcessLookupError
+
+            terminate.side_effect = already_gone
+            rc, data, _ = self.cli("stop", "--timeout", "0")
+        self.assertEqual(rc, pm.EXIT_OK, data)
+        self.assertTrue(data["stopped"])
+        self.assertEqual(self._run_state()[0], "stopped")
+
+    def test_switch_reconciles_already_dead_pid(self):
+        with self._mock_daemon() as (process, terminate, spawn):
+            process.return_value = (False, None)
+            rc, data, _ = self.cli("switch", "new")
+        self.assertEqual(rc, pm.EXIT_OK, data)
+        terminate.assert_not_called()
+        spawn.assert_called_once()
+        self.assertEqual(self._run_state(), ("crashed", T0, T0))
 
     def test_stop_forces_unresponsive_process(self):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
