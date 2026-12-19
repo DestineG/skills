@@ -28,6 +28,7 @@ from colab_ml_runner.errors import (
 from colab_ml_runner.guards import make_run_key, validate_gpu_priority
 from colab_ml_runner.handoff import (
     HANDOFF_POLICIES,
+    HARD_SESSION_ROTATION_CEILING_H,
     is_session_owned_by_other_live_run,
     parse_handoff_window_min,
 )
@@ -654,12 +655,12 @@ def cmd_extend(
     max_gpu_hours: float | None = typer.Option(
         None,
         "--max-gpu-hours",
-        help="New effective max GPU hours (raises by default; lowering requires --force; hard cap <= 23.3h).",
+        help=f"New effective max GPU hours (raises by default; lowering requires --force; hard cap <= {HARD_SESSION_ROTATION_CEILING_H:g}h).",
     ),
     step_timeout_min: int | None = typer.Option(
         None,
         "--step-timeout-min",
-        help="New effective step timeout in minutes (raises by default; lowering requires --force; hard cap <= 23.3h).",
+        help=f"New effective step timeout in minutes (raises by default; lowering requires --force; hard cap <= {HARD_SESSION_ROTATION_CEILING_H:g}h).",
     ),
     step_id: str | None = typer.Option(
         None,
@@ -667,7 +668,11 @@ def cmd_extend(
         help="Optional target step_id for --step-timeout-min (defaults to active step, or pending steps if none active).",
     ),
     reason: str = typer.Option("runtime_extend", "--reason", help="Audit reason recorded in cu_ledger.jsonl and run_state.json."),
-    force: bool = typer.Option(False, "--force", help="Allow lowering limits (still enforces min_account_balance and 23.3h ceiling)."),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help=f"Allow lowering limits (still enforces min_account_balance and {HARD_SESSION_ROTATION_CEILING_H:g}h ceiling).",
+    ),
     state_dir: Path | None = typer.Option(None, "--state-dir", help="Override local state directory."),
     as_json: bool = typer.Option(False, "--json", help="Emit structured JSON on stdout."),
     verbose: bool = typer.Option(False, "-v", "--verbose"),

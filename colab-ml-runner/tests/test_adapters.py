@@ -25,13 +25,16 @@ def _fake_ok(data: dict[str, Any]):
     return captured, _run
 
 
-def test_operator_adapter_flags_and_env_propagation() -> None:
+def test_operator_adapter_flags_and_env_propagation(tmp_path: Path) -> None:
     captured, runner = _fake_ok({"session": "prep-demo", "gpu": "CPU"})
+    op_dir = tmp_path / "colab-operator"
+    cfg_path = str(tmp_path / "colab.json")
+    proxy_url = "http://127.0.0.1:18080"
     op = OperatorAdapter(
-        project_dir=Path("D:/Projects/tools/skills/colab-operator"),
-        proxy="http://127.0.0.1:7897",
+        project_dir=op_dir,
+        proxy=proxy_url,
         auth="oauth2",
-        colab_config="C:/tmp/colab.json",
+        colab_config=cfg_path,
         runner=runner,
     )
     res = op.acquire(session="prep-demo", priority=["CPU"])
@@ -41,23 +44,23 @@ def test_operator_adapter_flags_and_env_propagation() -> None:
     assert "acquire" in argv
     assert "--priority" in argv and "CPU" in argv
     assert "--json" in argv
-    assert "--proxy" in argv and "http://127.0.0.1:7897" in argv
+    assert "--proxy" in argv and proxy_url in argv
     assert "--auth" in argv and "oauth2" in argv
-    assert "--colab-config" in argv and "C:/tmp/colab.json" in argv
-    assert env["COLAB_OP_PROXY"] == "http://127.0.0.1:7897"
+    assert "--colab-config" in argv and cfg_path in argv
+    assert env["COLAB_OP_PROXY"] == proxy_url
     assert env["COLAB_OP_AUTH"] == "oauth2"
-    assert env["COLAB_CLI_CONFIG"] == "C:/tmp/colab.json"
+    assert env["COLAB_CLI_CONFIG"] == cfg_path
     assert "VIRTUAL_ENV" not in env
     assert env["PYTHONIOENCODING"] == "utf-8"
     assert env["NO_COLOR"] == "1"
 
 
-def test_bridge_adapter_hub_paths_and_guardrails() -> None:
+def test_bridge_adapter_hub_paths_and_guardrails(tmp_path: Path) -> None:
     captured, runner = _fake_ok({"ok": True})
     br = BridgeAdapter(
-        project_dir=Path("D:/Projects/tools/skills/colab-drive-bridge"),
+        project_dir=tmp_path / "colab-drive-bridge",
         hub_root="colab_hub",
-        colab_config="C:/tmp/colab.json",
+        colab_config=str(tmp_path / "colab.json"),
         runner=runner,
     )
     br.push("mlr-demo-a1", src_vm="/content/mlr/out/demo-H100-1234567890ab", dest_drive_rel="outputs/demo-H100-1234567890ab")

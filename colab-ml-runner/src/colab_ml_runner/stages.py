@@ -568,7 +568,7 @@ class RunOrchestrator:
         return self.state_root / "runs" / run_key
 
     def _build_acquire_sibling_kwargs(self, state: StateStore) -> dict[str, Any]:
-        """Discover same-account sibling `--colab-config` paths for `colab-operator acquire` (Backlog #2)."""
+        """Discover same-account sibling `--colab-config` paths and explicit lock/recheck overrides for `colab-operator acquire` (Backlog #2)."""
         cfg = state.data.get("config") if isinstance(state.data.get("config"), dict) else {}
         own_colab_cfg = cfg.get("colab_config") or getattr(self.operator, "colab_config", None)
         acct_id = cfg.get("account_id") or os.environ.get("COLAB_MLR_ACCOUNT_ID")
@@ -580,20 +580,21 @@ class RunOrchestrator:
             now_dt=self.wall_now_fn(),
         )
         kwargs: dict[str, Any] = {}
+        recheck = (os.environ.get("COLAB_MLR_SIBLING_RECHECK") or "").strip()
         env_lock = (os.environ.get("COLAB_MLR_ACCOUNT_LOCK") or "").strip()
+        lock_timeout = (os.environ.get("COLAB_MLR_ACCOUNT_LOCK_TIMEOUT") or "").strip()
+        if recheck:
+            kwargs["sibling_recheck"] = recheck
+        if env_lock:
+            kwargs["account_lock"] = env_lock
+        if lock_timeout:
+            kwargs["account_lock_timeout"] = lock_timeout
         if sibling_cfgs:
             kwargs["sibling_configs"] = sibling_cfgs
-            recheck = (os.environ.get("COLAB_MLR_SIBLING_RECHECK") or "").strip()
-            if recheck:
-                kwargs["sibling_recheck"] = recheck
-            if env_lock:
-                kwargs["account_lock"] = env_lock
-            else:
+            if "account_lock" not in kwargs:
                 scope_key = account_scope_key(colab_config=own_colab_cfg, account_id=acct_id)
                 safe_scope = re.sub(r"[^a-zA-Z0-9._-]+", "_", scope_key)
                 kwargs["account_lock"] = str(self.state_root / "locks" / f"{safe_scope}.acquire.lock")
-        elif env_lock:
-            kwargs["account_lock"] = env_lock
         return kwargs
 
     def _mirror_state(self, state: StateStore, ledger: CULedger) -> None:

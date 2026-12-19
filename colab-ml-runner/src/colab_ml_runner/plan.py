@@ -38,6 +38,7 @@ from colab_ml_runner.handoff import (
     DEFAULT_HANDOFF_TIMEOUT_MIN,
     DEFAULT_ON_DONE,
     HANDOFF_POLICIES,
+    HARD_SESSION_ROTATION_CEILING_H,
     MAX_HANDOFF_TIMEOUT_MIN,
 )
 from colab_ml_runner.hot_patch import (
@@ -324,7 +325,7 @@ class ExperimentPlan:
     env_snapshot: str | None = None
     requirements_file: str | None = None
     venv_path: str | None = None
-    session_max_hours: float = 23.3
+    session_max_hours: float = HARD_SESSION_ROTATION_CEILING_H
     ckpt_watch_mode: str = "mirror"
     ckpt_watch_bwlimit: str | None = "25M"
     transfer_backend: str | None = None
@@ -853,7 +854,7 @@ def parse_plan_dict(
         env_snapshot=data.get("env_snapshot"),
         requirements_file=data.get("requirements_file"),
         venv_path=venv_path,
-        session_max_hours=float(data.get("session_max_hours", 23.3)),
+        session_max_hours=float(data.get("session_max_hours", HARD_SESSION_ROTATION_CEILING_H)),
         ckpt_watch_mode=str(data.get("ckpt_watch_mode", "mirror")),
         ckpt_watch_bwlimit=data.get("ckpt_watch_bwlimit", "25M"),
         transfer_backend=str(data["transfer_backend"]) if data.get("transfer_backend") is not None else None,
@@ -937,7 +938,7 @@ def collect_plan_warnings(plan: ExperimentPlan) -> list[dict[str, Any]]:
                     "message": (
                         f"Resumable train step '{st.id}' has timeout_min={st.timeout_min} (<=60m). "
                         "timeout_min is a wall-clock safety cap (not a scheduling slice); set it to 2-3x expected "
-                        "duration (e.g. 180-1440m) and rely on 23.3h rotation + stall detection instead."
+                        f"duration (e.g. 180-1440m) and rely on {HARD_SESSION_ROTATION_CEILING_H:g}h rotation + stall detection instead."
                     ),
                 }
             )

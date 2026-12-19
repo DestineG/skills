@@ -53,7 +53,7 @@ HANDOFF_POLICIES: tuple[str, ...] = ("teardown", "handoff")
 DEFAULT_ON_DONE = "teardown"
 DEFAULT_HANDOFF_TIMEOUT_MIN = 10.0
 MAX_HANDOFF_TIMEOUT_MIN = 15.0
-HARD_SESSION_ROTATION_CEILING_H = 23.3
+HARD_SESSION_ROTATION_CEILING_H: float = 23.3
 MIN_HANDOFF_SESSION_HEADROOM_H = 2.0
 HANDOFF_POLL_INTERVAL_S = 2.0
 HANDOFF_ARMED_TIMEOUT_S = 15.0
@@ -844,7 +844,7 @@ def validate_source_for_claimant(
     src_sess_max_h = float(
         src_cfg.get("session_max_hours")
         if src_cfg.get("session_max_hours") is not None
-        else src_plan_fb.get("session_max_hours", 23.3)
+        else src_plan_fb.get("session_max_hours", HARD_SESSION_ROTATION_CEILING_H)
     )
     eff_sess_max_h = min(src_sess_max_h, float(plan.session_max_hours), HARD_SESSION_ROTATION_CEILING_H)
     vm_age_h = max(0.0, (ref_now - parse_iso_utc(vm_born_at)).total_seconds()) / 3600.0

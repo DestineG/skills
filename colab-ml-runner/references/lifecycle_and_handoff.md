@@ -22,7 +22,7 @@ When you must react to a mid-run state or runtime health alert without the runne
 - The main runner stays alive as the **sole VM owner** (preserving all 5 teardown layers) and polls serially every 5s for `ABORT`, `RELEASE_REQUEST.json`, `max(dt_mono, dt_iso)` timeout (immune to Windows sleep drift), budget/balance guardrails, and `PATCH_REQUEST.json` (claimed atomically via `os.replace`).
 - **NEVER edit files on the VM directly** — fix locally on the same `exp/*` branch (fast-forward descendant commit), commit cleanly, and run:
   ```powershell
-  uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner patch <run_key> --test-cmd "<cmd>" [--smoke-cmd "<cmd>"] [--from-step <id>] --wait 120s --json
+  uv run --project <SKILL_DIR> colab-ml-runner patch <run_key> --test-cmd "<cmd>" [--smoke-cmd "<cmd>"] [--from-step <id>] --wait 120s --json
   ```
 - Default `--wait 120s` confirms runner acceptance/rejection; re-launch `wait-event <run_key> --until RUNNING,DONE,FAILED,ABORTED --json` as needed, or run `release <run_key>` immediately if unfixable within the window.
 

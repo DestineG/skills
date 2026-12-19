@@ -11,41 +11,41 @@ Reproducible, single-VM linear-step experiment orchestrator for Google Colab. Ca
 
 ```powershell
 # 1. Generate, advise (GPU option cards + preflight estimates), and validate a plan
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner init --task llm-bench --out plan.toml
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner advise plan.toml --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner validate plan.toml --json
+uv run --project <SKILL_DIR> colab-ml-runner init --task llm-bench --out plan.toml
+uv run --project <SKILL_DIR> colab-ml-runner advise plan.toml --json
+uv run --project <SKILL_DIR> colab-ml-runner validate plan.toml --json
 
 # 2. Run in background (Agent MUST use WaitMsBeforeAsync=500 + NotificationTimeoutSeconds; do NOT poll)
-$env:COLAB_OP_PROXY = "http://127.0.0.1:7897"
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner run plan.toml --create-branch --json
+# Optional proxy (only if required in your network): $env:COLAB_OP_PROXY = "http://127.0.0.1:<port>"
+uv run --project <SKILL_DIR> colab-ml-runner run plan.toml --create-branch --json
 
 # 3. Inspect status / offline diagnostics / ledger / telemetry / orphan sweep (non-blocking)
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner status <run_key> --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner status <run_key> --remote --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner diagnose <run_key> --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner diagnose --all --last 10 --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner sweep --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner ledger <run_key> --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner telemetry show --json
+uv run --project <SKILL_DIR> colab-ml-runner status <run_key> --json
+uv run --project <SKILL_DIR> colab-ml-runner status <run_key> --remote --json
+uv run --project <SKILL_DIR> colab-ml-runner diagnose <run_key> --json
+uv run --project <SKILL_DIR> colab-ml-runner diagnose --all --last 10 --json
+uv run --project <SKILL_DIR> colab-ml-runner sweep --json
+uv run --project <SKILL_DIR> colab-ml-runner ledger <run_key> --json
+uv run --project <SKILL_DIR> colab-ml-runner telemetry show --json
 
 # 4. Runtime controls on a live run (atomic IPC; NEVER mutates plan.toml or plan_sha256)
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner extend <run_key> --cu-budget 120 --max-gpu-hours 12 --step-timeout-min 360 --reason "converging" --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner set-handoff <run_key> --window 10m --reason "chain eval" --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner set-handoff <run_key> --cancel --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner skip-step <run_key> --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner abort <run_key> --json
+uv run --project <SKILL_DIR> colab-ml-runner extend <run_key> --cu-budget 120 --max-gpu-hours 12 --step-timeout-min 360 --reason "converging" --json
+uv run --project <SKILL_DIR> colab-ml-runner set-handoff <run_key> --window 10m --reason "chain eval" --json
+uv run --project <SKILL_DIR> colab-ml-runner set-handoff <run_key> --cancel --json
+uv run --project <SKILL_DIR> colab-ml-runner skip-step <run_key> --json
+uv run --project <SKILL_DIR> colab-ml-runner abort <run_key> --json
 
 # 5. Resume after interruption / preemption / AWAITING_DECISION (Exit 10; restores persisted launch overrides)
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner resume <run_key> --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner resume <run_key> --gpu-override A100 --json
+uv run --project <SKILL_DIR> colab-ml-runner resume <run_key> --json
+uv run --project <SKILL_DIR> colab-ml-runner resume <run_key> --gpu-override A100 --json
 
 # 6. Event wake-up (read-only 2nd background cmd), Commit-Only hot-patch (HOLDING), live-VM handoff, & verify
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner wait-event <run_key> --until-alert all --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner patch <run_key> --test-cmd "uv run pytest -q" --wait 120s --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner release <run_key> --reason "cannot fix" --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner run plan1.toml --handoff-window 10m --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner run plan2.toml --reuse-vm-from <run1_key> --json
-uv run --project D:\Projects\tools\skills\colab-ml-runner colab-ml-runner verify --drive <run_id> --json
+uv run --project <SKILL_DIR> colab-ml-runner wait-event <run_key> --until-alert all --json
+uv run --project <SKILL_DIR> colab-ml-runner patch <run_key> --test-cmd "uv run pytest -q" --wait 120s --json
+uv run --project <SKILL_DIR> colab-ml-runner release <run_key> --reason "cannot fix" --json
+uv run --project <SKILL_DIR> colab-ml-runner run plan1.toml --handoff-window 10m --json
+uv run --project <SKILL_DIR> colab-ml-runner run plan2.toml --reuse-vm-from <run1_key> --json
+uv run --project <SKILL_DIR> colab-ml-runner verify --drive <run_id> --json
 ```
 
 ## Core Agent Iron Rules

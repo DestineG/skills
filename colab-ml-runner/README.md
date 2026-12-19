@@ -14,8 +14,8 @@ Top-level ML experiment orchestrator for Google Colab. Coordinates:
 ## Development & Tests
 
 ```powershell
-Set-Location "D:\Projects\tools\skills\colab-ml-runner"
-uv run --project "D:\Projects\tools\skills\colab-ml-runner" pytest -v
+Set-Location "<SKILL_DIR>"
+uv run --project "<SKILL_DIR>" pytest -v
 ```
 
 All tests run 100% offline with mocked subprocess adapters and validate generated artifacts against all 5 JSON Schemas under `schemas/`.

@@ -125,8 +125,8 @@ def test_secret_redaction_argv_stderr_timeout_and_step_tail(tmp_path: Path) -> N
         "--proxy",
         "http://alice:EarthData@2026rs@127.0.0.1:7890",
         "--env-file",
-        "C:/Users/six/AppData/Local/Temp/secret_env_1234.env",
-        "--env-file=D:/tmp/other.env",
+        str(tmp_path / "secret_env_1234.env"),
+        f"--env-file={tmp_path / 'other.env'}",
         "--token",
         "tok_flag_secret_42",
     ]

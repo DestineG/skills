@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
+import os
 import re
+import subprocess
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,20 +17,27 @@ from unittest.mock import patch
 import pytest
 from typer.testing import CliRunner
 
-from colab_ml_runner.adapters.operator import OperatorAdapter
+from colab_ml_runner.adapters.operator import (
+    ACQUIRE_SUBPROCESS_OVERHEAD_S,
+    OPERATOR_NEW_SESSION_TIMEOUT_S,
+    STOP_SUBPROCESS_TIMEOUT_S,
+    OperatorAdapter,
+)
 from colab_ml_runner.cli import app
 from colab_ml_runner.errors import ErrorClass, ExitCode, RunnerError
 from colab_ml_runner.handoff import (
     HANDOFF_CLAIM_FILENAME,
+    HARD_SESSION_ROTATION_CEILING_H,
     create_claim_exclusive,
     evaluate_handoff_eligibility,
     validate_source_for_claimant,
 )
-from colab_ml_runner.ledger import CULedger, discover_sibling_colab_configs
+from colab_ml_runner.ledger import CULedger, _normalize_scope_path, discover_sibling_colab_configs
 from colab_ml_runner.plan import load_plan, parse_plan_dict, validate_against_schema, write_plan_copy
 from colab_ml_runner.runtime_overrides import (
     BUDGET_OVERRIDE_FILENAME,
     HANDOFF_OVERRIDE_FILENAME,
+    HARD_ROTATION_CEILING_HOURS,
     apply_budget_override_if_present,
     submit_budget_override,
     submit_handoff_override,
@@ -46,6 +56,22 @@ from test_session_handoff import (
 
 cli_runner = CliRunner()
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+_ISOLATED_MLR_ENV_VARS = (
+    "COLAB_MLR_ACCOUNT_LOCK",
+    "COLAB_MLR_ACCOUNT_LOCK_TIMEOUT",
+    "COLAB_MLR_SIBLING_RECHECK",
+    "COLAB_MLR_MIN_BALANCE",
+    "COLAB_MLR_ACCOUNT_ID",
+    "COLAB_MLR_STOP_TIMEOUT_S",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_mlr_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clear host-level COLAB_MLR_* overrides so ambient machine env vars never leak into tests."""
+    for env_var in _ISOLATED_MLR_ENV_VARS:
+        monkeypatch.delenv(env_var, raising=False)
 
 
 def _sample_plan_text(task: str = "l3-demo", cu_budget: float = 60, max_gpu_hours: float = 6) -> str:
@@ -445,38 +471,46 @@ def test_bug3_dry_run_does_not_pollute_state_or_trigger_orphan_cleanup(tmp_path:
 # ==============================================================================
 
 
-def test_backlog2_operator_adapter_forwards_sibling_config_and_lock_flags() -> None:
+def test_backlog2_operator_adapter_forwards_sibling_config_and_lock_flags(tmp_path: Path) -> None:
     captured: list[list[str]] = []
 
     def _fake_run(argv: list[str], **kwargs: Any) -> Any:
-        import subprocess
-
         captured.append(list(argv))
         payload = {"ok": True, "cmd": "acquire", "data": {"session": "mlr-x-a1", "gpu": "G4"}, "duration_s": 0.01}
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
 
+    op_dir = tmp_path / "colab-operator"
+    cfg_dir = tmp_path / "cfg"
+    own_cfg = str(cfg_dir / "track_a.json")
+    sib_b = str(cfg_dir / "track_b.json")
+    sib_c = str(cfg_dir / "track_c.json")
+    sib_dir = str(cfg_dir / "dir")
+    acct_lock = str(tmp_path / "locks" / "acct.lock")
+
     op = OperatorAdapter(
-        project_dir=Path("D:/Projects/tools/skills/colab-operator"),
-        colab_config="C:/cfg/track_a.json",
+        project_dir=op_dir,
+        colab_config=own_cfg,
         runner=_fake_run,
     )
     op.acquire(
         session="mlr-x-a1",
         priority=["G4"],
-        sibling_configs=["C:/cfg/track_b.json", "C:/cfg/track_c.json"],
-        sibling_config_dir="C:/cfg/dir",
+        sibling_configs=[sib_b, sib_c],
+        sibling_config_dir=sib_dir,
         sibling_recheck="5s",
-        account_lock="C:/locks/acct.lock",
+        account_lock=acct_lock,
+        account_lock_timeout="12m",
     )
     argv = captured[0]
     sib_pairs = [(argv[i], argv[i + 1]) for i in range(len(argv) - 1) if argv[i] == "--sibling-config"]
     assert sib_pairs == [
-        ("--sibling-config", "C:/cfg/track_b.json"),
-        ("--sibling-config", "C:/cfg/track_c.json"),
+        ("--sibling-config", sib_b),
+        ("--sibling-config", sib_c),
     ]
-    assert "--sibling-config-dir" in argv and "C:/cfg/dir" in argv
+    assert "--sibling-config-dir" in argv and sib_dir in argv
     assert "--sibling-recheck" in argv and "5s" in argv
-    assert "--account-lock" in argv and "C:/locks/acct.lock" in argv
+    assert "--account-lock" in argv and acct_lock in argv
+    assert "--account-lock-timeout" in argv and "12m" in argv
 
 
 def test_backlog2_orchestrator_discovers_and_forwards_same_account_sibling_configs(
@@ -2215,3 +2249,268 @@ def test_skill_md_slimmed_with_zero_broken_links_and_gh_cli_tar_sync() -> None:
         gh_text = gh_skill.read_text(encoding="utf-8")
         assert "code-<commit12>.tar`" in gh_text
         assert "code-<commit12>.tar.zst" not in gh_text
+
+
+# ==============================================================================
+# Dual-Architect Audit Fixes: Cross-Layer Timeouts, normcase, Unconditional Env,
+# Single Canonical 23.3h Constant, and Host Env Isolation
+# ==============================================================================
+
+
+def test_operator_adapter_timeout_budget_alignment_and_account_lock_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """High #1: outer acquire overhead >= 780s (> 660s inner `new`), stop >= 240s, and --account-lock-timeout forwarding."""
+    calls: list[tuple[list[str], float]] = []
+
+    def _fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((list(argv), float(kwargs["timeout"])))
+        payload = {"ok": True, "cmd": "op", "data": {"session": "mlr-t-a1", "gpu": "G4"}, "duration_s": 0.01}
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+    assert OPERATOR_NEW_SESSION_TIMEOUT_S == 660.0
+    assert ACQUIRE_SUBPROCESS_OVERHEAD_S >= 780.0
+    assert ACQUIRE_SUBPROCESS_OVERHEAD_S > OPERATOR_NEW_SESSION_TIMEOUT_S
+    assert STOP_SUBPROCESS_TIMEOUT_S >= 240.0
+
+    op = OperatorAdapter(project_dir=tmp_path / "colab-operator", runner=_fake_run)
+
+    # 1. acquire() outer timeout MUST be >= max_wait_s + 780s (strictly > 660s even when max_wait=0s)
+    op.acquire(session="mlr-t-a1", priority=["G4"], max_wait="0s", account_lock_timeout="690s")
+    argv0, to0 = calls[-1]
+    assert to0 >= 780.0
+    assert to0 > OPERATOR_NEW_SESSION_TIMEOUT_S
+    assert argv0[argv0.index("--account-lock-timeout") + 1] == "690s"
+
+    op.acquire(session="mlr-t-a1", priority=["G4"], max_wait="30m", account_lock_timeout=720)
+    argv1, to1 = calls[-1]
+    assert to1 >= 1800.0 + 780.0
+    assert argv1[argv1.index("--account-lock-timeout") + 1] == "720"
+
+    op.acquire(session="mlr-t-a1", priority=["G4"], max_wait="4h")
+    argv2, to2 = calls[-1]
+    assert to2 >= 14400.0 + 780.0
+    assert "--account-lock-timeout" not in argv2
+
+    # 2. stop() outer timeout default >= 240s, supports COLAB_MLR_STOP_TIMEOUT_S, explicit timeout_s, retries scaling,
+    #    and ALWAYS clamps low overrides to >= 240s + retry budget floor (never cuts off `stop --verify` prematurely)
+    op.stop("mlr-t-a1", verify=True)
+    _, stop_to_default = calls[-1]
+    assert stop_to_default >= 240.0
+
+    op.stop("mlr-t-a1", verify=True, retries=8)
+    _, stop_to_retries = calls[-1]
+    assert stop_to_retries >= 330.0
+
+    # Small explicit timeout_s=1 MUST be clamped to >= 240s (and >= 330s when retries=8)
+    op.stop("mlr-t-a1", verify=True, timeout_s=1)
+    _, stop_to_clamped_explicit = calls[-1]
+    assert stop_to_clamped_explicit == STOP_SUBPROCESS_TIMEOUT_S
+    assert stop_to_clamped_explicit >= 240.0
+
+    op.stop("mlr-t-a1", verify=True, retries=8, timeout_s=1)
+    _, stop_to_clamped_explicit_retries = calls[-1]
+    assert stop_to_clamped_explicit_retries == 330.0
+
+    # Small COLAB_MLR_STOP_TIMEOUT_S=60 / 60s MUST be clamped to >= 240s (and >= 330s when retries=8)
+    monkeypatch.setenv("COLAB_MLR_STOP_TIMEOUT_S", "60")
+    op.stop("mlr-t-a1", verify=True)
+    _, stop_to_clamped_env = calls[-1]
+    assert stop_to_clamped_env == STOP_SUBPROCESS_TIMEOUT_S
+    assert stop_to_clamped_env >= 240.0
+
+    monkeypatch.setenv("COLAB_MLR_STOP_TIMEOUT_S", "60s")
+    op.stop("mlr-t-a1", verify=True, retries=8)
+    _, stop_to_clamped_env_retries = calls[-1]
+    assert stop_to_clamped_env_retries == 330.0
+
+    monkeypatch.setenv("COLAB_MLR_STOP_TIMEOUT_S", "5m")
+    op.stop("mlr-t-a1", verify=True)
+    _, stop_to_env = calls[-1]
+    assert stop_to_env == 300.0
+
+    op.stop("mlr-t-a1", verify=True, timeout_s=420.0)
+    _, stop_to_explicit = calls[-1]
+    assert stop_to_explicit == 420.0
+
+
+def test_ledger_scope_path_normalization_preserves_case_on_case_sensitive_normcase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Medium #4a: ledger path normalization uses os.path.normcase (never unconditional .lower())."""
+    state_root = tmp_path / "state"
+    upper_cfg = str(tmp_path / "Track.json")
+    lower_cfg = str(tmp_path / "track.json")
+
+    def _seed(rk: str, cfg_path: str) -> None:
+        rdir = state_root / "runs" / rk
+        st = StateStore.create_initial(
+            state_path=rdir / "run_state.json",
+            run_key=rk,
+            task=rk.split("-")[0],
+            commit_sha="1" * 40,
+            commit_short="111111111111",
+            branch="exp/case",
+            dirty=False,
+            patch_sha256=None,
+            plan_sha256="a" * 64,
+            gpu_priority=["G4"],
+            cu_budget=20.0,
+            max_gpu_hours=2.0,
+            step_ids=["train"],
+            colab_config=cfg_path,
+            account_id="acct_case",
+        )
+        st.data["state"] = RunState.RUNNING.value
+        st.data["current"] = {"attempt": 1, "session": f"mlr-{rk}-a1", "gpu": "G4", "run_id": f"{rk}-r1"}
+        st.save()
+
+    _seed("sib-upper-111111111111", upper_cfg)
+    _seed("sib-lower-222222222222", lower_cfg)
+
+    # Simulate Linux case-sensitive filesystem: os.path.normcase is identity
+    monkeypatch.setattr(os.path, "normcase", lambda p: p)
+    assert _normalize_scope_path(upper_cfg) != _normalize_scope_path(lower_cfg)
+    found_linux = discover_sibling_colab_configs(
+        state_root,
+        current_run_key="main-aabbccddeeff",
+        colab_config=str(tmp_path / "other.json"),
+        account_id="acct_case",
+    )
+    assert {Path(p).name for p in found_linux} == {"Track.json", "track.json"}
+
+    # Even when own_cfg is Track.json on Linux, sibling track.json MUST NOT be dropped
+    found_linux_own = discover_sibling_colab_configs(
+        state_root,
+        current_run_key="main-aabbccddeeff",
+        colab_config=upper_cfg,
+        account_id="acct_case",
+    )
+    assert [Path(p).name for p in found_linux_own] == ["track.json"]
+
+    # Simulate Windows case-insensitive filesystem: os.path.normcase lowercases
+    monkeypatch.setattr(os.path, "normcase", lambda p: str(p).lower())
+    assert _normalize_scope_path(upper_cfg) == _normalize_scope_path(lower_cfg)
+    found_win = discover_sibling_colab_configs(
+        state_root,
+        current_run_key="main-aabbccddeeff",
+        colab_config=str(tmp_path / "other.json"),
+        account_id="acct_case",
+    )
+    assert len(found_win) == 1
+
+
+def test_build_acquire_sibling_kwargs_unconditionally_forwards_explicit_env_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Medium #4b: explicit COLAB_MLR_SIBLING_RECHECK / ACCOUNT_LOCK / ACCOUNT_LOCK_TIMEOUT forward even with 0 discovered siblings."""
+    state_root = tmp_path / "state"
+    custom_lock = str(tmp_path / "locks" / "explicit.lock")
+
+    op = RichFakeOperator(gpu_sequence=["G4"])
+    bridge = RichFakeBridge()
+    clock, sleep = _make_clock()
+    orch = RunOrchestrator(
+        operator=op,  # type: ignore[arg-type]
+        bridge=bridge,  # type: ignore[arg-type]
+        git=MockGit(),  # type: ignore[arg-type]
+        state_root=state_root,
+        poll_interval_s=0.0,
+        settle_poll_s=0.0,
+        settle_min_stable_s=0.0,
+        sleep_fn=sleep,
+        clock_fn=clock,
+    )
+
+    # 1. With NO siblings discovered and ONLY recheck + lock_timeout set -> both forwarded unconditionally
+    monkeypatch.setenv("COLAB_MLR_SIBLING_RECHECK", "7s")
+    monkeypatch.setenv("COLAB_MLR_ACCOUNT_LOCK_TIMEOUT", "12m")
+    st_probe = StateStore.create_initial(
+        state_path=state_root / "runs" / "probe-111111111111" / "run_state.json",
+        run_key="probe-111111111111",
+        task="probe",
+        commit_sha="1" * 40,
+        commit_short="111111111111",
+        branch="exp/probe",
+        dirty=False,
+        patch_sha256=None,
+        plan_sha256="a" * 64,
+        gpu_priority=["G4"],
+        cu_budget=20.0,
+        max_gpu_hours=2.0,
+        step_ids=["train"],
+    )
+    kw_no_lock = orch._build_acquire_sibling_kwargs(st_probe)
+    assert kw_no_lock == {"sibling_recheck": "7s", "account_lock_timeout": "12m"}
+    assert "sibling_configs" not in kw_no_lock
+    assert "account_lock" not in kw_no_lock
+
+    # 2. Full orchestrator run with all three explicit overrides & zero siblings forwards them to operator.acquire()
+    monkeypatch.setenv("COLAB_MLR_ACCOUNT_LOCK", custom_lock)
+    plan = parse_plan_dict(
+        {
+            "task": "explicit-env",
+            "gpu_priority": ["G4"],
+            "cu_budget": 20.0,
+            "max_gpu_hours": 2.0,
+            "steps": [{"id": "train", "kind": "train", "io": "overlap", "cmd": "python train.py"}],
+        }
+    )
+    res = orch.run(plan)
+    assert res["state"] == "DONE"
+    assert len(op.acquire_calls) == 1
+    acq_kw = op.acquire_calls[0]
+    assert "sibling_configs" not in acq_kw
+    assert acq_kw["sibling_recheck"] == "7s"
+    assert acq_kw["account_lock"] == custom_lock
+    assert acq_kw["account_lock_timeout"] == "12m"
+
+
+def test_single_canonical_rotation_ceiling_constant_and_env_isolation(tmp_path: Path) -> None:
+    """Medium #4c & #6: single canonical 23.3h constant across modules and autouse COLAB_MLR_* env isolation."""
+    import colab_ml_runner.plan as plan_mod
+    import colab_ml_runner.steps as steps_mod
+
+    assert HARD_SESSION_ROTATION_CEILING_H == 23.3
+    assert HARD_ROTATION_CEILING_HOURS == HARD_SESSION_ROTATION_CEILING_H
+    assert steps_mod.HARD_SESSION_ROTATION_CEILING_H == HARD_SESSION_ROTATION_CEILING_H
+    assert plan_mod.HARD_SESSION_ROTATION_CEILING_H == HARD_SESSION_ROTATION_CEILING_H
+
+    # AST scan across src/colab_ml_runner/: numeric literal 23.3 MUST exist ONLY in handoff.py
+    src_root = REPO_ROOT / "src" / "colab_ml_runner"
+    files_with_23_3_literal: list[str] = []
+    for py_file in sorted(src_root.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, float) and abs(node.value - 23.3) < 1e-9:
+                files_with_23_3_literal.append(py_file.relative_to(src_root).as_posix())
+    assert files_with_23_3_literal == ["handoff.py"]
+
+    # Autouse env isolation fixture guarantees no host COLAB_MLR_* vars leak into tests
+    for env_var in _ISOLATED_MLR_ENV_VARS:
+        assert env_var not in os.environ
+
+    # With isolated env and empty state_root, _build_acquire_sibling_kwargs returns {}
+    state_root = tmp_path / "iso_state"
+    st = StateStore.create_initial(
+        state_path=state_root / "runs" / "iso-111111111111" / "run_state.json",
+        run_key="iso-111111111111",
+        task="iso",
+        commit_sha="1" * 40,
+        commit_short="111111111111",
+        branch="exp/iso",
+        dirty=False,
+        patch_sha256=None,
+        plan_sha256="a" * 64,
+        gpu_priority=["G4"],
+        cu_budget=20.0,
+        max_gpu_hours=2.0,
+        step_ids=["train"],
+    )
+    orch = RunOrchestrator(
+        operator=RichFakeOperator(gpu_sequence=["G4"]),  # type: ignore[arg-type]
+        bridge=RichFakeBridge(),  # type: ignore[arg-type]
+        git=MockGit(),  # type: ignore[arg-type]
+        state_root=state_root,
+    )
+    assert orch._build_acquire_sibling_kwargs(st) == {}

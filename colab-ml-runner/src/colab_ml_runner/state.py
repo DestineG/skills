@@ -354,8 +354,15 @@ class StateStore:
 
     @classmethod
     def load(cls, state_path: Path) -> "StateStore":
-        raw = json.loads(state_path.read_text(encoding="utf-8"))
-        return cls(state_path, raw)
+        for delay_s in (0.02, 0.05, 0.15, None):
+            try:
+                raw = json.loads(state_path.read_text(encoding="utf-8"))
+                return cls(state_path, raw)
+            except PermissionError:
+                if delay_s is None:
+                    raise
+                time.sleep(delay_s)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     @property
     def state(self) -> RunState:

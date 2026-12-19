@@ -37,10 +37,12 @@ def resolve_min_account_balance(plan_value: float | None = None) -> float:
 def _normalize_scope_path(raw: str | None) -> str | None:
     if not raw or not str(raw).strip():
         return None
+    cleaned = str(raw).strip()
     try:
-        return str(Path(str(raw).strip()).expanduser().resolve()).lower()
+        resolved = str(Path(cleaned).expanduser().resolve())
     except OSError:
-        return str(raw).strip().lower()
+        resolved = os.path.normpath(os.path.expanduser(cleaned))
+    return os.path.normcase(resolved)
 
 
 def account_scope_key(

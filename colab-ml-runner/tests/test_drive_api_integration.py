@@ -31,10 +31,12 @@ def _fake_ok_runner() -> tuple[list[tuple[list[str], dict[str, str]]], Any]:
     return captured, _run
 
 
-def test_bridge_adapter_defaults_to_drive_api_and_respects_override(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bridge_adapter_defaults_to_drive_api_and_respects_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("COLAB_BRIDGE_BACKEND", raising=False)
     captured, runner = _fake_ok_runner()
-    br = BridgeAdapter(colab_config="C:/tmp/colab.json", runner=runner)
+    br = BridgeAdapter(colab_config=str(tmp_path / "colab.json"), runner=runner)
     assert br.backend == "drive-api"
     br.bootstrap("mlr-demo-a1")
     argv, env = captured[0]

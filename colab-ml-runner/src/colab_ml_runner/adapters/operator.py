@@ -14,6 +14,14 @@ from colab_ml_runner.adapters.common import SKILLS_ROOT, run_json_skill_cmd
 if TYPE_CHECKING:
     from colab_ml_runner.observability import RunObserver
 
+# Cross-layer timeout alignment with `colab-operator`:
+# `colab-operator acquire` uses inner `NEW_SESSION_TIMEOUT_S = 660.0s` (+ verification/cleanup overhead),
+# so the outer subprocess overhead must strictly exceed 660s + cleanup margin.
+OPERATOR_NEW_SESSION_TIMEOUT_S: float = 660.0
+ACQUIRE_CLEANUP_MARGIN_S: float = 120.0
+ACQUIRE_SUBPROCESS_OVERHEAD_S: float = OPERATOR_NEW_SESSION_TIMEOUT_S + ACQUIRE_CLEANUP_MARGIN_S  # 780.0s
+STOP_SUBPROCESS_TIMEOUT_S: float = 240.0
+
 
 def _parse_duration_s(val: str) -> float:
     s = val.strip().lower()
@@ -24,6 +32,27 @@ def _parse_duration_s(val: str) -> float:
     if s.endswith("s"):
         return float(s[:-1])
     return float(s)
+
+
+def _resolve_stop_timeout_s(timeout_s: float | None = None, *, retries: int = 5) -> float:
+    """Resolve outer subprocess timeout for `colab-operator stop`, clamped to >= 240s + retry budget floor."""
+    extra_retries = max(0, int(retries) - 5)
+    min_budget = STOP_SUBPROCESS_TIMEOUT_S + extra_retries * 30.0
+    resolved = min_budget
+    if timeout_s is not None:
+        val = float(timeout_s)
+        if val > 0:
+            resolved = val
+    else:
+        env_raw = (os.environ.get("COLAB_MLR_STOP_TIMEOUT_S") or "").strip()
+        if env_raw:
+            try:
+                parsed = _parse_duration_s(env_raw)
+                if parsed > 0:
+                    resolved = parsed
+            except ValueError:
+                pass
+    return max(min_budget, resolved)
 
 
 class OperatorAdapter:
@@ -102,6 +131,7 @@ class OperatorAdapter:
         sibling_config_dir: Path | str | None = None,
         sibling_recheck: str | None = None,
         account_lock: Path | str | None = None,
+        account_lock_timeout: str | float | int | None = None,
     ) -> dict[str, Any]:
         args = [
             "acquire",
@@ -151,15 +181,29 @@ class OperatorAdapter:
             args.extend(["--sibling-recheck", str(sibling_recheck).strip()])
         if account_lock is not None and str(account_lock).strip():
             args.extend(["--account-lock", str(account_lock).strip()])
+        if account_lock_timeout is not None and not isinstance(account_lock_timeout, bool):
+            lock_timeout_str = str(account_lock_timeout).strip()
+            if lock_timeout_str:
+                args.extend(["--account-lock-timeout", lock_timeout_str])
         try:
-            wait_s = _parse_duration_s(max_wait)
+            wait_s = max(0.0, _parse_duration_s(max_wait))
         except ValueError:
             wait_s = 14400.0
-        return self._call(args, timeout_s=max(600.0, wait_s + 600.0))
+        return self._call(
+            args,
+            timeout_s=max(ACQUIRE_SUBPROCESS_OVERHEAD_S, wait_s + ACQUIRE_SUBPROCESS_OVERHEAD_S),
+        )
 
-    def stop(self, session: str, *, verify: bool = True, retries: int = 5) -> dict[str, Any]:
+    def stop(
+        self,
+        session: str,
+        *,
+        verify: bool = True,
+        retries: int = 5,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
         args = ["stop", "-s", session, "--verify" if verify else "--no-verify", "--retries", str(retries)]
-        return self._call(args, timeout_s=180.0)
+        return self._call(args, timeout_s=_resolve_stop_timeout_s(timeout_s, retries=retries))
 
     def stop_orphans(
         self,

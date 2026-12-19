@@ -40,4 +40,5 @@
 - `COLAB_OP_PROXY`, `COLAB_OP_AUTH`, `COLAB_CLI_CONFIG`: Forwarded to both `colab-operator` and `colab-drive-bridge`.
 - `COLAB_MLR_ACCOUNT_ID`: Isolate sibling discovery & acquire `--sibling-config` pools when running multiple distinct Google accounts on one host.
 - `COLAB_MLR_MIN_BALANCE`: Global account CU safety floor (default `50.0`).
-- `COLAB_MLR_SIBLING_RECHECK`, `COLAB_MLR_ACCOUNT_LOCK`: Optional overrides forwarded to `colab-operator acquire` (`--sibling-recheck`, `--account-lock`).
+- `COLAB_MLR_SIBLING_RECHECK`, `COLAB_MLR_ACCOUNT_LOCK`, `COLAB_MLR_ACCOUNT_LOCK_TIMEOUT`: Optional overrides unconditionally forwarded to `colab-operator acquire` (`--sibling-recheck`, `--account-lock`, `--account-lock-timeout`), even when siblings are configured via operator environment variables.
+- `COLAB_MLR_STOP_TIMEOUT_S`: Optional override to raise `colab-operator stop` outer subprocess timeout (default `240s`, enforced floor `>= 240s` + retry budget, accepts duration strings such as `300s` or `5m`).

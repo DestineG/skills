@@ -16,7 +16,7 @@ from colab_ml_runner.adapters.operator import OperatorAdapter
 from colab_ml_runner.errors import ErrorClass, ExitCode, RunnerError
 from colab_ml_runner.failure_policy import append_failure, build_failure_record
 from colab_ml_runner.guards import redact_env
-from colab_ml_runner.handoff import build_write_input_meta_script
+from colab_ml_runner.handoff import HARD_SESSION_ROTATION_CEILING_H, build_write_input_meta_script
 from colab_ml_runner.health import StepHealthMonitor, append_state_alert
 from colab_ml_runner.ledger import (
     CULedger,
@@ -634,8 +634,12 @@ class StepExecutor:
             # P0-4: Cooperative soft_stop on max_gpu_hours (instead of 5s hard kill)
             return "soft_stop"
 
-        # P0-4 + Route A: Proactive Colab 24h session rotation (hard-clamped <= 23.3h) using inherited vm_born_at
-        eff_session_max_h = min(float(self.plan.session_max_hours), 23.3) if self.plan.session_max_hours > 0 else 0.0
+        # P0-4 + Route A: Proactive Colab 24h session rotation (hard-clamped <= HARD_SESSION_ROTATION_CEILING_H) using inherited vm_born_at
+        eff_session_max_h = (
+            min(float(self.plan.session_max_hours), HARD_SESSION_ROTATION_CEILING_H)
+            if self.plan.session_max_hours > 0
+            else 0.0
+        )
         if eff_session_max_h > 0 and vm_age_h >= eff_session_max_h:
             self.ledger.append(
                 "session_rotate",

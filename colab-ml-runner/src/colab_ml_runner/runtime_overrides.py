@@ -23,6 +23,7 @@ from colab_ml_runner.handoff import (
     DEFAULT_HANDOFF_TIMEOUT_MIN,
     DEFAULT_ON_DONE,
     HANDOFF_POLICIES,
+    HARD_SESSION_ROTATION_CEILING_H,
     MAX_HANDOFF_TIMEOUT_MIN,
     handoff_listener_alive,
     parse_handoff_window_min,
@@ -40,7 +41,7 @@ from colab_ml_runner.state import TERMINAL_STATES, RunState, StateStore, parse_i
 
 BUDGET_OVERRIDE_FILENAME = "BUDGET_OVERRIDE.json"
 HANDOFF_OVERRIDE_FILENAME = "HANDOFF_OVERRIDE.json"
-HARD_ROTATION_CEILING_HOURS = 23.3
+HARD_ROTATION_CEILING_HOURS = HARD_SESSION_ROTATION_CEILING_H
 
 
 # ---------------------------------------------------------------- launch / resume CLI overrides
