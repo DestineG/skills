@@ -37,6 +37,8 @@ uv run python D:\Projects\tools\skills\agy-token-stats\scripts\agy_token_stats.p
 
 1. **Data source**: Reads only local `transcript.jsonl` files under `~/.gemini/antigravity/brain/`. Never touches SQLite DBs (`conversation_summaries.db`) and never prints user prompt text.
 2. **Mutual exclusivity**: In Antigravity logs, `input_tokens` represents new uncached input tokens and is mutually exclusive with `cache_read_tokens`:
+   - The report adds cache creation tokens to input. Only cache reads count as hits. A cache-only record counts as one call.
+   - The scanner keeps valid counts on partially malformed lines and skips records with no valid counts. `doctor` counts each affected line once under `Malformed lines`.
    - `total_no_cache = input_tokens + output_tokens`
    - `total_with_cache = input_tokens + cache_read_tokens + output_tokens`
    - `cache_hit_rate = cache_read_tokens / (input_tokens + cache_read_tokens)`

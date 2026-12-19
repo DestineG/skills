@@ -274,6 +274,40 @@ def extract_conversation_id(transcript_path: Path) -> str:
         return transcript_path.parent.name
 
 
+TOKEN_FIELDS = {
+    "input": ("input_tokens",),
+    "cache": ("cache_read_tokens", "cache_read_input_tokens", "cache_read"),
+    "creation": ("cache_creation_tokens", "cache_creation_input_tokens", "cache_creation"),
+    "output": ("output_tokens",),
+}
+TOKEN_MARKERS = tuple(f'"{name}"' for names in TOKEN_FIELDS.values() for name in names)
+
+
+def parse_usage(obj: dict[str, Any]) -> tuple[dict[str, int], bool]:
+    """Return valid counts and whether any field was malformed. Prefer the first valid alias."""
+    counts = {}
+    malformed = False
+    for field, names in TOKEN_FIELDS.items():
+        for name in names:
+            if name not in obj:
+                continue
+            value = obj[name]
+            if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+                malformed = True
+                continue
+            try:
+                count = int(value)
+            except (TypeError, ValueError, OverflowError):
+                malformed = True
+                continue
+            if count < 0:
+                malformed = True
+                continue
+            counts[field] = count
+            break
+    return counts, malformed
+
+
 def scan_transcripts(
     transcripts: list[Path],
     tz: tzinfo,
@@ -307,15 +341,15 @@ def scan_transcripts(
 
         with fh:
             for line in fh:
-                if '"input_tokens"' not in line and '"output_tokens"' not in line:
+                if not any(marker in line for marker in TOKEN_MARKERS):
                     continue
                 try:
                     obj = json.loads(line)
-                except json.JSONDecodeError:
+                except ValueError:
                     malformed_lines += 1
                     continue
 
-                if obj.get("source") != "MODEL":
+                if not isinstance(obj, dict) or obj.get("source") != "MODEL":
                     continue
                 model = obj.get("model")
                 if not model:
@@ -347,6 +381,12 @@ def scan_transcripts(
                 if end_dt is not None and dt > end_dt:
                     continue
 
+                counts, malformed = parse_usage(obj)
+                if malformed:
+                    malformed_lines += 1
+                if not counts:
+                    continue
+
                 dedup_key = (
                     str(path),
                     obj.get("step_index"),
@@ -364,9 +404,10 @@ def scan_transcripts(
                 if group_filter is not None and grp not in group_filter:
                     continue
 
-                in_t = int(obj.get("input_tokens") or 0)
-                ca_t = int(obj.get("cache_read_tokens") or 0)
-                out_t = int(obj.get("output_tokens") or 0)
+                # Cache writes are fresh input, so they must not increase the hit rate.
+                in_t = counts.get("input", 0) + counts.get("creation", 0)
+                ca_t = counts.get("cache", 0)
+                out_t = counts.get("output", 0)
 
                 matched_records += 1
                 add_bucket(total, in_t, ca_t, out_t)
