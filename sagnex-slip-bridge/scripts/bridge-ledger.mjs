@@ -82,6 +82,12 @@ function fresh() {
 const nonempty = (s) => typeof s === "string" && !!s.trim();
 const validBinding = (b) =>
   map(b) && isUUID(b.sagnexEventId) && isUUID(b.sagnexTaskId);
+export function validDate(s) {
+  if (typeof s !== "string" || !/^(?!0000)\d{4}-\d\d-\d\d$/.test(s))
+    return false;
+  const ms = Date.parse(s + "T00:00:00Z");
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === s;
+}
 function validTimestamp(s) {
   if (
     typeof s !== "string" ||
@@ -166,10 +172,42 @@ function validate(l) {
       );
       canonical(r.blocks);
       check(sha16(JSON.stringify(r.blocks)) === r.plannedBlocksHash);
-      for (const b of r.plannedBindings)
+      assertCleanSlipBlocks(r.blocks);
+      const ids = new Set(),
+        tasks = new Set();
+      check(
+        r.expectedRev >= n.lastSyncedRev &&
+          /^morning-pull-\d{4}-\d{2}-\d{2}-r\d+$/.test(r.requestId) &&
+          validDate(r.requestId.slice(13, 23)) &&
+          r.requestId.endsWith("-r" + r.expectedRev),
+      );
+      if ("asOfDate" in r)
         check(
-          safe(b.blockId) && isUUID(b.sagnexEventId) && isUUID(b.sagnexTaskId),
+          validDate(r.asOfDate) && r.plannedBindings.some((b) => b.dueDate),
         );
+      if ("asOfDate" in r || "intentDigest" in r || "baselineDigest" in r)
+        check(
+          r.intentDigest === intentDigest(r) &&
+            r.baselineDigest === baselineDigest(n),
+        );
+
+      for (const b of r.plannedBindings) {
+        check(
+          validBinding(b) &&
+            !ids.has(b.blockId) &&
+            !tasks.has(b.sagnexTaskId.toLowerCase()) &&
+            r.blocks.some(
+              (x) => x.id === b.blockId && x.type === "check" && !x.indent,
+            ) &&
+            [b.sagnexEventTitle, b.sagnexTaskTitle].every(
+              (x) => nonempty(x) && !isSensitiveText(x),
+            ),
+        );
+        if ("dueDate" in b)
+          check(validDate(b.dueDate) && validDate(r.asOfDate));
+        ids.add(b.blockId);
+        tasks.add(b.sagnexTaskId.toLowerCase());
+      }
     }
     check(
       Array.isArray(n.baselineBlocks) &&
@@ -248,6 +286,41 @@ export function loadLedger() {
     throw Error("LEDGER_CORRUPT");
   }
 }
+export function intentDigest({
+  requestId,
+  expectedRev,
+  expectedToken,
+  plannedBlocksHash,
+  plannedBindings,
+  asOfDate,
+  baselineDigest,
+}) {
+  return sha16(
+    JSON.stringify([
+      requestId,
+      expectedRev,
+      expectedToken,
+      plannedBlocksHash,
+      plannedBindings,
+      asOfDate,
+      baselineDigest,
+    ]),
+  );
+}
+export const baselineDigest = (n) =>
+  sha16(
+    JSON.stringify([
+      n.lastSyncedRev,
+      n.baselineHash,
+      n.baselineBlocks,
+      n.pullGen,
+      n.blockBindings,
+    ]),
+  );
+let verifyLock;
+export function assertLock() {
+  check(verifyLock?.(), "LOCK_LOST");
+}
 export function saveLedger(l) {
   const tmp = file + "." + crypto.randomUUID();
   try {
@@ -261,6 +334,7 @@ export function saveLedger(l) {
       flag: "wx",
       flush: true,
     });
+    assertLock();
     fs.renameSync(tmp, file);
   } finally {
     fs.rmSync(tmp, { force: true });
@@ -331,9 +405,17 @@ export function withLock(fn) {
     }
   }
   acquire(lock);
+  verifyLock = () => {
+    try {
+      return fs.readFileSync(lock, "utf8") === token;
+    } catch {
+      return false;
+    }
+  };
   try {
     return fn(loadLedger());
   } finally {
+    verifyLock = undefined;
     release(lock);
   }
 }
@@ -494,8 +576,22 @@ if (
       check(Number.isSafeInteger(rev) && rev > 0);
       if (cmd === "record-pull") {
         const p = input();
-        if (p.replaceBindings) n.blockBindings = {};
-        bind(n, p.bindings || []);
+        // Legacy empty-page initialization only. Bindings require live apply.
+        check(
+          !n.replaceIntent &&
+            !Object.keys(n.pendingIntents).length &&
+            !Object.keys(n.blockBindings).length &&
+            !n.baselineHash &&
+            !n.baselineBlocks.length &&
+            !p.replaceBindings &&
+            Array.isArray(p.bindings ?? []) &&
+            Array.isArray(p.blocks ?? []) &&
+            !(p.bindings ?? []).length &&
+            !(p.blocks ?? []).length &&
+            !p.contentHash &&
+            (!n.lastSyncedRev || n.lastSyncedRev === rev),
+          "USE_MORNING_APPLY",
+        );
         snapshot(n, { ...p, rev, blocks: p.blocks || [] });
         n.lastPulledAt = now();
         n.pullGen++;

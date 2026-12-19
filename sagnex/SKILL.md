@@ -112,8 +112,9 @@ D:\Projects\tools\skills\sagnex\scripts\sagnex.cmd doctor
 & $sagnex plan --file plan.json
 
 # 任务增量编辑、节点类型切换（普通任务 / 可选头节点）、软归档/恢复与跨事件无损迁移
-& $sagnex task add <event> "新任务标题" [--desc "描述"] [--node-kind task|head]
-& $sagnex task edit <task> [--title "新标题"] [--desc "描述"] [--node-kind task|head]
+& $sagnex task add <event> "新任务标题" [--due YYYY-MM-DD] [--desc "描述"] [--node-kind task|head]
+& $sagnex task comments <task-uuid>
+& $sagnex task edit <task> [--due YYYY-MM-DD | --clear-due] [--title "新标题"] [--desc "描述"] [--node-kind task|head]
 & $sagnex task archive <task> [--restore]
 & $sagnex task move <task1,task2> --to <target-event> [--from <source-event>]
 & $sagnex task move <task1,task2> --to <target-event> --apply [--retire-reason "拆分为独立项目"]
@@ -125,6 +126,10 @@ D:\Projects\tools\skills\sagnex\scripts\sagnex.cmd doctor
 # 重排画布
 & $sagnex layout <event> [--file positions.json]
 ```
+
+普通任务的 `--due` 使用真实公历日期，留空参数不可用。编辑省略时保留，显式 `--clear-due` 清空，两者互斥。Event、head 无截止日期。MCP sagnex_mutate_task 使用 mutation.input.dueDate，清除传 null，sagnex_plan_event 的 input.tasks[] 同理。保留 revision 和幂等键。不得从题名推断日期。
+
+`task comments <task-uuid>` 只读，返回 createdAt、id 降序的 JSON 数组。history 记录状态变化，show 展示事件图。focus list 的 upcomingDue 与 brief 的 workspace.upcomingDue 同源，均以上海自然日为准，独立于 readyTasks 和 Focus。08:30 便签拉取遵循 sagnex-slip-bridge 的 inspect → apply，额外非 Focus 仅限榜内 −3 到 +6 天且无阻塞的精确任务对，最多两条。暂停只放顺手检查。勾选只写进展，不改状态或日期。
 
 ### 4. Progress, Typed Comments & Relations (`start`, `pause`, `done`, `comment`, `relation`, `history`)
 ```powershell

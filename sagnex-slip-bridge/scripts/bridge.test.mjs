@@ -6,40 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { sha16, isSensitiveText } from "./bridge-ledger.mjs";
 
-const mock = String.raw`
-import fs from 'node:fs'
-const a=process.argv.slice(2),[cmd,id]=a
-const db=JSON.parse(fs.readFileSync('db'))
-const out=x=>console.log(JSON.stringify(x))
-fs.appendFileSync('log',JSON.stringify(a)+'\n')
-if(db.steal&&cmd==='brief')fs.writeFileSync('bridge.lock',JSON.stringify({lockToken:'different'}))
-if(cmd==='read'||cmd==='diff'){
- if(!['today','scratch'].includes(id))process.exit(8)
- if(cmd==='diff'&&db.diff){out(db.diff);process.exit(0)}
- if(cmd==='diff'){console.error('SNAPSHOT_EXPIRED');process.exit(1)}
- out(db[id])
-}else if(cmd==='replace'){
- const p=JSON.parse(fs.readFileSync(a[2]))
- const intent=JSON.parse(fs.readFileSync('ledger.json')).notes.today.replaceIntent
- if(!intent||intent.requestId!==p.requestId)process.exit(9)
- if(db.crashBefore)process.exit(7)
- fs.writeFileSync('request',JSON.stringify(p))
- Object.assign(db.today,{blocks:p.blocks,rev:p.expectedRev+(db.step||1),contentHash:'aaaaaaaaaaaaaaaa',casToken:'new'})
- if(db.bad)db.today.blocks[0].text='unexpected'
- fs.writeFileSync('db',JSON.stringify(db));if(db.crashAfter)process.exit(7);out(db.today)
-}else if(cmd==='focus')out({projects:[db.group||{event:{id:'33333333-3333-4333-8333-333333333333',isEventFocused:true}}]})
-else if(cmd==='list')out({events:[]})
-else if(cmd==='brief')out(db.brief||{})
-else if(cmd==='show')out(db.event||{id,archivedAt:db.archived||null,revision:db.revision||3,title:'Real event',tasks:['11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222'].map(x=>({id:x,eventId:db.wrongEvent?'other':id,title:(db.titles||['task','another'])[x.startsWith('1')?0:1],archivedAt:db.taskArchived||null}))})
-else if(cmd==='task'||cmd==='comment'){
- const l=JSON.parse(fs.readFileSync('ledger.json'))
- const n=l.notes[cmd==='task'?'scratch':'today']
- if(!Object.values(n.pendingIntents).some(i=>i.idempotencyKey===a.at(-1)))process.exit(9)
- if(cmd==='task'&&db.revision===4&&a[a.indexOf('--expected-revision')+1]!=='3')process.exit(4)
- if(db.fail===cmd)process.exit(2)
- out({ok:true})
-}else process.exit(7)
-`;
+import { mock, isolatedEnv } from "./bridge-fixture.mjs";
 const block = (id, text, type = "check", parentId = null) => ({
   id,
   text,
@@ -76,7 +43,7 @@ function setup(t) {
   put("cli.cmd", '@echo off\r\nnode "%~dp0cli.mjs" %*\r\n');
   fs.mkdirSync(file("payloads"));
   const env = {
-    ...process.env,
+    ...isolatedEnv(dir),
     SAGNEX_SLIP_PAYLOAD_DIR: file("payloads"),
     SAGNEX_SLIP_LEDGER_PATH: file("ledger.json"),
     SAGNEX_SLIP_CLI_PATH: file("cli.mjs"),
@@ -125,7 +92,13 @@ function setup(t) {
     db.today.blocks = structuredClone(base);
     db.today.rev = 2;
     db.today.blocks[0].checked = true;
-    call("record-pull", { blocks: base, bindings }, ["--rev", "1"]);
+    // Seed the private historical fixture without giving record-pull live binding rights.
+    call("record-pull", { bindings: [] }, ["--rev", "1"]);
+    const l = get("ledger.json");
+    l.notes.today.baselineBlocks = base;
+    for (const { blockId, ...link } of bindings)
+      l.notes.today.blockBindings[blockId] = link;
+    put("ledger.json", l);
   }
   const log = () =>
     fs
@@ -135,6 +108,7 @@ function setup(t) {
       .map((x) => JSON.parse(x));
   return {
     call,
+    env,
     seed,
     db,
     get,
@@ -473,14 +447,14 @@ for (const fail of ["crashBefore", "crashAfter"])
       /REPLACE_INTENT_CONFLICT/,
     );
     const r = call("apply", { resume: true });
+    assert.equal(db.archives, 1);
+    assert.equal(db.requests.length, fail === "crashBefore" ? 1 : 2);
+    assert.deepEqual(db.requests[0], db.requests.at(-1));
     assert.equal(r.requestId, intent.requestId);
     assert.equal(r.rev, 2);
     assert.equal(ledger().today.replaceIntent, null);
     assert.equal(ledger().today.pullGen, 1);
-    assert.equal(
-      log().filter((a) => a[0] === "replace").length,
-      fail === "crashBefore" ? 2 : 1,
-    );
+    assert.equal(log().filter((a) => a[0] === "replace").length, 2);
   });
 test("Inbox retry reuses argv with revision 3 even after server reaches revision 4", (t) => {
   const { call, db, ledger, log } = setup(t);
@@ -1005,6 +979,7 @@ test("compact inspect selects the newest safe task comment and omits layout and 
     createdAt: latest.createdAt,
     kind: "note",
   };
+  assert.equal(r.events[0].tasks[0].historicalOnly, true);
   assert.deepEqual(r.events[0].tasks[0].latestComment, expected);
   assert.deepEqual(
     r.latestProgress.find((p) => p.taskId === taskId).latest,
@@ -1022,3 +997,459 @@ test("compact inspect selects the newest safe task comment and omits layout and 
   );
   assert.ok(Buffer.byteLength(json) < 20000);
 });
+
+const D = "2026-12-18";
+const day = (n) =>
+  new Date(Date.parse(D) + 86400000 * n).toISOString().slice(0, 10);
+function deadline(t, offsets = [0], focus = [], paused = []) {
+  const ctx = setup(t),
+    { db } = ctx;
+  const eventId = bindings[0].sagnexEventId;
+  const tasks = offsets.map((n, i) => ({
+    id:
+      bindings[i]?.sagnexTaskId ??
+      "aaaaaaaa-aaaa-4aaa-8aaa-" + String(i).padStart(12, "0"),
+    eventId,
+    title:
+      ["核对材料", "提交报告", "整理样本", "准备讲义", "联系供应商"][i] ??
+      "后备任务" + i,
+    status: paused.includes(i) ? "paused" : "not_started",
+    dueDate: day(n),
+    nodeKind: "task",
+    archivedAt: null,
+  }));
+  db.event = { id: eventId, title: "例行事务", tasks, archivedAt: null };
+  const group = {
+    event: { id: eventId, isEventFocused: true },
+    isEventFocused: false,
+    tasks: focus.map((i) => tasks[i]),
+  };
+  const items = tasks.slice(0, 15).map(({ id, title, status, dueDate }) => ({
+    taskId: id,
+    eventId,
+    title,
+    status,
+    dueDate,
+    eventTitle: db.event.title,
+    blockerCount: 0,
+  }));
+  const upcomingDue = {
+    asOfDate: D,
+    total: tasks.length,
+    overdueTotal: offsets.filter((n) => n < 0).length,
+    items,
+  };
+  db.workspace = { projects: focus.length ? [group] : [], upcomingDue };
+  db.brief = { workspace: db.workspace };
+  const page = {
+    ...pull,
+    asOfDate: D,
+    blocks: [
+      block("h", "顺手推进", "heading"),
+      ...tasks.map((x, i) =>
+        block("k" + i, (paused.includes(i) ? "确认：" : "") + x.title),
+      ),
+    ],
+    bindings: tasks.map(({ id, dueDate }, i) => ({
+      blockId: "k" + i,
+      sagnexEventId: eventId,
+      sagnexTaskId: id,
+      ...(offsets[i] >= -3 && offsets[i] <= 6 ? { dueDate } : {}),
+    })),
+  };
+  return { ...ctx, page };
+}
+test("K02 duplicate Focus previews preserve reliable progress without hiding ambiguous records", (t) => {
+  const { call, db } = deadline(t, [0], [0]);
+  const latest = {
+    id: "aaaaaaaa-aaaa-4aaa-8aaa-111111111111",
+    taskId: db.event.tasks[0].id,
+    content: "材料已核对",
+    kind: "note",
+    createdAt: D + "T00:05:00Z",
+  };
+  function inspectWith(first, other) {
+    const group = db.brief.workspace.projects[0];
+    group.latestComments = [first];
+    group.event.previewLatestComments = [
+      { ...first },
+      ...(other ? [other] : []),
+    ];
+    const result = call("inspect");
+    assert.doesNotMatch(JSON.stringify(result), /hidden/);
+    const task = result.events[0].tasks[0];
+    assert.equal(task.latestComment.content, latest.content);
+    assert.equal(result.latestProgress[0].historicalOnly, task.historicalOnly);
+    return task.historicalOnly;
+  }
+  assert.equal(inspectWith(latest), false);
+  assert.equal(inspectWith({ ...latest, id: undefined }), true);
+  for (const patch of [
+    { content: "密码是hidden", createdAt: D + "T00:06:00Z" },
+    { content: "密码是hidden", id: latest.id },
+    { content: " " },
+    { createdAt: "bad timestamp" },
+    { kind: "decision", id: latest.id },
+    {},
+  ]) {
+    assert.equal(
+      inspectWith(latest, {
+        ...latest,
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-222222222222",
+        ...patch,
+      }),
+      true,
+    );
+  }
+});
+
+for (const [asOfDate, dueDate, title, label, invalid] of [
+  ["2026-12-31", "2027-01-01", "提交年度总结", "（明天截止）", "（1.1 截止）"],
+  [
+    "2027-02-01",
+    "2027-01-31",
+    "国自然申报（1.31 截止）",
+    "（已过期）",
+    "（1.31 截止）",
+  ],
+  [
+    "2027-01-01",
+    "2026-12-31",
+    "整理年度材料",
+    "（原定 2026.12.31）",
+    "（原定 12.31）",
+  ],
+]) {
+  test("K02 authoritative date suffix " + title + label, (t) => {
+    const { db, env, page, call } = deadline(t, [dueDate < asOfDate ? -1 : 1]);
+    env.SAGNEX_NOW_ISO = asOfDate + "T00:30:00Z";
+    page.asOfDate = db.workspace.upcomingDue.asOfDate = asOfDate;
+    page.bindings[0].dueDate = dueDate;
+    Object.assign(db.event.tasks[0], { title, dueDate });
+    Object.assign(db.workspace.upcomingDue.items[0], { title, dueDate });
+    for (const suffix of [invalid, "（今天截止）" + label]) {
+      page.blocks[1].text = title + suffix;
+      call("apply", page, [], /INVALID_DUE_LABEL/);
+    }
+    page.blocks[1].text = title + label;
+    assert.equal(call("apply", page).rev, 2);
+  });
+}
+test("K01 legacy scopes, unknown arrays, siblings and record-pull cannot grant access", (t) => {
+  const { call, db, page } = deadline(t, [0, 1], [0]);
+  const [g] = db.workspace.projects;
+  db.workspace = { other: [g] };
+  db.brief.workspace = db.workspace;
+  assert.deepEqual(call("inspect").events, []);
+  call("record-pull", page, ["--rev", "1"], /USE_MORNING_APPLY/);
+  page.bindings.forEach((b) => delete b.dueDate);
+  call("apply", page, [], /NOT_IN_FOCUS/);
+  db.workspace = [g];
+  call("apply", page, [], /NOT_IN_FOCUS/);
+  db.workspace[0].isEventFocused = true;
+  assert.equal(call("apply", page).rev, 2);
+});
+test("K01 malformed summaries fail closed and inspect projects only safe fields", (t) => {
+  const { call, db, page } = deadline(t);
+  const u = db.workspace.upcomingDue;
+  for (const patch of [
+    { total: -1 },
+    { overdueTotal: 1 },
+    { asOfDate: day(-1) },
+    { total: 16, items: Array(16).fill(u.items[0]) },
+    { total: 2, items: [...u.items, ...u.items] },
+    ...[
+      { taskId: "bad" },
+      { eventId: u.items[0].taskId },
+      { blockerCount: -1 },
+      { status: "completed" },
+      { dueDate: "2026-02-29" },
+      { dueDate: "0000-01-01" },
+      { dueDate: day(14) },
+      { nodeKind: "head" },
+      { title: {} },
+    ].map((x) => ({ items: [{ ...u.items[0], ...x }] })),
+  ]) {
+    db.workspace.upcomingDue = { ...u, ...patch };
+    call("apply", page, [], /INVALID_UPCOMING_DUE/);
+  }
+  db.workspace.upcomingDue = {
+    ...u,
+    items: [
+      { ...u.items[0], comments: ["untrusted"], description: "untrusted" },
+    ],
+  };
+  db.brief.workspace = db.workspace;
+  const r = call("inspect");
+  assert.deepEqual(r.events, []);
+  assert.deepEqual(r.brief.upcomingDue, u);
+  assert.doesNotMatch(JSON.stringify(r), /untrusted"/);
+  for (const field of ["title", "eventTitle"]) {
+    db.workspace.upcomingDue = {
+      ...u,
+      items: [{ ...u.items[0], [field]: "密码是hidden" }],
+    };
+    db.brief.workspace = db.workspace;
+    assert.deepEqual(call("inspect").brief.upcomingDue.items, []);
+  }
+});
+test("K01 two actual extras plus overlap and window-exempt Focus only once", (t) => {
+  const { call, db, page, ledger } = deadline(t, [0, -3, 6, 7, -4], [0, 3, 4]);
+  const [a, b] = page.bindings;
+  for (const patch of [
+    { ...b, blockId: a.blockId },
+    { ...b, sagnexTaskId: a.sagnexTaskId },
+  ])
+    call("apply", { ...page, bindings: [a, patch] }, [], /INVALID_BINDING/);
+  call(
+    "apply",
+    { ...page, bindings: [{ ...a, dueDate: undefined }] },
+    [],
+    /DUE_DRIFT/,
+  );
+  db.workspace.projects[0].tasks.shift();
+  call("apply", page, [], /DUE_QUOTA/);
+  db.workspace.projects[0].tasks.push(db.event.tasks[0]);
+  const bad = structuredClone(page);
+  bad.blocks[4].text += "（12.25 截止）";
+  call("apply", bad, [], /INVALID_DUE_LABEL/);
+  call("apply", page);
+  assert.equal(Object.keys(ledger().today.blockBindings).length, 5);
+});
+test("K01 non-Focus future, stale, sibling or sixteenth never authorized", (t) => {
+  const { call, page, db } = deadline(t, [7, -4, ...Array(14).fill(0)], [2]);
+  for (const i of [0, 1, 15])
+    call(
+      "apply",
+      { ...page, bindings: [page.bindings[i]] },
+      [],
+      /NOT_IN_FOCUS/,
+    );
+  db.workspace.upcomingDue.items.splice(3, 1);
+  db.workspace.upcomingDue.total = 14;
+  call("apply", { ...page, bindings: [page.bindings[3]] }, [], /NOT_IN_FOCUS/);
+});
+test("K02 blocked paused overlap and false headings cannot pass", (t) => {
+  const { call, db, page } = deadline(t, [0], [0], [0]);
+  db.workspace.upcomingDue.items[0].blockerCount = 1;
+  call("apply", page, [], /BLOCKED_TASK/);
+  db.workspace.upcomingDue.items[0].blockerCount = 0;
+  db.workspace.projects[0].blockers = [
+    { taskId: db.event.tasks[0].id, prerequisites: [{ status: "paused" }] },
+  ];
+  call("apply", page, [], /BLOCKED_TASK/);
+  db.workspace.projects[0].blockers = [];
+  for (const blocks of [
+    [block("h", "今日推进", "heading")],
+    [page.blocks[0], block("div", "", "divider")],
+    [
+      page.blocks[0],
+      block("hh", "今日推进", "heading"),
+      block("fake", "顺手推进", "heading", "hh"),
+    ],
+  ])
+    call(
+      "apply",
+      { ...page, blocks: [...blocks, page.blocks[1]] },
+      [],
+      /INVALID_SECTION/,
+    );
+  call("apply", page);
+});
+test("K02 inspect then drift, Shanghai midnight independent of 04:00", (t) => {
+  const { call, db, page, env } = deadline(t);
+  env.SAGNEX_NOW_ISO = "2026-12-17T16:01:00Z";
+  const r = call("inspect");
+  assert.equal(r.date, day(-1));
+  assert.equal(r.brief.upcomingDue.asOfDate, D);
+  env.SAGNEX_NOW_ISO = "2026-12-17T20:00:00Z";
+  assert.equal(call("inspect").date, D);
+  const original = structuredClone(db.event.tasks[0]);
+  for (const patch of [
+    { dueDate: day(1) },
+    { title: "changed" },
+    { status: "paused" },
+    { eventId: "other" },
+    { archivedAt: D },
+    { title: "密码是hidden" },
+    { nodeKind: "head" },
+  ]) {
+    db.event.tasks[0] = { ...original, ...patch };
+    call("apply", page, [], /DUE_DRIFT|NOT_IN_FOCUS/);
+  }
+  db.event.tasks[0] = original;
+  db.event.archivedAt = D;
+  call("apply", page, [], /NOT_IN_FOCUS/);
+  delete db.event.archivedAt;
+  delete db.workspace.upcomingDue;
+  call("apply", page, [], /NOT_IN_FOCUS/);
+});
+test("K02 +1 main, +2 secondary, human labels and seed guard", (t) => {
+  const { call, page, db } = deadline(t, [1, 2]);
+  page.blocks[0].text = "今日推进";
+  call("apply", page, [], /INVALID_SECTION/);
+  page.blocks.splice(
+    2,
+    0,
+    block("b_k0_ctx", "上次进展：已核实", "text", "k0"),
+    block("secondary", "顺手推进", "heading"),
+  );
+  for (const [text, error] of [
+    ["例行事务（明天截止）", /BINDING_TITLE_MISMATCH/],
+    ["核对材料（今天截止）", /INVALID_DUE_LABEL/],
+  ]) {
+    page.blocks[1].text = text;
+    call("apply", page, [], error);
+  }
+  page.blocks[1].text = "核对材料（明天截止）";
+  db.event.tasks[1].title = db.workspace.upcomingDue.items[1].title =
+    "国自然 12.20 截止";
+  page.blocks.at(-1).text = "国自然 12.20 截止（12.20 截止）";
+  call("apply", page, [], /INVALID_DUE_LABEL/);
+  page.blocks.at(-1).text = "国自然 12.20 截止";
+  call("apply", { ...page, asOfDate: day(-1) }, [], /DUE_DRIFT/);
+  call("apply", page);
+  assert.deepEqual(call("collect").indentedNotesMapped, []);
+});
+
+test("K03 cross-day rev+1 verifies exact receipt without consulting new list", (t) => {
+  const { call, db, env, page, ledger, log } = deadline(t);
+  call("apply", { resume: true }, [], /NO_REPLACE_INTENT/);
+  db.crashAfter = true;
+  call("apply", page, [], /CLI_FAILURE/);
+  const prior = ledger().today.replaceIntent;
+  assert.equal(prior.asOfDate, D);
+  assert.equal(prior.plannedBindings[0].dueDate, D);
+  db.crashAfter = false;
+  db.workspace = {};
+  env.SAGNEX_NOW_ISO = "2026-12-18T16:00:00Z";
+  for (const field of ["blocks", "bindings", "expectedToken"])
+    call(
+      "apply",
+      { resume: true, [field]: page[field] },
+      [],
+      /REPLACE_INTENT_CONFLICT/,
+    );
+  const original = structuredClone(db.today),
+    receipts = db.receipts;
+  for (const bad of [{}, { [prior.requestId]: "different" }]) {
+    db.receipts = bad;
+    call("apply", { resume: true }, [], /CLI_FAILURE/);
+    assert.deepEqual(ledger().today.replaceIntent, prior);
+  }
+  db.receipts = receipts;
+  db.today.rev++;
+  call("apply", { resume: true }, [], /CAS_CONFLICT/);
+  db.today.rev--;
+  db.today.blocks[1].text = "edited";
+  call("apply", { resume: true }, [], /REPLAY_MISMATCH/);
+  db.today = original;
+  assert.equal(call("apply", { resume: true }).pullGen, 1);
+  assert.deepEqual(db.requests, [db.requests[0], db.requests[0]]);
+  assert.equal(db.archives, 1);
+  assert.equal(db.today.rev, 2);
+  assert.equal(log().filter((a) => a[0] === "focus").length, 1);
+});
+test("K03 expired unsent intent, private corruption and lock loss", (t) => {
+  const { call, db, env, page, ledger, get, put } = deadline(t);
+  db.crashBefore = true;
+  call("apply", page, [], /CLI_FAILURE/);
+  db.crashBefore = false;
+  const l = get("ledger.json");
+  for (const mutate of [
+    (n) => (n.baselineHash = sha16("drift")),
+    (n) =>
+      (n.replaceIntent.plannedBindings[0].sagnexTaskId =
+        bindings[1].sagnexTaskId),
+    (n) =>
+      n.replaceIntent.plannedBindings.push(n.replaceIntent.plannedBindings[0]),
+    (n) => (n.replaceIntent.blocks[0].text = "edited"),
+  ]) {
+    const copy = structuredClone(l);
+    mutate(copy.notes.today);
+    put("ledger.json", copy);
+    call("apply", { resume: true }, [], /LEDGER_CORRUPT/);
+  }
+  put("ledger.json", l);
+  env.SAGNEX_NOW_ISO = "2026-12-18T16:00:00Z";
+  db.workspace.upcomingDue.asOfDate = day(1);
+  db.workspace.upcomingDue.overdueTotal = 1;
+  call("apply", { resume: true }, [], /DUE_DRIFT/);
+  assert.equal(db.today.rev, 1);
+  env.SAGNEX_NOW_ISO = "2026-12-18T00:30:00Z";
+  db.workspace.upcomingDue.asOfDate = D;
+  db.workspace.upcomingDue.overdueTotal = 0;
+  db.stealReplace = true;
+  call("apply", { resume: true }, [], /LOCK_LOST/);
+  assert.deepEqual(ledger().today, l.notes.today);
+  assert.equal(get("bridge.lock").lockToken, "other");
+});
+test("K03 legacy intent with no date or baseline digest reauthorizes", (t) => {
+  const { call, db, get, put } = setup(t);
+  db.crashBefore = true;
+  call("apply", pull, [], /CLI_FAILURE/);
+  const l = get("ledger.json");
+  delete l.notes.today.replaceIntent.baselineDigest;
+  delete l.notes.today.replaceIntent.intentDigest;
+  put("ledger.json", l);
+  db.crashBefore = false;
+  db.taskArchived = true;
+  call("apply", { resume: true }, [], /NOT_IN_FOCUS/);
+  db.taskArchived = false;
+  assert.equal(call("apply", { resume: true }).rev, 2);
+});
+for (const cmd of ["commit-safe", "commit-catchup"])
+  test(
+    "K04 " +
+      cmd +
+      " paused check and Tab survive delisting, respect ownership and exact pending replay",
+    (t) => {
+      const { call, db, page, ledger, log } = deadline(t, [0], [], [0]);
+      call("apply", page);
+      db.today.rev++;
+      db.today.contentHash = sha16("user");
+      db.today.blocks[1].checked = true;
+      db.today.blocks.push(
+        block("tab", "确认时间", "text", "k0"),
+        block("hand", "手写"),
+      );
+      db.event.tasks[0].dueDate = day(20);
+      db.workspace = { projects: [] };
+      db.brief.workspace = db.workspace;
+      const r = call(cmd === "commit-safe" ? "collect" : "inspect");
+      const actions = (
+        r.catchup ?? [...r.checkedMapped, ...r.indentedNotesMapped]
+      ).map(comment);
+      assert.equal(actions.length, 2);
+      call(
+        cmd,
+        { actions: [{ ...actions[0], type: "inbox_task_add" }] },
+        [],
+        /FORBIDDEN_ACTION/,
+      );
+      const original = structuredClone(db.event.tasks[0]);
+      for (const patch of [{ archivedAt: D }, { eventId: "moved" }]) {
+        db.event.tasks[0] = { ...original, ...patch };
+        assert.deepEqual(
+          call(cmd, { actions }).results.map((x) => x.error),
+          ["TASK_OWNERSHIP_DRIFT", "TASK_OWNERSHIP_DRIFT"],
+        );
+      }
+      db.event.tasks[0] = original;
+      db.lose = "comment";
+      assert.equal(call(cmd, { actions }).ok, false);
+      const pending = Object.values(ledger().today.pendingIntents);
+      assert.equal(pending.length, 2);
+      db.lose = null;
+      assert.equal(call(cmd, { actions: [] }).ok, true);
+      const writes = log().filter((a) => a[0] === "comment");
+      assert.deepEqual(
+        writes,
+        [...pending, ...pending].map((x) => x.argv),
+      );
+      assert.ok(writes.every((a) => a[4] === "note" && a[1] === original.id));
+      assert.equal(ledger().today.lastSyncedRev, 2);
+      assert.equal(call("inspect").canAutoReplace, false);
+      assert.ok(!log().some((a) => a[0] === "task"));
+    },
+  );

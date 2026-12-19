@@ -3,6 +3,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import {
   check,
+  assertLock,
   isUUID,
   canonical,
   isSensitiveText,
@@ -68,7 +69,12 @@ function cli(bin, args) {
   return out;
 }
 export const sag = (...args) => cli(sagPath, args);
-export const replace = (p) => cli(slipPath, ["replace", "--input-file", p]);
+export function replace(p) {
+  assertLock();
+  const doc = cli(slipPath, ["replace", "--input-file", p]);
+  assertLock();
+  return doc;
+}
 export function inbox() {
   const r = sag("show", inboxId),
     e = r.event || r;
@@ -356,6 +362,7 @@ export function commit(l, plans, p) {
         createdAt: now(),
       });
     try {
+      assertLock();
       sag(...argv);
     } catch {
       results.push({
