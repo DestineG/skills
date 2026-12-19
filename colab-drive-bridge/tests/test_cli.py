@@ -6,6 +6,7 @@ import json
 import subprocess
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from typer.testing import CliRunner
@@ -176,6 +177,114 @@ def test_b5_fuse_content_drive_rejected_exit_8() -> None:
 # ---------------------------------------------------------------------------
 # B3: `finish` guaranteed stop & `--keep-on-fail` / `--no-stop`
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("flags", [[], ["--keep-on-fail"]])
+@pytest.mark.parametrize(
+    "args,missing",
+    [
+        (["--src", "/content/out"], "--dest"),
+        (["--dest", "run-01"], "--src"),
+        (["--pack-src", "/content/env"], "--pack-name"),
+        (["--pack-name", "env1"], "--pack-src"),
+        (["--src", "/content/out", "--dest", "run-01", "--pack-src", "/content/env"], "--pack-name"),
+        (["--pack-src", "/content/env", "--pack-name", "env1", "--dest", "run-01"], "--src"),
+        (["--src", "/content/out", "--dest", ""], "--dest"),
+        (["--pack-src", "/content/env", "--pack-name", "  "], "--pack-name"),
+    ],
+)
+def test_finish_invalid_plan_never_touches_vm(monkeypatch, args, missing, flags) -> None:
+    remote = Mock()
+    stop = Mock()
+    monkeypatch.setattr(cli, "colab_exec_bash", remote)
+    monkeypatch.setattr(cli, "colab_stop", stop)
+
+    res = runner.invoke(app, ["finish", "-s", "work", *args, *flags, "--json"])
+
+    remote.assert_not_called()
+    stop.assert_not_called()
+    assert res.exit_code == ExitCode.USAGE
+    payload = json.loads(res.stdout)
+    assert payload["ok"] is False
+    assert payload["error"]["class"] == "USAGE"
+    assert missing in payload["error"]["message"]
+
+
+@pytest.mark.parametrize("backend", ["rclone", "drive-api"])
+def test_finish_stop_only(monkeypatch, backend) -> None:
+    remote = Mock()
+    stop = Mock()
+    monkeypatch.setattr(cli, "colab_exec_bash", remote)
+    monkeypatch.setattr(cli, "colab_stop", stop)
+    monkeypatch.setenv("COLAB_BRIDGE_BACKEND", backend)
+
+    res = runner.invoke(app, ["finish", "-s", "work", "--json"])
+
+    assert res.exit_code == ExitCode.OK
+    assert json.loads(res.stdout)["data"] == {
+        "session": "work", "pushed": False, "packed": False, "stopped": True, "errors": [],
+    }
+    scripts = [call.args[1] for call in remote.call_args_list]
+    assert "stop_one" in scripts[0]
+    assert scripts[1:] == ([cli.render_cleanup_oauth_script()] if backend == "drive-api" else [])
+    stop.assert_called_once()
+
+
+@pytest.mark.parametrize("backend", ["rclone", "drive-api"])
+@pytest.mark.parametrize(
+    "failure,flags,should_stop",
+    [
+        (None, [], True),
+        (None, ["--keep-on-fail"], True),
+        (None, ["--no-stop"], False),
+        ("push", [], True),
+        ("pack", [], True),
+        ("push", ["--keep-on-fail"], False),
+        ("pack", ["--keep-on-fail"], False),
+        ("push", ["--no-stop"], False),
+        ("pack", ["--no-stop"], False),
+    ],
+)
+def test_finish_backend_and_stop_policy(monkeypatch, backend, failure, flags, should_stop) -> None:
+    calls = []
+
+    def fake_exec(session, script, **kwargs):
+        if "stop_one" in script:
+            step = "watch_stop"
+        elif script == cli.render_cleanup_oauth_script():
+            step = "cleanup"
+        else:
+            step = "pack" if "archive.tar.zst" in script else "push"
+            command = "drive_api.py put" if backend == "drive-api" else "rclone copy"
+            assert command in script
+        calls.append(step)
+        if step == failure:
+            raise CommandError(["colab", "exec"], 1, "", "503 Service Unavailable")
+        return _completed()
+
+    monkeypatch.setattr(cli, "colab_exec_bash", fake_exec)
+    monkeypatch.setattr(cli, "colab_stop", lambda *a, **kw: calls.append("stop"))
+    res = runner.invoke(
+        app,
+        [
+            "finish", "-s", "work", "--backend", backend, "--retries", "1",
+            "--src", "/content/out", "--dest", "run-01",
+            "--pack-src", "/content/env", "--pack-name", "env1", *flags, "--json",
+        ],
+    )
+
+    expected = ["watch_stop", "push", "pack"]
+    if should_stop:
+        if backend == "drive-api":
+            expected.append("cleanup")
+        expected.append("stop")
+    assert calls == expected
+    assert res.exit_code == (ExitCode.TRANSIENT if failure else ExitCode.OK)
+    payload = json.loads(res.stdout)
+    assert payload["ok"] is (failure is None)
+    assert payload["data"]["pushed"] is (failure != "push")
+    assert payload["data"]["packed"] is (failure != "pack")
+    assert payload["data"]["stopped"] is should_stop
 
 
 def test_b3_finish_stops_vm_even_when_push_fails(monkeypatch) -> None:

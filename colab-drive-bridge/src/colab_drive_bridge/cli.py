@@ -1558,8 +1558,39 @@ def jobs_resume(
 
 
 # ---------------------------------------------------------------------------
-# Safe finish: stop watchers + final sync + guaranteed colab stop (B3)
+# Safe finish: validate backups before stopping watchers or the VM
 # ---------------------------------------------------------------------------
+
+
+def _validate_finish_plan(
+    *, src: str | None, dest: str | None, pack_src: str | None, pack_name: str | None
+) -> tuple[tuple[str, str] | None, tuple[str, str] | None]:
+    """Return the requested push and pack pairs. Only omitted pairs skip a backup."""
+
+    def pair(source: str | None, target: str | None, flags: str) -> tuple[str, str] | None:
+        if source is None and target is None:
+            return None
+        if source is None or target is None or not source.strip() or not target.strip():
+            raise BridgeError(
+                f"finish requires {flags} together, both non-empty.",
+                error_class="USAGE",
+                exit_code=ExitCode.USAGE,
+            )
+        return source, target
+
+    push_plan = pair(src, dest, "--src and --dest")
+    pack_plan = pair(pack_src, pack_name, "--pack-src and --pack-name")
+    if push_plan is not None:
+        validate_vm_path(push_plan[0], label="finish --src")
+        validate_remote_path_no_traversal(push_plan[1], label="finish --dest")
+    if pack_plan is not None:
+        validate_vm_path(pack_plan[0], label="finish --pack-src")
+        validate_snapshot_name(pack_plan[1])
+    return push_plan, pack_plan
+
+
+def _should_stop_after_finish(*, no_stop: bool, keep_on_fail: bool, backup_failed: bool) -> bool:
+    return not no_stop and not (keep_on_fail and backup_failed)
 
 
 @app.command("finish")
@@ -1578,27 +1609,11 @@ def finish(
     exec_timeout: Annotated[Optional[int], typer.Option("--exec-timeout", help="Inactivity timeout (s)")] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON on stdout")] = False,
 ) -> None:
-    """Stop watchers, perform final backup with retries, and guarantee `colab stop` in finally."""
+    """Stop watchers and the VM. Optionally back up with --src/--dest and/or --pack-src/--pack-name."""
     t0 = time.monotonic()
     try:
+        push_plan, pack_plan = _validate_finish_plan(src=src, dest=dest, pack_src=pack_src, pack_name=pack_name)
         cfg = _get_config(remote=remote, root=root, exec_timeout=exec_timeout, backend=backend)
-    except BridgeError as exc:
-        if as_json:
-            emit_error("finish", exc.error_class, exc.message, exc.retryable)
-        else:
-            err_console.print(f"[red][{exc.error_class}][/red] {exc.message}")
-        raise typer.Exit(int(exc.exit_code))
-
-    # Validate guardrails up front before touching the VM.
-    try:
-        if src:
-            validate_vm_path(src, label="finish --src")
-        if dest:
-            validate_remote_path_no_traversal(dest, label="finish --dest")
-        if pack_src:
-            validate_vm_path(pack_src, label="finish --pack-src")
-        if pack_name:
-            validate_snapshot_name(pack_name)
     except BridgeError as exc:
         if as_json:
             emit_error("finish", exc.error_class, exc.message, exc.retryable)
@@ -1610,7 +1625,6 @@ def finish(
     packed = False
     stopped = False
     errors: list[str] = []
-    failed = False
     last_exc: Exception | None = None
 
     try:
@@ -1628,7 +1642,8 @@ def finish(
             errors.append(f"watch_stop: {exc}")
 
         # 2. Final push with retries and exponential backoff.
-        if src and dest:
+        if push_plan is not None:
+            src, dest = push_plan
             target = cfg.resolve_remote(dest, default_subdir="outputs")
             push_script = render_transfer_script(
                 op="copy",
@@ -1660,11 +1675,10 @@ def finish(
                     errors.append(f"push attempt {attempt}/{max_attempts}: {exc}")
                     if attempt < max_attempts:
                         time.sleep(min(30, 2 ** (attempt - 1)))
-            if not pushed:
-                failed = True
 
         # 3. Optional final pack.
-        if pack_src and pack_name:
+        if pack_plan is not None:
+            pack_src, pack_name = pack_plan
             try:
                 snap_dir = cfg.snapshot_dir(pack_name)
                 created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1688,11 +1702,10 @@ def finish(
                     console.print(f"[green]Final pack complete:[/green] {pack_src} -> {snap_dir}")
             except Exception as exc:
                 last_exc = exc
-                failed = True
                 errors.append(f"pack: {exc}")
     finally:
-        should_stop = (not no_stop) and (not (failed and keep_on_fail))
-        if should_stop:
+        failed = (push_plan is not None and not pushed) or (pack_plan is not None and not packed)
+        if _should_stop_after_finish(no_stop=no_stop, keep_on_fail=keep_on_fail, backup_failed=failed):
             if cfg.backend == "drive-api":
                 try:
                     colab_exec_bash(
@@ -1743,8 +1756,8 @@ def finish(
     if as_json:
         emit_ok("finish", result_data, time.monotonic() - t0)
     else:
-        stop_note = "and stopped" if stopped else "(VM left running per --no-stop)"
-        console.print(f"[green]Colab session '{session}' safely backed up {stop_note}.[/green]")
+        stop_note = "stopped" if stopped else "left running per --no-stop"
+        console.print(f"[green]Colab session '{session}' {stop_note}.[/green]")
 
 
 @app.command("vm-info")

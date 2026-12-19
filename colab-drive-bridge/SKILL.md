@@ -1,7 +1,7 @@
 ---
 name: colab-drive-bridge
 description: >-
-  Universal automated bridge between Google Colab VMs and Google Drive via rclone and colab-cli.
+  Transfer data between Google Colab VMs and Google Drive using colab-cli with rclone or the Drive API.
   Use when the user asks to back up, restore, sync, pack, or transfer ANY files, directories,
   Python environments, datasets, model weights, checkpoints, or outputs between Colab and Google Drive,
   or to inspect Google Drive storage usage and snapshots.
@@ -44,15 +44,24 @@ Every subcommand supports `--json`: stdout emits **only** one JSON object (`{"ok
 | `8` | `GUARDRAIL` | Blocked by safety guardrail |
 | `10` | `WAIT_TIMEOUT` | `jobs wait` timed out |
 
-## Mental Model (Choose the Right Transfer Mode)
+## Choose a VM backend
+
+Use one backend from `bootstrap` through `finish`. Local `drive` commands always use rclone.
+
+- **`rclone`** is the standalone CLI default. Bootstrap uploads `rclone.conf` for rclone on the VM. A custom OAuth client is optional.
+- **`drive-api`** is the `colab-ml-runner` default. Bootstrap uploads a Python Drive v3 client and the selected remote's OAuth credentials. Its local `rclone.conf` section must include `client_id`, `client_secret`, and a `token` with `refresh_token`. See [OAuth setup](#google-drive-oauth-client).
+
+Pass `--backend drive-api` before each subcommand or set `COLAB_BRIDGE_BACKEND=drive-api` once in PowerShell with `$env:COLAB_BRIDGE_BACKEND = "drive-api"`.
+
+## Choose a transfer mode
 
 | Use Case | Command | Why |
 | :--- | :--- | :--- |
-| Large files (model weights, `.safetensors`, `.zip`, checkpoints, logs, incremental outputs) | `push` / `pull` | Direct `rclone copy/sync` over Google internal network (`--drive-chunk-size=128M`, `--checkers=16`, `--retries=5`, `--multi-thread-streams=4`). `pull --background --tag <T>` supports async prefetch. |
-| Many small files (`.venv`, `conda`, `node_modules`, git repos, image datasets, SQLite dirs) | `pack` / `unpack` | Atomic `.tar.zst` upload (`.partial` → `moveto`) + `meta.json` (`sha256`, `bytes`, `python_version`). `unpack` downloads to staging, verifies `sha256` (exit `7` on mismatch), and atomically moves into place. |
-| Long training runs (anti-disconnect protection) | `watch start/stop/pause/resume/status/list` | Process-group (`setsid`) periodic `rclone copy` loop excluding `*.tmp`, `*.partial`, `*.lock`. `pause`/`resume` sends `SIGSTOP`/`SIGCONT` for quiet latency benchmarks. |
+| Large files and incremental outputs | `push` / `pull` | Copy files directly. Use `pull --background --tag <T>` for async prefetch. |
+| Many small files or environments | `pack` / `unpack` | Save a `.tar.zst` archive with `meta.json`. By default, restore verifies SHA-256 before moving files into place. |
+| Long training runs | `watch start/stop/pause/resume/status/list` | Periodically copy checkpoints, excluding `*.tmp`, `*.partial`, and `*.lock`. Pause during benchmarks. |
 | Background IO jobs | `jobs list/status/wait/stop/pause/resume` | Manage `pull --background` and watchers uniformly. |
-| Safe session teardown | `finish` | Stops watchers (entire process group), retries final push/pack, and guarantees `colab stop` inside `finally` (unless `--keep-on-fail` or `--no-stop`). |
+| Session teardown | `finish` | Stop watchers, optionally push with retries and/or pack once, then stop the VM. |
 | Local Drive inspection & transfer (no VM needed) | `drive about/ls/size/snapshots/rm/dedupe/upload/download/get/cat/exists` | Runs local `rclone` directly against Google Drive. |
 
 ## Drive Path Conventions
@@ -61,7 +70,7 @@ Default remote is `gdrive:` and default hub folder is `colab_hub/`:
 - `colab_hub/snapshots/<name>/` — Atomic `.tar.zst` archives (`archive.tar.zst`, `meta.json`, optional `requirements.txt`).
 - `colab_hub/files/...` — Direct `push` / `pull` files, models, datasets, workspaces.
 - `colab_hub/outputs/...` — Training outputs, checkpoints, logs.
-- Prefixing a path with `/` (e.g. `/MyFolder`) targets Drive root directly; passing `remote:path` targets any explicit rclone remote.
+- Prefix a path with `/` (e.g. `/MyFolder`) to target Drive root. With rclone, `remote:path` selects an explicit remote.
 
 ## Standard Workflows
 
@@ -76,12 +85,12 @@ uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridg
 uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge drive dedupe outputs/run-01 --mode newest
 ```
 
-### 2. Bootstrap a Colab Session (Uploads `rclone.conf` via `colab upload`)
+### 2. Bootstrap a Colab Session
 ```powershell
 colab new -s work --gpu L4
 uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge bootstrap -s work
 
-# Hot-reload rclone.conf only (skip apt/rclone install):
+# Refresh credentials without reinstalling tools
 uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge bootstrap -s work --conf-only
 ```
 
@@ -112,6 +121,11 @@ uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridg
 ```
 
 ### 5. Periodic Auto-Backup + Quiet Pause + Safe Stop
+
+`finish -s work` alone stops watchers and the VM without a backup. For a final push, supply `--src` and `--dest` together. For a snapshot, supply `--pack-src` and `--pack-name` together. You can use both pairs. Incomplete pairs exit 2 before any VM action.
+
+By default, backup failure still stops the VM. Use `--keep-on-fail` to keep it running after a failed backup, or `--no-stop` to leave shutdown to an orchestrator.
+
 ```powershell
 # Start background checkpoint sync every 3 minutes
 uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge watch start -s work /content/output run-01 --interval 180
@@ -120,8 +134,8 @@ uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridg
 uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge watch pause -s work --tag default
 uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge watch resume -s work --tag default
 
-# Final sync + guaranteed colab stop (pass --keep-on-fail to keep VM if backup fails, or --no-stop for external orchestrators)
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge finish -s work --src /content/output --dest run-01 --json
+# Stop the VM only after the final push succeeds
+uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge finish -s work --src /content/output --dest run-01 --keep-on-fail --json
 ```
 
 ## Rules & Safety Guardrails (Exit Code 8)
@@ -129,11 +143,12 @@ uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridg
 - Any VM path targeting `/content/drive` (FUSE mount) or containing `..` traversal is rejected with exit code `8` (`GUARDRAIL`). Always operate on Colab local SSD (`/content/...`).
 - `drive rm` rejects empty paths, `/`, `<remote>:`, hub root (`colab_hub`), and `..` paths with exit code `8`.
 - `push --sync` and `pull --sync` require `--yes`, otherwise rejected with exit code `8`.
-- `bootstrap` uploads `rclone.conf` via `colab upload` (never embedding `refresh_token` into `colab exec` history) and warns on stderr if no custom `client_id` is configured. *(Note: `colab upload` uses the Jupyter Contents API which strips leading `/` relative to the Jupyter root directory.)*
+- `bootstrap` uses `colab upload` to keep credentials out of `colab exec` history. With `drive-api`, `finish` attempts to remove VM OAuth files immediately before stopping the VM.
 - Always call `finish` (or `colab stop -s <name>`) once backup is confirmed so idle VMs do not burn compute units.
 
-## Performance Tip: Dedicated Google Drive `client_id`
-If `bootstrap` warns that your remote has no custom `client_id`, it is sharing rclone's global public API quota pool (slow metadata calls, timeouts, throttled transfers). Configure a free personal Desktop App `client_id` once:
+## Google Drive OAuth client
+
+`drive-api` requires a dedicated client. With `rclone`, a dedicated client avoids sharing rclone's public API quota.
 1. Open [Google Cloud Console](https://console.cloud.google.com/), enable **Google Drive API** (`apis/library/drive.googleapis.com`).
 2. Under **Google Auth Platform → Audience**, choose **External** and click **PUBLISH APP** (switch Publishing status from `Testing` to `In production` — no Google verification submission is needed for personal use; this prevents Google's forced **7-day test refresh token expiry**).
 3. Under **Clients → Create Client**, pick **Desktop app** and copy `Client ID` + `Client Secret`.
