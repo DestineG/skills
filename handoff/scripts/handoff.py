@@ -5,15 +5,24 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import errno
 import json
 import os
 import re
 import sys
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Iterator
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 DEFAULT_STALE_DAYS = 14
 SOFT_BUDGET_UNITS = 450
+LOCK_TIMEOUT = 10.0
 CONFIG_PATH = Path.home() / ".handoff-config.json"
 
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
@@ -211,6 +220,35 @@ def render_document(meta: dict[str, str], body: str) -> str:
     return "\n".join(lines)
 
 
+def _try_lock(lock: BinaryIO) -> bool:
+    try:
+        if os.name == "nt":
+            # Lock byte zero, even on an empty file. Append mode starts at EOF.
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            raise
+        return False
+    return True
+
+
+@contextmanager
+def store_lock(base_dir: Path) -> Iterator[None]:
+    base_dir.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + LOCK_TIMEOUT
+    # Closing releases the OS lock. Keep the file so waiters all lock the same inode.
+    with (base_dir / ".handoff.lock").open("a+b") as lock:
+        while not _try_lock(lock):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"timed out waiting for handoff store lock in {base_dir}")
+            time.sleep(min(0.05, remaining))
+        yield
+
+
 def atomic_write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}"
@@ -276,10 +314,10 @@ def load_active_entries(base_dir: Path, stale_days: int) -> list[dict[str, Any]]
     for path in sorted(active_dir.glob("*.md")):
         try:
             raw = path.read_text(encoding="utf-8", errors="replace")
+            mtime_date = dt.date.fromtimestamp(path.stat().st_mtime)
         except OSError:
             continue
         meta, body = parse_frontmatter(raw)
-        mtime_date = dt.date.fromtimestamp(path.stat().st_mtime)
         updated_str = meta.get("updated") or mtime_date.isoformat()
         updated_date = parse_date_safe(updated_str, mtime_date)
         age_days = max(0, (today - updated_date).days)
@@ -323,6 +361,12 @@ def escape_md_cell(value: str) -> str:
 
 
 def rebuild_index(base_dir: Path, stale_days: int) -> tuple[int, int]:
+    with store_lock(base_dir):
+        (base_dir / "active").mkdir(exist_ok=True)
+        return _rebuild_index_locked(base_dir, stale_days)
+
+
+def _rebuild_index_locked(base_dir: Path, stale_days: int) -> tuple[int, int]:
     entries = load_active_entries(base_dir, stale_days)
     archived_count = count_archived_files(base_dir)
     lines = [
@@ -380,24 +424,31 @@ def cmd_save(args: argparse.Namespace, base_dir: Path, stale_days: int) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    raw_stdin = sys.stdin.read()
-    body = normalize_text(raw_stdin).strip("\n")
+    raw_stdin = normalize_text(sys.stdin.read())
+    body = raw_stdin.strip("\n")
     if not body.strip():
         print("Error: empty handoff body on stdin.", file=sys.stderr)
         return 1
 
     allowed = parse_allowed_patterns(args.allow_secret_pattern)
-    meta_check_text = "\n".join(
-        val
-        for val in (args.summary, args.project, args.head or "", args.source or "")
-        if val
-    )
-    hits = scan_secrets(meta_check_text + "\n" + body, allowed)
+    sources = {
+        "stdin": raw_stdin,
+        "--summary": args.summary,
+        "--project": args.project,
+        "--head": args.head,
+        "--source": args.source,
+    }
+    hits = [
+        (kind, source, line_no, masked)
+        for source, value in sources.items()
+        if value
+        for kind, line_no, masked in scan_secrets(normalize_text(value), allowed)
+    ]
     if hits:
-        triggered_kinds = sorted({kind for kind, _, _ in hits})
+        triggered_kinds = sorted({kind for kind, *_ in hits})
         print("Error: suspected secret(s) detected; refusing to write handoff.", file=sys.stderr)
-        for kind, line_no, masked in hits:
-            print(f"  - kind={kind} (line ~{line_no}, match={masked})", file=sys.stderr)
+        for kind, source, line_no, masked in hits:
+            print(f"  - kind={kind} ({source} line {line_no}, match={masked})", file=sys.stderr)
         flags = " ".join(f"--allow-secret-pattern {k}" for k in triggered_kinds)
         print(
             f"Replace with env var reference or <REDACTED:<kind>>, or re-run with {flags} if confirmed false positive.",
@@ -418,8 +469,9 @@ def cmd_save(args: argparse.Namespace, base_dir: Path, stale_days: int) -> int:
     meta["summary"] = args.summary.strip()
 
     target = base_dir / "active" / f"{slug}.md"
-    atomic_write(target, render_document(meta, body))
-    active_count, archived_count = rebuild_index(base_dir, stale_days)
+    with store_lock(base_dir):
+        atomic_write(target, render_document(meta, body))
+        active_count, archived_count = _rebuild_index_locked(base_dir, stale_days)
 
     total_units, core_units, appendix_units = count_units(body)
     if core_units > SOFT_BUDGET_UNITS:
@@ -479,12 +531,35 @@ def cmd_list(args: argparse.Namespace, base_dir: Path, stale_days: int) -> int:
     return 0
 
 
+def archive_versions(
+    directory: Path, slug: str, *, recursive: bool
+) -> Iterator[tuple[Path, int]]:
+    glob = directory.rglob if recursive else directory.glob
+    for path in glob(f"{slug}*.md"):
+        suffix = path.stem[len(slug):]
+        if not suffix:
+            yield path, 1
+        elif re.fullmatch(r"--[1-9][0-9]*", suffix) and suffix != "--1":
+            yield path, int(suffix[2:])
+
+
 def find_archived_slug(base_dir: Path, slug: str) -> Path | None:
     archive_dir = base_dir / "archive"
     if not archive_dir.is_dir():
         return None
-    matches = sorted(archive_dir.rglob(f"{slug}.md"), reverse=True)
-    return matches[0] if matches else None
+    # YYYY-MM sorts chronologically. Within a month, --10 follows --9.
+    matches = archive_versions(archive_dir, slug, recursive=True)
+    for path, version in sorted(matches, key=lambda item: (item[0].parent, item[1]), reverse=True):
+        if not path.is_file():
+            continue
+        if version > 1:
+            # A numeric suffix can also be part of an independent task's slug.
+            # Old files without frontmatter still use the filename convention.
+            meta, _ = parse_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
+            if os.path.normcase(meta.get("id", "")) == os.path.normcase(path.stem):
+                continue
+        return path
+    return None
 
 
 def cmd_show(args: argparse.Namespace, base_dir: Path, _stale_days: int) -> int:
@@ -515,15 +590,14 @@ def cmd_show(args: argparse.Namespace, base_dir: Path, _stale_days: int) -> int:
 
 
 def unique_archive_dest(month_dir: Path, slug: str) -> Path:
-    candidate = month_dir / f"{slug}.md"
-    if not candidate.exists():
-        return candidate
-    index = 2
-    while True:
-        candidate = month_dir / f"{slug}--{index}.md"
-        if not candidate.exists():
-            return candidate
-        index += 1
+    versions = archive_versions(month_dir, slug, recursive=False)
+    last = max((version for _, version in versions), default=0)
+    suffix = f"--{last + 1}" if last else ""
+    dest = month_dir / f"{slug}{suffix}.md"
+    # glob may suppress directory scan errors. Never replace an existing snapshot.
+    if dest.exists():
+        raise FileExistsError(f"archive destination already exists: {dest}")
+    return dest
 
 
 def cmd_archive(args: argparse.Namespace, base_dir: Path, stale_days: int) -> int:
@@ -533,13 +607,20 @@ def cmd_archive(args: argparse.Namespace, base_dir: Path, stale_days: int) -> in
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
+    with store_lock(base_dir):
+        return _archive_locked(args, base_dir, stale_days, slug)
+
+
+def _archive_locked(args: argparse.Namespace, base_dir: Path, stale_days: int, slug: str) -> int:
     src = base_dir / "active" / f"{slug}.md"
-    if not src.is_file():
+    try:
+        original = src.stat()
+        raw = src.read_bytes()
+    except FileNotFoundError:
         print(f"Error: active handoff '{slug}' not found at {src}.", file=sys.stderr)
         return 1
 
-    raw = src.read_text(encoding="utf-8", errors="replace")
-    meta, body = parse_frontmatter(raw)
+    meta, body = parse_frontmatter(raw.decode("utf-8"))
     today = dt.date.today()
     meta["id"] = meta.get("id") or slug
     meta["status"] = "done"
@@ -550,10 +631,26 @@ def cmd_archive(args: argparse.Namespace, base_dir: Path, stale_days: int) -> in
     month_dir = base_dir / "archive" / today.strftime("%Y-%m")
     dest = unique_archive_dest(month_dir, slug)
     atomic_write(dest, render_document(meta, body))
-    src.unlink()
 
-    active_count, archived_count = rebuild_index(base_dir, stale_days)
+    # Editors and older clients may not honor our lock. Keep both versions on conflict.
+    try:
+        current_bytes = src.read_bytes()
+        current = src.stat()
+        unchanged = (
+            os.path.samestat(original, current)
+            and original.st_mtime_ns == current.st_mtime_ns
+            and raw == current_bytes
+        )
+    except FileNotFoundError:
+        unchanged = False
+    if unchanged:
+        src.unlink()
+
+    active_count, archived_count = _rebuild_index_locked(base_dir, stale_days)
     rel_dest = dest.relative_to(base_dir).as_posix()
+    if not unchanged:
+        print(f"Error: {src} changed during archive. Kept snapshot at {rel_dest}.", file=sys.stderr)
+        return 1
     print(
         f"Archived active/{slug}.md -> {rel_dest} "
         f"(INDEX.md updated: active={active_count}, archived={archived_count})"
@@ -562,7 +659,6 @@ def cmd_archive(args: argparse.Namespace, base_dir: Path, stale_days: int) -> in
 
 
 def cmd_reindex(_args: argparse.Namespace, base_dir: Path, stale_days: int) -> int:
-    (base_dir / "active").mkdir(parents=True, exist_ok=True)
     active_count, archived_count = rebuild_index(base_dir, stale_days)
     print(f"Rebuilt INDEX.md (active={active_count}, archived={archived_count})")
     return 0
@@ -690,7 +786,11 @@ def main(argv: list[str] | None = None) -> int:
     base_dir = resolve_handoff_dir(cli_dir, config)
     cli_stale = getattr(args, "stale_days", None)
     stale_days = resolve_stale_days(cli_stale, config)
-    return int(args.func(args, base_dir, stale_days))
+    try:
+        return int(args.func(args, base_dir, stale_days))
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

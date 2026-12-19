@@ -34,6 +34,9 @@ description: >-
 | `HP archive <slug> [--note "一行结果"]` | 结案归档 |
 | `HP reindex [--stale-days 14]` | 重建 INDEX |
 
+- `show` 优先读取 active。没有时取最近归档月份中编号最大的版本，同月依次为 `<slug>.md`、`<slug>--2.md`、`<slug>--3.md` 等。可用 `HP show <slug>--2` 指定版本。
+- `save`、`archive`、`reindex` 共用存档根目录的 `.handoff.lock`，等待超过 10 秒会报错。归档时若检测到外部修改，脚本会保留归档副本和当前文件并报错，请先核对两份内容。
+
 ---
 
 ## save：总结当前会话
