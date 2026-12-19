@@ -25,7 +25,7 @@ function configureProxy(env, http)
   if (!proxy) return;
   if (typeof http.setGlobalProxyFromEnv !== "function")
   {
-    throw new Error("Proxy detected. Use Node.js 24.22+ for built-in proxy support.");
+    throw new Error("Proxy detected. Use Node.js 24.14+ or a runtime with http.setGlobalProxyFromEnv for built-in proxy support.");
   }
   try
   {

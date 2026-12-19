@@ -34,7 +34,7 @@ node scripts/drawio-utils.mjs validate login-flow.drawio
 
 - `find` prints the Desktop executable. Set `DRAWIO_PATH` for a custom install. See [platform discovery and troubleshooting](references/platforms.md) for Windows, WSL, macOS and Linux.
 - `repair` updates the file in place only after the repaired model passes the local checks. Use `validate` alone for a read-only check of an existing file. Fix reported errors before layout, export or URL generation.
-- For a named icon, look up its exact style with `node scripts/find-shapes.js "aws4 lambda" "github"` (network required). On Node 24.22, lookup honors `HTTPS_PROXY`, falls back to `HTTP_PROXY` and respects `NO_PROXY`. Use labeled generic shapes if lookup is unavailable. Avoid guessing library names.
+- For a named icon, look up its exact style with `node scripts/find-shapes.js "aws4 lambda" "github"` (network required). On Node.js 24.14+ or another runtime with `http.setGlobalProxyFromEnv`, lookup honors `HTTPS_PROXY`, falls back to `HTTP_PROXY` and respects `NO_PROXY`. Use labeled generic shapes if lookup is unavailable. Avoid guessing library names.
 
 ## Convert and export
 

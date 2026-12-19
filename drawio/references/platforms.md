@@ -7,9 +7,11 @@ Run `node scripts/drawio-utils.mjs find` first. Success prints one executable pa
 [drawio.ps1](../scripts/drawio.ps1) checks `DRAWIO_PATH`, `draw.io.exe` on PATH, Program Files and per-user Programs, the current user and machine uninstall entries (including WOW6432Node), then Program Files on other fixed drives. Use `.\scripts\drawio.ps1 -Find` for the direct PowerShell lookup. A missing PATH entry is common. For a custom install, set the exact executable in the current session.
 
 ```powershell
-$env:DRAWIO_PATH = 'D:\Program Files\draw.io\draw.io.exe'
+$env:DRAWIO_PATH = '<path-to-draw.io.exe>'
 .\scripts\drawio.ps1 -Arguments @('-x','-f','svg','-e','-b','10','-o','Team map.drawio.svg','Team map.drawio')
 ```
+
+If PowerShell is unavailable or the launcher fails to find Desktop, the Node `find` command checks PATH, Program Files and the current user's local Programs folder directly.
 
 The launcher uses `Start-Process -Wait -NoNewWindow -PassThru`, quotes each argument and checks the exit code. Pass raw paths as individual array items, including paths with spaces. The GUI executable can return control early if invoked directly. Check the resulting file before opening it.
 
@@ -21,7 +23,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -Command ".\scripts\draw
 
 ## WSL, Linux and macOS
 
-- **WSL** is detected by Microsoft or WSL in the kernel release. The helper converts the script path using `wslpath`, runs the Windows discovery script via `powershell.exe` and translates the result back. If interop fails it checks Linux PATH and common install paths. For Windows Desktop run the launcher in Windows PowerShell with Windows paths. Convert a path with `wslpath -w "/mnt/c/Project/Team map.drawio"`. Keep the script and diagram on a Windows-accessible drive. Use a Windows-format `DRAWIO_PATH` inside PowerShell.
+- **WSL** is detected by Microsoft or WSL in the kernel release. The helper converts the script path using `wslpath`, runs the Windows discovery script via `powershell.exe` and translates the result back. If discovery fails, it checks Linux PATH, then Program Files and per-user Programs on mounted drives under `/mnt` in drive-letter order, then the Linux defaults. For Windows Desktop run the launcher in Windows PowerShell with Windows paths. Convert a path with `wslpath -w "/mnt/<drive>/<project>/Team map.drawio"`. Keep the script and diagram on a Windows-accessible drive. Use a Windows-format `DRAWIO_PATH` inside PowerShell.
 - **Native Linux** uses `drawio` or `draw.io` on PATH, then the Snap and `/opt/drawio` defaults. Use `xdg-open "Team map.drawio"` to open an associated file or pass the entire quoted URL to `xdg-open`.
 - **macOS** tries PATH, system and user Applications, then Spotlight. Use the binary inside `draw.io.app/Contents/MacOS` so Electron can resolve its helpers. Open files or quoted links with `open`.
 

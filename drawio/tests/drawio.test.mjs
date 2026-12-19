@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { repairXml, validateXml } from '../scripts/drawio-xml.mjs';
-import { diagramUrl, shortcut } from '../scripts/drawio-utils.mjs';
+import { diagramUrl, findCli, shortcut } from '../scripts/drawio-utils.mjs';
 import shapes from '../scripts/find-shapes.js';
 
 const scripts = fileURLToPath(new URL('../scripts/', import.meta.url));
@@ -90,8 +91,51 @@ test('CLI reports help, usage errors and an explicit executable path without dis
   assert.equal(result.stdout.trim(), process.execPath);
 });
 
+test('Windows falls back to PATH and standard installs when PowerShell cannot start', () => {
+  const commands = [];
+  const options = {
+    platform: 'win32',
+    env: { PATH: 'X:\\empty;"X:\\test tools"', ProgramFiles: 'X:\\apps', LOCALAPPDATA: 'X:\\local' },
+    execFile(command) {
+      commands.push(command);
+      throw new Error('ENOENT');
+    }
+  };
+  const discover = (...files) => findCli({ ...options, isExecutable: file => files.includes(file) });
+  const onPath = 'X:\\test tools\\draw.io.exe';
+  const system = 'X:\\apps\\draw.io\\draw.io.exe';
+  const user = 'X:\\local\\Programs\\draw.io\\draw.io.exe';
+  assert.equal(discover(onPath, system), onPath);
+  assert.deepEqual(commands, ['powershell.exe']);
+  assert.equal(discover(system), system);
+  assert.equal(discover(user), user);
+  assert.equal(discover(), null);
+});
+
+test('WSL scans mounted drives in order and skips unreadable user folders', () => {
+  const entries = names => names.map(name => ({ name, isDirectory: () => true }));
+  const visited = [];
+  const options = {
+    platform: 'linux', wsl: true, env: {},
+    execFile: () => { throw new Error('interop unavailable'); },
+    readDir(root) {
+      visited.push(root);
+      if (root === '/mnt') return entries(['z', 'd', 'backup', 'c']);
+      if (root === '/mnt/d/Users') return entries(['Test User']);
+      throw new Error('EACCES');
+    }
+  };
+  const system = '/mnt/d/Program Files/draw.io/draw.io.exe';
+  const user = '/mnt/d/Users/Test User/AppData/Local/Programs/draw.io/draw.io.exe';
+  assert.equal(findCli({ ...options, isExecutable: file => file === system }), system);
+  assert.deepEqual(visited, ['/mnt', '/mnt/c/Users']);
+  assert.equal(findCli({ ...options, isExecutable: file => file === user }), user);
+  const snap = '/snap/bin/drawio';
+  assert.equal(findCli({ ...options, isExecutable: file => file === snap }), snap);
+});
+
 test('CLI handles spaces, validates before writing and protects existing shortcuts', t => {
-  const dir = mkdtempSync(fileURLToPath(new URL('./test files-', import.meta.url)));
+  const dir = mkdtempSync(join(tmpdir(), 'drawio test files-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const input = join(dir, '流程图 1.drawio');
   const output = join(dir, 'diagram 1.url');
@@ -119,7 +163,9 @@ test('shape lookup prefers HTTPS proxy, supports HTTP fallback and reports unsup
   assert.deepEqual(http.env, { HTTPS_PROXY: 'https://one', NO_PROXY: 'local' });
   shapes.configureProxy({ http_proxy: 'http://two' }, http);
   assert.equal(http.env.HTTPS_PROXY, 'http://two');
-  assert.throws(() => shapes.configureProxy({ HTTPS_PROXY: 'https://one' }, {}), /proxy support/);
+  assert.throws(() => shapes.configureProxy({ HTTPS_PROXY: 'https://one' }, {}), {
+    message: 'Proxy detected. Use Node.js 24.14+ or a runtime with http.setGlobalProxyFromEnv for built-in proxy support.'
+  });
 });
 
 test('shape lookup reports HTTP failures without a network request or stack trace', () => {
