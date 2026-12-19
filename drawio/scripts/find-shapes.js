@@ -19,6 +19,38 @@ var ICON_STYLE_PREFIX = "shape=image;html=1;verticalAlign=top;" +
 
 var LIMIT = 6;
 
+function configureProxy(env, http)
+{
+  var proxy = env.https_proxy || env.HTTPS_PROXY || env.http_proxy || env.HTTP_PROXY;
+  if (!proxy) return;
+  if (typeof http.setGlobalProxyFromEnv !== "function")
+  {
+    throw new Error("Proxy detected. Use Node.js 24.22+ for built-in proxy support.");
+  }
+  try
+  {
+    http.setGlobalProxyFromEnv({ HTTPS_PROXY: proxy, NO_PROXY: env.no_proxy || env.NO_PROXY });
+  }
+  catch
+  {
+    throw new Error("Invalid proxy configuration. Check HTTPS_PROXY and HTTP_PROXY.");
+  }
+}
+
+async function loadJson(url, timeout)
+{
+  var response = await fetch(url, { signal: AbortSignal.timeout(timeout) });
+  if (!response.ok) throw new Error("HTTP " + response.status);
+  return response.json();
+}
+
+function networkError(service, error)
+{
+  var reason = error.cause && error.cause.code || error.message;
+  console.error("Could not load " + service + " (" + reason +
+    "). Check connectivity and HTTPS_PROXY, HTTP_PROXY or NO_PROXY.");
+}
+
 // Library images such as image=img/lib/azure2/... resolve only inside the draw.io
 // editor (an SVG export points them at the local app), so make them absolute, as
 // toAbsoluteImageUrl in shared/shape-search.js does for the MCP servers.
@@ -39,9 +71,7 @@ async function searchIcons(query)
 {
   try
   {
-    var res = await fetch(ICON_SEARCH_URL + encodeURIComponent(query),
-      { signal: AbortSignal.timeout(10000) });
-    var data = await res.json();
+    var data = await loadJson(ICON_SEARCH_URL + encodeURIComponent(query), 10000);
 
     return data.images.filter(function(img)
     {
@@ -53,7 +83,8 @@ async function searchIcons(query)
   }
   catch (e)
   {
-    return [];
+    networkError("icons from icons.diagrams.net", e);
+    return null;
   }
 }
 
@@ -73,16 +104,17 @@ async function main()
     process.exit(1);
   }
 
+  configureProxy(process.env, require("node:http"));
   var index;
 
   try
   {
-    var res = await fetch(INDEX_URL, { signal: AbortSignal.timeout(30000) });
-    index = await res.json();
+    index = await loadJson(INDEX_URL, 30000);
+    if (!Array.isArray(index)) throw new Error("Unexpected index format");
   }
   catch (e)
   {
-    console.error("Could not load the shape index from " + INDEX_URL + ": " + e.message);
+    networkError("the shape index from " + INDEX_URL, e);
     process.exit(1);
   }
 
@@ -104,11 +136,29 @@ async function main()
 
     if (lines.length < LIMIT)
     {
-      lines = lines.concat(await searchIcons(queries[i]));
+      var icons = await searchIcons(queries[i]);
+      if (icons === null && !lines.length)
+      {
+        console.log("# " + queries[i] + "\n(icon search unavailable)");
+        process.exitCode = 1;
+        continue;
+      }
+      lines = lines.concat(icons || []);
     }
 
     console.log("# " + queries[i] + "\n" + (lines.length > 0 ? lines.join("\n") : "(no match)"));
   }
 }
 
-main();
+if (require.main === module)
+{
+  main().catch(function(error)
+  {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}
+else
+{
+  module.exports = { configureProxy: configureProxy };
+}
