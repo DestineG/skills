@@ -150,7 +150,14 @@ def run_remote_service(
     reveal_key: bool = False,
 ) -> int:
     """Manage the remote (or local) Strata service via SSH."""
-    ssh_cfg = profile.get("ssh")
+    ssh_cfg = profile.get("ssh") or {}
+    if os.name == "nt" and not ssh_cfg.get("host"):
+        raise RuntimeError(
+            "Local --service commands are unsupported on Windows. "
+            "Set ssh.host in the active profile to a Linux SSH target "
+            "or run --service directly on a Linux host."
+        )
+
     svc = profile.get("service") or {}
     strata_bin = str(svc.get("strata_bin") or "strata")
     quoted_bin = shlex.quote(strata_bin)
@@ -217,7 +224,7 @@ def run_remote_service(
         raise RuntimeError(f"Unsupported service action: {action}")
 
     capture_key = action == "key" and not reveal_key
-    if ssh_cfg and ssh_cfg.get("host"):
+    if ssh_cfg.get("host"):
         base_cmd = ["ssh", "-o", "ConnectTimeout=15"]
         cmd, env, askpass_path = _build_ssh_auth(ssh_cfg, base_cmd)
         cmd.append(remote_cmd)
@@ -446,7 +453,8 @@ def collect_files(
     chunks: list[str] = []
     index_lines: list[str] = []
     included: list[str] = []
-    total = 0
+    index_header = "=== FILE INDEX ===\n"
+    total = len(index_header) + 1  # Blank line between the index and the first file.
     inc = includes or []
     exc = excludes or []
 
@@ -469,22 +477,23 @@ def collect_files(
         body = format_with_line_numbers(text) if line_numbers else text
         line_count = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
         header = f"=== FILE: {fp} ({line_count} lines) ===\n"
+        index_line = f"- {fp} ({line_count} lines)\n"
         suffix = "\n...[TRUNCATED_FILE_SIZE]...\n\n" if truncated_by_size else "\n\n"
+        available = max_chars - total - len(header)
+        truncated = len(index_line) + len(body) + len(suffix) > available
+        if truncated:
+            index_line = f"- {fp} ({line_count} lines, truncated)\n"
+            suffix = "\n...[TRUNCATED_BUDGET]...\n\n"
+            remaining = available - len(index_line) - len(suffix)
+            if remaining <= 0:
+                return
+            body = body[:remaining]
+
         block = header + body + suffix
-
-        if total + len(block) > max_chars:
-            remaining = max(0, max_chars - total - len(header) - 64)
-            if remaining > 0:
-                chunks.append(header + body[:remaining] + "\n...[TRUNCATED_BUDGET]...\n\n")
-                included.append(f"{fp} (truncated)")
-                index_lines.append(f"- {fp} ({line_count} lines, truncated)")
-                total = max_chars
-            return
-
         chunks.append(block)
-        included.append(str(fp))
-        index_lines.append(f"- {fp} ({line_count} lines)")
-        total += len(block)
+        included.append(f"{fp} (truncated)" if truncated else str(fp))
+        index_lines.append(index_line)
+        total += len(index_line) + len(block)
 
     for raw in paths:
         p = Path(raw)
@@ -503,14 +512,13 @@ def collect_files(
     if not chunks:
         return "", []
 
-    index_block = "=== FILE INDEX ===\n" + "\n".join(index_lines) + "\n\n"
-    combined = index_block + "".join(chunks)
-    if len(combined) > max_chars:
-        combined = combined[: max(0, max_chars - 32)] + "\n...[TRUNCATED_BUDGET]...\n"
-    return combined, included
+    index_block = index_header + "".join(index_lines) + "\n"
+    return index_block + "".join(chunks), included
 
 
 def main() -> int:
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     if hasattr(sys.stderr, "reconfigure"):
@@ -620,12 +628,17 @@ def main() -> int:
                 context_parts.append(file_blob)
                 budget_remaining = max(0, budget_remaining - len(file_blob))
 
-        if args.stdin and budget_remaining > 0:
-            stdin_text = sys.stdin.read()
+        stdin_header = "=== STDIN ===\n"
+        stdin_limit = budget_remaining - len(stdin_header) - len("\n\n")
+        if args.stdin and stdin_limit > 0:
+            stdin_text = sys.stdin.read(stdin_limit + 1)
             if stdin_text:
-                if len(stdin_text) > budget_remaining:
-                    stdin_text = stdin_text[:budget_remaining] + "\n...[STDIN TRUNCATED]...\n"
-                context_parts.append("=== STDIN ===\n" + stdin_text + "\n\n")
+                if len(stdin_text) > stdin_limit:
+                    marker = "\n...[STDIN TRUNCATED]...\n"
+                    if len(marker) >= stdin_limit:
+                        marker = "…"
+                    stdin_text = stdin_text[:stdin_limit - len(marker)] + marker
+                context_parts.append(stdin_header + stdin_text + "\n\n")
 
         user_content = "".join(context_parts) + (prompt_block if context_parts else (args.prompt or ""))
 

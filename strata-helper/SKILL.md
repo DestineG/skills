@@ -32,7 +32,7 @@ When delegating to `qwen3.8-flash-next-iq3_s`, follow these rules so its output 
 
 ## Remote Service Management (`--service`)
 
-Manage the remote Strata server directly from any conversation (uses the active profile's `ssh` + `service` settings in `~/.strata-helper.json`):
+Manage the remote Strata server directly from any conversation (uses the active profile's `ssh` + `service` settings in `~/.strata-helper.json`). On Windows, set `ssh.host` to a Linux host. Local `--service` commands require Linux.
 
 ```powershell
 # Check service status and running process
@@ -71,6 +71,8 @@ uv run python D:\Projects\tools\skills\strata-helper\scripts\strata_ask.py `
   -p "列出所有潜在并发或资源泄漏风险，必须附 file:L行号 证据" --stats
 
 # 4. Pipe git diff for second-opinion code review
+# Windows PowerShell 5.1 needs UTF-8 for both reading Git output and piping it to --stdin.
+$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 git diff | uv run python D:\Projects\tools\skills\strata-helper\scripts\strata_ask.py `
   --stdin -p "盲审这份 diff，只列出真正的 bug、竞态或边界问题，按严重度排序" --stats
 
