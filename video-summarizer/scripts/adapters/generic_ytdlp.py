@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from uuid import uuid4
 
 import yt_dlp
 
@@ -39,6 +40,12 @@ class GenericYtDlpAdapter(BaseAdapter):
 
         # 1. Try subtitles if not --force-audio
         if not opts.force_audio:
+            # Only read and remove files created by this probe.
+            prefix = f"sub-{uuid4().hex}"
+
+            def subtitle_files() -> list[Path]:
+                return sorted([*out_dir.glob(f"{prefix}*.vtt"), *out_dir.glob(f"{prefix}*.srt")])
+
             sub_opts = self._base_ydl_opts(opts, url)
             sub_opts.update(
                 {
@@ -46,23 +53,19 @@ class GenericYtDlpAdapter(BaseAdapter):
                     "writesubtitles": True,
                     "writeautomaticsub": True,
                     "subtitleslangs": opts.lang,
-                    "outtmpl": str(out_dir / "sub.%(ext)s"),
+                    "outtmpl": str(out_dir / f"{prefix}.%(ext)s"),
                 }
             )
             try:
                 with yt_dlp.YoutubeDL(sub_opts) as ydl:
                     info = ydl.extract_info(url, download=True) or {}
-                sub_files = sorted(
-                    list(out_dir.glob("sub*.vtt")) + list(out_dir.glob("sub*.srt"))
-                )
+                sub_files = subtitle_files()
                 if sub_files:
                     raw = sub_files[0].read_text(encoding="utf-8", errors="replace")
                     cleaned = clean_vtt_or_srt(raw)
                     if cleaned.strip():
                         sub_path = out_dir / "subtitle.txt"
                         sub_path.write_text(cleaned, encoding="utf-8")
-                        for sf in sub_files:
-                            sf.unlink(missing_ok=True)
                         return FetchResult(
                             site=str(info.get("extractor_key") or self.name).lower(),
                             url=url,
@@ -77,6 +80,13 @@ class GenericYtDlpAdapter(BaseAdapter):
                         )
             except Exception as exc:
                 warnings.append(f"Generic subtitle probe failed, falling back to audio: {exc}")
+            finally:
+                # yt-dlp can write some tracks before extraction fails.
+                for sf in subtitle_files():
+                    try:
+                        sf.unlink(missing_ok=True)
+                    except OSError as exc:
+                        warnings.append(f"Could not remove temporary subtitle {sf}: {exc}")
 
         # 2. Download audio
         dl_opts = self._base_ydl_opts(opts, url)

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import html
+import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 from typing import Literal
 
 USER_AGENT = (
@@ -87,11 +89,11 @@ def clean_vtt_or_srt(raw_text: str) -> str:
     current_ts: str | None = None
     last_text = ""
 
-    for line in lines:
+    for i, line in enumerate(lines):
         stripped = line.strip()
         if not stripped or stripped.startswith("WEBVTT") or stripped.startswith("Kind:") or stripped.startswith("Language:"):
             continue
-        if stripped.isdigit():
+        if stripped.isdigit() and i + 1 < len(lines) and _TS_RE.match(lines[i + 1].lstrip()):
             continue
 
         m = _TS_RE.search(stripped)
@@ -161,7 +163,7 @@ def compress_audio_to_speech_mp3(
     """Transcode audio to 16kHz mono low-bitrate MP3 without trimming silence (preserves timestamps)."""
     warnings: list[str] = []
     orig_size = audio_path.stat().st_size
-    tmp_out = audio_path.with_name(f"{audio_path.stem}.compact.tmp.mp3")
+    final_out = audio_path.with_name("audio.mp3")
 
     try:
         import imageio_ffmpeg
@@ -188,26 +190,34 @@ def compress_audio_to_speech_mp3(
         bitrate,
         "-f",
         "mp3",
-        str(tmp_out),
     ]
 
+    tmp_out = None
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        # Close the temporary file before ffmpeg opens it on Windows.
+        with tempfile.NamedTemporaryFile(dir=audio_path.parent, suffix=".mp3", delete=False) as tmp:
+            tmp_out = Path(tmp.name)
+        proc = subprocess.run([*cmd, str(tmp_out)], capture_output=True, text=True, check=False)
         if proc.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size == 0:
             err_msg = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-            if tmp_out.exists():
-                tmp_out.unlink(missing_ok=True)
-            warnings.append(f"Audio compression failed, keeping original audio: {err_msg}")
-            return audio_path, orig_size, orig_size, False, warnings
+            raise RuntimeError(err_msg)
 
         new_size = tmp_out.stat().st_size
-        final_out = audio_path.with_name("audio.mp3")
-        if audio_path.resolve() != final_out.resolve():
-            audio_path.unlink(missing_ok=True)
-        tmp_out.replace(final_out)
-        return final_out, orig_size, new_size, True, warnings
+        os.replace(tmp_out, final_out)
+        tmp_out = None
     except Exception as exc:
-        if tmp_out.exists():
-            tmp_out.unlink(missing_ok=True)
         warnings.append(f"Audio compression failed, keeping original audio: {exc}")
         return audio_path, orig_size, orig_size, False, warnings
+    finally:
+        if tmp_out is not None:
+            try:
+                tmp_out.unlink(missing_ok=True)
+            except OSError as exc:
+                warnings.append(f"Could not remove temporary audio {tmp_out}: {exc}")
+
+    if audio_path != final_out:
+        try:
+            audio_path.unlink(missing_ok=True)
+        except OSError as exc:
+            warnings.append(f"Could not remove original audio {audio_path}: {exc}")
+    return final_out, orig_size, new_size, True, warnings

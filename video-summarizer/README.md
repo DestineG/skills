@@ -10,7 +10,7 @@ Multi-site video subtitle/audio fetcher and summarizer skill for Antigravity, op
 - **Speech-optimized audio compression**:
   - When no subtitle is available, audio fallbacks are automatically transcoded to **16 kHz mono 24 kbps MP3** via bundled `imageio-ffmpeg` (no global `ffmpeg` required; silence is never trimmed so `[MM:SS]` timestamps stay exact), deleting the larger raw stream.
 - **Zero audio retained in main chat**:
-  - `SKILL.md` enforces one-shot `research` subagent isolation (`1 audio = 1 subagent`, strictly 1 `read_file` call and zero post-read tools).
+  - Each audio file gets a fresh `research` subagent. It calls `read_file` once, sends only text to the parent via `send_message`, and stops immediately.
 
 ## Layout
 

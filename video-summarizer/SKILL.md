@@ -68,14 +68,15 @@ The command outputs a single JSON object to stdout:
   1. **NEVER call `read_file` on `audio_path` in the main conversation.** Reading binary audio in the main conversation pins the base64 payload into conversation history and causes it to be re-uploaded on every subsequent turn.
   2. **1 audio file = 1 fresh one-shot `research` subagent** (`invoke_subagent` with `research` agent). Never batch multiple videos/audio files into the same subagent, and never reuse an audio subagent for follow-up turns.
   3. **Inline all context into the subagent prompt** (title, author/UP 主, duration, URL, site, brief description snippet if useful, exact `audio_path`, and the exact output structure from Step 3 — including whether the user asked for a full timestamped transcript). Do **not** ask the subagent to read `SKILL.md` or any other file.
-  4. **Enforce strictly ONE tool call inside the subagent** using this hard rule in the subagent prompt:
+  4. **Allow at most two tool calls, in order**. Antigravity delivers results to the parent through `send_message`. Include this rule in the subagent prompt:
 
      > **严格约束（省流单次上传契约）**：
-     > - 你的**唯一一次工具调用**是对 `<audio_path>` 执行 1 次 `read_file`。
-     > - 调用 `read_file` **之前**不要调用任何其他工具（不要 `update_focus`、`update_steps`、`run_command` 或读取其他文件）。
-     > - `read_file` 返回**之后**严禁再调用任何工具（禁止 `write_file`、`run_command`、`search_web` 或再次 `read_file`），严禁多轮追问；**必须在同一轮直接以纯文本输出**完整结果并结束。
+     > - 最多调用两次工具，严格按以下顺序执行。禁止重试或调用其他工具。
+     > - 第一次调用 `read_file(<audio_path>)`，仅读取一次音频。
+     > - 第二次调用 `send_message`，将完整的结构化总结和用户要求的带时间戳转写稿以文本发送给父代理。若读取失败，发送错误说明。严禁附带音频或其 Base64 内容。
+     > - 发送后立即结束。仅在回复中输出文本无法将结果交给父代理。
 
-  5. After the subagent returns pure text, present the result directly to the user in Step 3 (do **not** write note files unless explicitly requested). Optionally delete the temporary audio file in scratch dir once finished.
+  5. Use the text received via `send_message` for Step 3. If the subagent reports a read failure, report it without re-uploading the audio. Optionally delete the temporary audio file in the scratch directory once finished.
 
 ### Step 3: Output structured summary in chat
 

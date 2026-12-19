@@ -17,6 +17,10 @@ from common import FetchOptions, compress_audio_to_speech_mp3
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(
         description="Fetch video metadata and subtitle/audio using site-specific adapters."
     )
