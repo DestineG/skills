@@ -23,6 +23,7 @@ from colab_operator.colab import (
 from colab_operator.config import OperatorConfig, parse_duration
 from colab_operator.errors import ErrorClass, ExitCode, OperatorError
 from colab_operator.ownership import (
+    DEFAULT_ACCOUNT_LOCK_TIMEOUT_S,
     DEFAULT_SIBLING_RECHECK_S,
     OrphanAssessment,
     SiblingEndpoint,
@@ -33,6 +34,7 @@ from colab_operator.ownership import (
     read_session_endpoint_from_config,
     read_sibling_endpoints,
     resolve_account_lock_path,
+    resolve_account_lock_timeout_s,
     resolve_sibling_config_paths,
 )
 from colab_operator.usage import UsageInfo, get_usage
@@ -41,7 +43,6 @@ ALLOWED_GPUS: frozenset[str] = frozenset({"T4", "L4", "G4", "H100", "A100"})
 ALLOWED_ACCELERATORS: frozenset[str] = ALLOWED_GPUS | {"CPU"}
 
 NEW_SESSION_TIMEOUT_S = 660.0
-DEFAULT_ACCOUNT_LOCK_TIMEOUT_S = NEW_SESSION_TIMEOUT_S + 30.0
 COLAB_REQUEST_TIMEOUT_ENV = "600"
 
 GPU_NVIDIA_SMI_PATTERNS: dict[str, re.Pattern[str]] = {
@@ -267,7 +268,7 @@ def acquire_session(
     sibling_config_dir: str | Path | None = None,
     sibling_recheck_s: float = DEFAULT_SIBLING_RECHECK_S,
     account_lock: str | Path | None = None,
-    account_lock_timeout_s: float = DEFAULT_ACCOUNT_LOCK_TIMEOUT_S,
+    account_lock_timeout_s: float | str | None = None,
     env: Mapping[str, str] | None = None,
     config: OperatorConfig | None = None,
     run_fn: Callable[..., ColabResult] = run_colab,
@@ -295,6 +296,11 @@ def acquire_session(
     err_out = stderr_stream if stderr_stream is not None else sys.stderr
     priority_list = parse_priority_list(priority)
     unlock_s = parse_unlock_map(unlock)
+    resolved_account_lock_timeout_s = resolve_account_lock_timeout_s(
+        account_lock_timeout_s,
+        env=env,
+        default=DEFAULT_ACCOUNT_LOCK_TIMEOUT_S,
+    )
 
     existing_sessions = list_sessions(config=config, run_fn=run_fn)
     existing = next((s for s in existing_sessions if s["name"] == session), None)
@@ -734,11 +740,11 @@ def acquire_session(
                 attempt_ts = _utc_now_iso()
                 post_lock_timed_out_elapsed: float | None = None
                 try:
-                    effective_lock_timeout_s = account_lock_timeout_s
+                    effective_lock_timeout_s = resolved_account_lock_timeout_s
                     if resolved_account_lock is not None:
                         remaining_before_lock = max(0.0, max_wait_s - (clock_fn() - start_ts))
                         effective_lock_timeout_s = min(
-                            account_lock_timeout_s, remaining_before_lock
+                            resolved_account_lock_timeout_s, remaining_before_lock
                         )
                     with account_file_lock(
                         resolved_account_lock,

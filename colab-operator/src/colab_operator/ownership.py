@@ -11,15 +11,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
+from colab_operator.config import parse_duration
 from colab_operator.errors import ErrorClass, ExitCode, OperatorError
 from colab_operator.usage import UsageInfo
 
 SIBLING_CONFIGS_ENV = "COLAB_OPERATOR_SIBLING_CONFIGS"
 SIBLING_CONFIG_DIR_ENV = "COLAB_OPERATOR_SIBLING_CONFIG_DIR"
 ACCOUNT_LOCK_ENV = "COLAB_OPERATOR_ACCOUNT_LOCK"
+ACCOUNT_LOCK_TIMEOUT_ENV = "COLAB_OPERATOR_ACCOUNT_LOCK_TIMEOUT"
 
 DEFAULT_SIBLING_RECHECK_S = 3.0
 DEFAULT_ACCOUNT_LOCK_POLL_S = 0.2
+# Default account lock wait timeout (660s `colab new` timeout + 30s headroom); single source of truth.
+DEFAULT_ACCOUNT_LOCK_TIMEOUT_S = 690.0
 
 _SKIP_DIR_FILENAMES: frozenset[str] = frozenset({"settings.json"})
 
@@ -58,8 +62,14 @@ def _norm_path_key(path: str | Path) -> str:
     return os.path.normcase(resolved)
 
 
+def default_colab_cli_config_path(home: Path | None = None) -> Path:
+    """Return the default `google-colab-cli` session state JSON path (`~/.config/colab-cli/sessions.json`)."""
+    base = home if home is not None else Path.home()
+    return base / ".config" / "colab-cli" / "sessions.json"
+
+
 def _default_colab_cli_config_key() -> str:
-    return _norm_path_key(Path.home() / ".config" / "colab-cli" / "sessions.json")
+    return _norm_path_key(default_colab_cli_config_path())
 
 
 def parse_sibling_configs_env(raw: str | None) -> list[Path]:
@@ -82,6 +92,33 @@ def resolve_account_lock_path(
     if raw_env:
         return Path(os.path.expanduser(raw_env))
     return None
+
+
+def resolve_account_lock_timeout_s(
+    account_lock_timeout: str | int | float | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    default: float = DEFAULT_ACCOUNT_LOCK_TIMEOUT_S,
+) -> float:
+    """Resolve account lock wait timeout in seconds.
+
+    Precedence: explicit argument > `COLAB_OPERATOR_ACCOUNT_LOCK_TIMEOUT` > `default` (690s).
+    Accepts numeric seconds or duration strings (e.g. '690s', '15m', '0s') and validates >= 0.
+    """
+    if account_lock_timeout is not None:
+        return parse_duration(account_lock_timeout)
+    env_map = env if env is not None else os.environ
+    raw_env = env_map.get(ACCOUNT_LOCK_TIMEOUT_ENV)
+    if raw_env is not None and raw_env.strip():
+        try:
+            return parse_duration(raw_env)
+        except OperatorError as exc:
+            raise OperatorError(
+                ErrorClass.USAGE,
+                f"Invalid {ACCOUNT_LOCK_TIMEOUT_ENV}='{raw_env.strip()}': {exc.message}",
+                exit_code=ExitCode.USAGE,
+            ) from exc
+    return parse_duration(default)
 
 
 def _resolve_sibling_dir(
@@ -483,7 +520,7 @@ def _unlock_file(fh: Any) -> None:
 def account_file_lock(
     lock_path: str | Path | None,
     *,
-    timeout_s: float = 690.0,
+    timeout_s: float = DEFAULT_ACCOUNT_LOCK_TIMEOUT_S,
     poll_s: float = DEFAULT_ACCOUNT_LOCK_POLL_S,
     clock_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,

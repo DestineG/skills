@@ -117,9 +117,10 @@ def get_usage(
     config: OperatorConfig | None = None,
     *,
     timeout_s: float = 60.0,
+    retries: int = 2,
     run_fn: Callable[..., ColabResult] = run_colab,
 ) -> UsageInfo:
     """Execute `colab usage` and return parsed UsageInfo."""
-    res = run_fn(["usage"], config=config, timeout_s=timeout_s)
+    res = run_fn(["usage"], config=config, timeout_s=timeout_s, retries=retries)
     combined = "\n".join(part for part in (res.stdout, res.stderr) if part)
     return parse_usage(combined)

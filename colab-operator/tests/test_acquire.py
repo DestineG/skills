@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 import colab_operator.acquire as acquire_mod
+import colab_operator.ownership as ownership_mod
 from colab_operator.acquire import (
     COLAB_REQUEST_TIMEOUT_ENV,
     NEW_SESSION_TIMEOUT_S,
@@ -23,11 +24,16 @@ from colab_operator.colab import ColabResult
 from colab_operator.config import OperatorConfig
 from colab_operator.errors import ErrorClass, ExitCode, OperatorError
 from colab_operator.ownership import (
+    ACCOUNT_LOCK_ENV,
+    ACCOUNT_LOCK_TIMEOUT_ENV,
+    DEFAULT_ACCOUNT_LOCK_TIMEOUT_S,
+    SIBLING_CONFIG_DIR_ENV,
     SIBLING_CONFIGS_ENV,
     SiblingEndpoint,
     account_file_lock,
     assess_transient_orphan,
     read_sibling_endpoints,
+    resolve_account_lock_timeout_s,
     resolve_sibling_config_paths,
 )
 from colab_operator.usage import UsageInfo
@@ -35,6 +41,23 @@ from colab_operator.usage import UsageInfo
 FIXTURES = Path(__file__).parent / "fixtures"
 USAGE_ZERO = (FIXTURES / "usage_zero_rate.txt").read_text(encoding="utf-8")
 USAGE_ACTIVE = (FIXTURES / "usage_normal.txt").read_text(encoding="utf-8")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_colab_operator_env() -> Any:
+    """Prevent host COLAB_OPERATOR_* env vars from leaking into acquire tests (immune to test monkeypatch.undo)."""
+    with pytest.MonkeyPatch.context() as mp:
+        for env_key in (
+            ACCOUNT_LOCK_ENV,
+            ACCOUNT_LOCK_TIMEOUT_ENV,
+            SIBLING_CONFIGS_ENV,
+            SIBLING_CONFIG_DIR_ENV,
+        ):
+            mp.delenv(env_key, raising=False)
+        for key in list(os.environ):
+            if key.startswith("COLAB_OPERATOR_"):
+                mp.delenv(key, raising=False)
+        yield
 
 
 class FakeClock:
@@ -517,13 +540,14 @@ def test_acquire_max_rate_uses_delta_rate_when_sibling_vm_active() -> None:
             return ColabResult(args, 0, "COLAB_OP_GPU_NAME::Tesla T4\n", "", 0.1, 1)
         raise AssertionError(f"Unexpected args: {args}")
 
+    clock = FakeClock()
     res = acquire_session(
         session="mlr-t4-conc",
         priority="T4",
         max_rate=3.0,
         run_fn=fake_run,
-        sleep_fn=lambda _: None,
-        clock_fn=lambda: 0.0,
+        sleep_fn=clock.sleep,
+        clock_fn=clock,
         stderr_stream=io.StringIO(),
     )
     assert res["gpu"] == "T4"
@@ -1065,6 +1089,7 @@ def test_acquire_stale_sibling_config_entry_does_not_mask_true_orphan(tmp_path: 
             raise OperatorError(ErrorClass.TRANSIENT, "timeout", retryable=True, exit_code=ExitCode.TRANSIENT)
         raise AssertionError(f"Unexpected args: {args}")
 
+    clock = FakeClock()
     with pytest.raises(OperatorError) as exc_info:
         acquire_session(
             session="mlr-stale-check",
@@ -1073,8 +1098,8 @@ def test_acquire_stale_sibling_config_entry_does_not_mask_true_orphan(tmp_path: 
             sibling_recheck_s=0.0,
             config=OperatorConfig(colab_config=str(own_cfg)),
             run_fn=fake_run,
-            sleep_fn=lambda _: None,
-            clock_fn=lambda: 0.0,
+            sleep_fn=clock.sleep,
+            clock_fn=clock,
             stderr_stream=io.StringIO(),
         )
     assert exc_info.value.details["orphan_suspected"] is True
@@ -1107,8 +1132,11 @@ def test_acquire_account_lock_serializes_new_only_not_backoff_and_handles_conten
     new_calls = 0
 
     def _is_lock_held() -> bool:
+        probe_clock = FakeClock()
         try:
-            with account_file_lock(lock_file, timeout_s=0.0, clock_fn=lambda: 0.0, sleep_fn=lambda _: None):
+            with account_file_lock(
+                lock_file, timeout_s=0.0, clock_fn=probe_clock, sleep_fn=probe_clock.sleep
+            ):
                 return False
         except OperatorError as exc:
             if exc.details.get("account_lock_timeout"):
@@ -1189,6 +1217,7 @@ def test_acquire_state_file_permission_error_stops_newly_created_vm_via_os_repla
             return ColabResult(args, 0, "Stopped\n", "", 0.1, 1)
         raise AssertionError(f"Unexpected args: {args}")
 
+    clock = FakeClock()
     with pytest.raises(PermissionError):
         acquire_session(
             session="mlr-state-fail",
@@ -1197,8 +1226,8 @@ def test_acquire_state_file_permission_error_stops_newly_created_vm_via_os_repla
             poll_s=30,
             status_file=status_file,
             run_fn=fake_run,
-            sleep_fn=lambda _: None,
-            clock_fn=lambda: 0.0,
+            sleep_fn=clock.sleep,
+            clock_fn=clock,
             stderr_stream=io.StringIO(),
         )
 
@@ -1237,14 +1266,15 @@ def test_acquire_final_status_write_permission_error_stops_vm_but_reuse_does_not
             return ColabResult(args, 0, "Stopped\n", "", 0.1, 1)
         raise AssertionError(f"Unexpected args: {args}")
 
+    clock_new = FakeClock()
     with pytest.raises(PermissionError):
         acquire_session(
             session="mlr-leak-guard",
             priority="H100",
             status_file=status_file,
             run_fn=fake_run_new,
-            sleep_fn=lambda _: None,
-            clock_fn=lambda: 0.0,
+            sleep_fn=clock_new.sleep,
+            clock_fn=clock_new,
             stderr_stream=io.StringIO(),
         )
     assert stopped_new == ["mlr-leak-guard"]
@@ -1271,6 +1301,7 @@ def test_acquire_final_status_write_permission_error_stops_vm_but_reuse_does_not
             return ColabResult(args, 0, "Stopped\n", "", 0.1, 1)
         raise AssertionError(f"Unexpected args: {args}")
 
+    clock_reuse = FakeClock()
     with pytest.raises(PermissionError):
         acquire_session(
             session="mlr-existing",
@@ -1278,8 +1309,8 @@ def test_acquire_final_status_write_permission_error_stops_vm_but_reuse_does_not
             reuse=True,
             status_file=status_file,
             run_fn=fake_run_reuse,
-            sleep_fn=lambda _: None,
-            clock_fn=lambda: 0.0,
+            sleep_fn=clock_reuse.sleep,
+            clock_fn=clock_reuse,
             stderr_stream=io.StringIO(),
         )
     assert stopped_reuse == []
@@ -1385,14 +1416,15 @@ def test_acquire_keyboard_interrupt_during_final_status_write_cleans_up_vm(
             return ColabResult(args, 0, "Stopped\n", "", 0.1, 1)
         raise AssertionError(f"Unexpected args: {args}")
 
+    clock = FakeClock()
     with pytest.raises(KeyboardInterrupt):
         acquire_session(
             session="mlr-sigint",
             priority="L4",
             status_file=status_file,
             run_fn=fake_run,
-            sleep_fn=lambda _: None,
-            clock_fn=lambda: 0.0,
+            sleep_fn=clock.sleep,
+            clock_fn=clock,
             stderr_stream=io.StringIO(),
         )
     assert stopped == ["mlr-sigint"]
@@ -1436,6 +1468,7 @@ def test_acquire_baseline_interleaving_round1_sibling_between_sessions_and_usage
             raise OperatorError(ErrorClass.TRANSIENT, "HTTP 503", retryable=True, exit_code=ExitCode.TRANSIENT)
         raise AssertionError(f"Unexpected args: {args}")
 
+    clock_orphan = FakeClock()
     with pytest.raises(OperatorError) as exc_info:
         acquire_session(
             session="mlr-r1-interleave-orphan",
@@ -1444,8 +1477,8 @@ def test_acquire_baseline_interleaving_round1_sibling_between_sessions_and_usage
             sibling_recheck_s=0.0,
             config=OperatorConfig(colab_config=str(own_cfg)),
             run_fn=fake_run_orphan,
-            sleep_fn=lambda _: None,
-            clock_fn=lambda: 0.0,
+            sleep_fn=clock_orphan.sleep,
+            clock_fn=clock_orphan,
             stderr_stream=io.StringIO(),
         )
     assert exc_info.value.exit_code == ExitCode.TRANSIENT
@@ -1487,6 +1520,7 @@ def test_acquire_baseline_interleaving_round1_sibling_between_sessions_and_usage
             return ColabResult(args, 0, "COLAB_OP_GPU_NAME::NVIDIA A100-SXM4-40GB\n", "", 0.1, 1)
         raise AssertionError(f"Unexpected args: {args}")
 
+    clock_clean = FakeClock()
     res = acquire_session(
         session="mlr-r1-interleave-clean",
         priority="H100,A100",
@@ -1494,8 +1528,8 @@ def test_acquire_baseline_interleaving_round1_sibling_between_sessions_and_usage
         sibling_recheck_s=0.0,
         config=OperatorConfig(colab_config=str(own_cfg)),
         run_fn=fake_run_clean,
-        sleep_fn=lambda _: None,
-        clock_fn=lambda: 0.0,
+        sleep_fn=clock_clean.sleep,
+        clock_fn=clock_clean,
         stderr_stream=io.StringIO(),
     )
     assert res["gpu"] == "A100"
@@ -1806,6 +1840,7 @@ def test_read_sibling_endpoints_rejects_orphan_and_unnamed_entries_and_handles_i
             raise OperatorError(ErrorClass.TRANSIENT, "HTTP 503", retryable=True, exit_code=ExitCode.TRANSIENT)
         raise AssertionError(f"Unexpected args: {args}")
 
+    clock = FakeClock()
     with pytest.raises(OperatorError) as exc_info:
         acquire_session(
             session="mlr-spoof-reject",
@@ -1814,8 +1849,8 @@ def test_read_sibling_endpoints_rejects_orphan_and_unnamed_entries_and_handles_i
             sibling_recheck_s=0.0,
             config=OperatorConfig(colab_config=str(own_cfg)),
             run_fn=fake_run,
-            sleep_fn=lambda _: None,
-            clock_fn=lambda: 0.0,
+            sleep_fn=clock.sleep,
+            clock_fn=clock,
             stderr_stream=io.StringIO(),
         )
     assert exc_info.value.exit_code == ExitCode.TRANSIENT
@@ -1839,47 +1874,49 @@ def test_acquire_state_file_permission_error_with_unverified_stop_exposes_cleanu
         if path is not None and payload.get("state") == "acquired":
             raise PermissionError("WinError 5: locked status file")
 
-    monkeypatch.setattr(acquire_mod, "_write_status_file", fail_on_acquired)
+    with monkeypatch.context() as mp:
+        mp.setattr(acquire_mod, "_write_status_file", fail_on_acquired)
 
-    created = False
-    stop_calls = 0
+        created = False
+        stop_calls = 0
 
-    def fake_run_persisting(args: list[str], **kwargs: Any) -> ColabResult:
-        nonlocal created, stop_calls
-        if args[0] == "sessions":
-            if not created:
-                return ColabResult(args, 0, "No active sessions found on server.\n", "", 0.1, 1)
-            # Even after `colab stop`, the VM refuses to disappear!
-            return ColabResult(
-                args,
-                0,
-                "[mlr-unverified] m-s-still-billing | Hardware: H100 | Shape: Standard | Variant: GPU\n",
-                "",
-                0.1,
-                1,
+        def fake_run_persisting(args: list[str], **kwargs: Any) -> ColabResult:
+            nonlocal created, stop_calls
+            if args[0] == "sessions":
+                if not created:
+                    return ColabResult(args, 0, "No active sessions found on server.\n", "", 0.1, 1)
+                # Even after `colab stop`, the VM refuses to disappear!
+                return ColabResult(
+                    args,
+                    0,
+                    "[mlr-unverified] m-s-still-billing | Hardware: H100 | Shape: Standard | Variant: GPU\n",
+                    "",
+                    0.1,
+                    1,
+                )
+            if args[0] == "usage":
+                return ColabResult(args, 0, _usage_text(1 if created else 0, 16.5 if created else 0.0), "", 0.1, 1)
+            if args[0] == "new":
+                created = True
+                return ColabResult(args, 0, "Created\n", "", 0.1, 1)
+            if args[0] == "exec":
+                return ColabResult(args, 0, "COLAB_OP_GPU_NAME::NVIDIA H100 80GB HBM3\n", "", 0.1, 1)
+            if args[0] == "stop":
+                stop_calls += 1
+                return ColabResult(args, 0, "Stopped\n", "", 0.1, 1)
+            raise AssertionError(f"Unexpected args: {args}")
+
+        clock = FakeClock()
+        with pytest.raises(OperatorError) as exc_info:
+            acquire_session(
+                session="mlr-unverified",
+                priority="H100",
+                status_file=status_file,
+                run_fn=fake_run_persisting,
+                sleep_fn=clock.sleep,
+                clock_fn=clock,
+                stderr_stream=stderr_buf,
             )
-        if args[0] == "usage":
-            return ColabResult(args, 0, _usage_text(1 if created else 0, 16.5 if created else 0.0), "", 0.1, 1)
-        if args[0] == "new":
-            created = True
-            return ColabResult(args, 0, "Created\n", "", 0.1, 1)
-        if args[0] == "exec":
-            return ColabResult(args, 0, "COLAB_OP_GPU_NAME::NVIDIA H100 80GB HBM3\n", "", 0.1, 1)
-        if args[0] == "stop":
-            stop_calls += 1
-            return ColabResult(args, 0, "Stopped\n", "", 0.1, 1)
-        raise AssertionError(f"Unexpected args: {args}")
-
-    with pytest.raises(OperatorError) as exc_info:
-        acquire_session(
-            session="mlr-unverified",
-            priority="H100",
-            status_file=status_file,
-            run_fn=fake_run_persisting,
-            sleep_fn=lambda _: None,
-            clock_fn=lambda: 0.0,
-            stderr_stream=stderr_buf,
-        )
 
     assert stop_calls == 1
     assert exc_info.value.retryable is False
@@ -1895,7 +1932,6 @@ def test_acquire_state_file_permission_error_with_unverified_stop_exposes_cleanu
     assert "m-s-still-billing" in stderr_buf.getvalue()
 
     # Mid-loop GPU mismatch with unverified stop MUST also abort immediately instead of calling `new` again!
-    monkeypatch.undo()
     mismatch_status = tmp_path / "mismatch_status.json"
     mismatch_created = False
     mismatch_new_calls = 0
@@ -1925,14 +1961,15 @@ def test_acquire_state_file_permission_error_with_unverified_stop_exposes_cleanu
             return ColabResult(args, 0, "Stopped\n", "", 0.1, 1)
         raise AssertionError(f"Unexpected args: {args}")
 
+    clock_mm = FakeClock()
     with pytest.raises(OperatorError) as mm_exc:
         acquire_session(
             session="mlr-mm-live",
             priority="H100,A100",
             status_file=mismatch_status,
             run_fn=fake_run_mismatch_persisting,
-            sleep_fn=lambda _: None,
-            clock_fn=lambda: 0.0,
+            sleep_fn=clock_mm.sleep,
+            clock_fn=clock_mm,
             stderr_stream=io.StringIO(),
         )
     assert mismatch_new_calls == 1  # Aborted immediately; never tried A100 while T4 is still alive!
@@ -2195,6 +2232,7 @@ def test_acquire_cleanup_detects_endpoint_surviving_as_unnamed_orphan_after_stop
             return ColabResult(args, 0, "Stopped\n", "", 0.1, 1)
         raise AssertionError(f"Unexpected args: {args}")
 
+    clock = FakeClock()
     with pytest.raises(OperatorError) as exc_info:
         acquire_session(
             session="mlr-name-gone",
@@ -2202,8 +2240,8 @@ def test_acquire_cleanup_detects_endpoint_surviving_as_unnamed_orphan_after_stop
             status_file=status_file,
             config=OperatorConfig(colab_config=str(own_cfg)),
             run_fn=fake_run,
-            sleep_fn=lambda _: None,
-            clock_fn=lambda: 0.0,
+            sleep_fn=clock.sleep,
+            clock_fn=clock,
             stderr_stream=io.StringIO(),
         )
     assert exc_info.value.retryable is False
@@ -2247,14 +2285,15 @@ def test_acquire_orphan_status_write_permission_error_preserves_exit_6_orphan_su
             raise OperatorError(ErrorClass.TRANSIENT, "HTTP 503", retryable=True, exit_code=ExitCode.TRANSIENT)
         raise AssertionError(f"Unexpected args: {args}")
 
+    clock = FakeClock()
     with pytest.raises(OperatorError) as exc_info:
         acquire_session(
             session="mlr-orphan-io",
             priority="H100",
             status_file=status_file,
             run_fn=fake_run,
-            sleep_fn=lambda _: None,
-            clock_fn=lambda: 0.0,
+            sleep_fn=clock.sleep,
+            clock_fn=clock,
             stderr_stream=stderr_buf,
         )
     assert exc_info.value.error_class == ErrorClass.TRANSIENT
@@ -2270,7 +2309,7 @@ def test_acquire_account_lock_bounded_by_remaining_max_wait_and_rechecks_deadlin
     """Round-2 #6: Account lock wait never exceeds remaining max_wait_s, and post-lock deadline expiry raises WAIT_TIMEOUT without calling `new`."""
     lock_file = tmp_path / "account.lock"
 
-    # Subcase A: Lock held indefinitely while max_wait_s=5.0 and account_lock_timeout_s=690.0 -> exits WAIT_TIMEOUT at t=5.0.
+    # Subcase A: Lock held indefinitely while max_wait_s=5.0 and default lock timeout -> exits WAIT_TIMEOUT at t=5.0.
     clock_a = FakeClock()
     new_calls_a = 0
 
@@ -2293,7 +2332,7 @@ def test_acquire_account_lock_bounded_by_remaining_max_wait_and_rechecks_deadlin
                 max_wait_s=5.0,
                 poll_s=60.0,
                 account_lock=lock_file,
-                account_lock_timeout_s=690.0,
+                account_lock_timeout_s=DEFAULT_ACCOUNT_LOCK_TIMEOUT_S,
                 run_fn=fake_run_a,
                 sleep_fn=clock_a.sleep,
                 clock_fn=clock_a,
@@ -2302,7 +2341,7 @@ def test_acquire_account_lock_bounded_by_remaining_max_wait_and_rechecks_deadlin
     assert exc_a.value.error_class == ErrorClass.WAIT_TIMEOUT
     assert exc_a.value.exit_code == ExitCode.WAIT_TIMEOUT
     assert new_calls_a == 0
-    assert clock_a() == pytest.approx(5.0)  # Bounded by max_wait_s=5.0, NOT 690.0!
+    assert clock_a() == pytest.approx(5.0)  # Bounded by max_wait_s=5.0, NOT default lock timeout!
 
     # Subcase B: Lock is released right as clock reaches max_wait_s (post-lock deadline re-check blocks `colab new`).
     clock_b = FakeClock()
@@ -2338,7 +2377,7 @@ def test_acquire_account_lock_bounded_by_remaining_max_wait_and_rechecks_deadlin
                 max_wait_s=5.0,
                 poll_s=60.0,
                 account_lock=lock_file,
-                account_lock_timeout_s=690.0,
+                account_lock_timeout_s=DEFAULT_ACCOUNT_LOCK_TIMEOUT_S,
                 run_fn=fake_run_b,
                 sleep_fn=sleep_and_release_at_deadline,
                 clock_fn=clock_b,
@@ -2353,7 +2392,8 @@ def test_acquire_account_lock_bounded_by_remaining_max_wait_and_rechecks_deadlin
     assert "before `colab new`" in exc_b.value.message
     assert new_calls_b == 0  # Deadline re-check after acquiring lock prevented creating a VM!
     # Verify lock was cleanly released before raising WAIT_TIMEOUT.
-    with account_file_lock(lock_file, timeout_s=0.0, clock_fn=lambda: 0.0, sleep_fn=lambda _: None):
+    probe_clock = FakeClock()
+    with account_file_lock(lock_file, timeout_s=0.0, clock_fn=probe_clock, sleep_fn=probe_clock.sleep):
         pass
 
 
@@ -2425,4 +2465,121 @@ def test_acquire_post_lock_rechecks_delayed_orphan_from_prior_503(tmp_path: Path
     assert exc_info.value.retryable is False
     assert exc_info.value.details["orphan_suspected"] is True
     assert new_calls == 1
+
+
+def test_account_lock_timeout_single_source_env_precedence_and_validation(tmp_path: Path) -> None:
+    """Medium #5: Single source of truth for DEFAULT_ACCOUNT_LOCK_TIMEOUT_S, env/CLI precedence, and validation."""
+    assert acquire_mod.DEFAULT_ACCOUNT_LOCK_TIMEOUT_S is ownership_mod.DEFAULT_ACCOUNT_LOCK_TIMEOUT_S
+    assert DEFAULT_ACCOUNT_LOCK_TIMEOUT_S == NEW_SESSION_TIMEOUT_S + 30.0
+
+    # Precedence: explicit arg > COLAB_OPERATOR_ACCOUNT_LOCK_TIMEOUT > default
+    assert resolve_account_lock_timeout_s(None, env={}) == DEFAULT_ACCOUNT_LOCK_TIMEOUT_S
+    assert resolve_account_lock_timeout_s(None, env={ACCOUNT_LOCK_TIMEOUT_ENV: "2m"}) == 120.0
+    assert resolve_account_lock_timeout_s("45s", env={ACCOUNT_LOCK_TIMEOUT_ENV: "2m"}) == 45.0
+    assert resolve_account_lock_timeout_s(0.0, env={ACCOUNT_LOCK_TIMEOUT_ENV: "2m"}) == 0.0
+    assert resolve_account_lock_timeout_s("0s", env={}) == 0.0
+
+    # Invalid negative / malformed values raise USAGE (exit 2).
+    for bad in ("-5s", "", "bad", -1.0, float("nan"), float("inf")):
+        with pytest.raises(OperatorError) as bad_exc:
+            resolve_account_lock_timeout_s(bad, env={})
+        assert bad_exc.value.error_class == ErrorClass.USAGE
+        assert bad_exc.value.exit_code == ExitCode.USAGE
+
+    with pytest.raises(OperatorError) as bad_env_exc:
+        resolve_account_lock_timeout_s(None, env={ACCOUNT_LOCK_TIMEOUT_ENV: "-10s"})
+    assert bad_env_exc.value.error_class == ErrorClass.USAGE
+    assert bad_env_exc.value.exit_code == ExitCode.USAGE
+
+    # End-to-end acquire_session honors COLAB_OPERATOR_ACCOUNT_LOCK_TIMEOUT when lock is contended.
+    lock_file = tmp_path / "contended.lock"
+    clock = FakeClock()
+
+    def fake_run(args: list[str], **kwargs: Any) -> ColabResult:
+        if args[0] == "sessions":
+            return ColabResult(args, 0, "No active sessions found on server.\n", "", 0.1, 1)
+        if args[0] == "usage":
+            return ColabResult(args, 0, _usage_text(0), "", 0.1, 1)
+        raise AssertionError(f"Should not call {args} while account lock is contended")
+
+    with account_file_lock(lock_file, timeout_s=1.0, clock_fn=clock, sleep_fn=clock.sleep):
+        with pytest.raises(OperatorError) as env_timeout_exc:
+            acquire_session(
+                session="mlr-env-lock-timeout",
+                priority="H100",
+                max_wait_s=100.0,
+                poll_s=10.0,
+                account_lock=lock_file,
+                env={ACCOUNT_LOCK_TIMEOUT_ENV: "2s"},
+                run_fn=fake_run,
+                sleep_fn=clock.sleep,
+                clock_fn=clock,
+                stderr_stream=io.StringIO(),
+            )
+    assert env_timeout_exc.value.error_class == ErrorClass.TRANSIENT
+    assert env_timeout_exc.value.details["account_lock_timeout"] is True
+    assert clock() == pytest.approx(2.0)
+
+    # Explicit account_lock_timeout_s overrides COLAB_OPERATOR_ACCOUNT_LOCK_TIMEOUT.
+    clock_override = FakeClock()
+    with account_file_lock(lock_file, timeout_s=1.0, clock_fn=clock_override, sleep_fn=clock_override.sleep):
+        with pytest.raises(OperatorError) as cli_timeout_exc:
+            acquire_session(
+                session="mlr-cli-lock-timeout",
+                priority="H100",
+                max_wait_s=100.0,
+                poll_s=10.0,
+                account_lock=lock_file,
+                account_lock_timeout_s="1s",
+                env={ACCOUNT_LOCK_TIMEOUT_ENV: "20s"},
+                run_fn=fake_run,
+                sleep_fn=clock_override.sleep,
+                clock_fn=clock_override,
+                stderr_stream=io.StringIO(),
+            )
+    assert cli_timeout_exc.value.error_class == ErrorClass.TRANSIENT
+    assert cli_timeout_exc.value.details["account_lock_timeout"] is True
+    assert clock_override() == pytest.approx(1.0)
+
+
+def test_acquire_env_isolation_clears_host_account_lock_and_advancing_clock_bounds_contention(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Medium #6: Autouse isolation clears host COLAB_OPERATOR_* env vars; held env lock never hangs with FakeClock."""
+    for env_key in (
+        ACCOUNT_LOCK_ENV,
+        ACCOUNT_LOCK_TIMEOUT_ENV,
+        SIBLING_CONFIGS_ENV,
+        SIBLING_CONFIG_DIR_ENV,
+    ):
+        assert env_key not in os.environ
+
+    # Even if a test explicitly injects a held COLAB_OPERATOR_ACCOUNT_LOCK into os.environ,
+    # passing an advancing FakeClock bounds contention cleanly without hanging.
+    held_lock = tmp_path / "host_held.lock"
+    clock = FakeClock()
+    monkeypatch.setenv(ACCOUNT_LOCK_ENV, str(held_lock))
+    monkeypatch.setenv(ACCOUNT_LOCK_TIMEOUT_ENV, "1s")
+
+    def fake_run(args: list[str], **kwargs: Any) -> ColabResult:
+        if args[0] == "sessions":
+            return ColabResult(args, 0, "No active sessions found on server.\n", "", 0.1, 1)
+        if args[0] == "usage":
+            return ColabResult(args, 0, _usage_text(0), "", 0.1, 1)
+        raise AssertionError(f"Unexpected args: {args}")
+
+    with account_file_lock(held_lock, timeout_s=1.0, clock_fn=clock, sleep_fn=clock.sleep):
+        with pytest.raises(OperatorError) as exc_info:
+            acquire_session(
+                session="mlr-host-env-lock",
+                priority="H100",
+                max_wait_s=60.0,
+                run_fn=fake_run,
+                sleep_fn=clock.sleep,
+                clock_fn=clock,
+                stderr_stream=io.StringIO(),
+            )
+    assert exc_info.value.details["account_lock_timeout"] is True
+    assert clock() == pytest.approx(1.0)
 

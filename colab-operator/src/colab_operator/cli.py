@@ -41,6 +41,10 @@ from colab_operator.jobs import (
     parse_env_file,
     parse_env_pairs,
 )
+from colab_operator.ownership import (
+    DEFAULT_ACCOUNT_LOCK_TIMEOUT_S,
+    resolve_account_lock_timeout_s,
+)
 from colab_operator.usage import get_usage
 
 app = typer.Typer(
@@ -229,6 +233,16 @@ def cmd_acquire(
             "concurrent processes (falls back to COLAB_OPERATOR_ACCOUNT_LOCK)."
         ),
     ),
+    account_lock_timeout: str | None = typer.Option(
+        None,
+        "--account-lock-timeout",
+        help=(
+            f"Max wait for --account-lock before timing out (e.g. 10m, 15m; "
+            f"falls back to COLAB_OPERATOR_ACCOUNT_LOCK_TIMEOUT, "
+            f"default: {int(DEFAULT_ACCOUNT_LOCK_TIMEOUT_S)}s; "
+            "still bounded by remaining --max-wait)."
+        ),
+    ),
     as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON to stdout."),
     proxy: str | None = typer.Option(None, "--proxy", help="HTTP/HTTPS proxy URL."),
     colab_bin: str | None = typer.Option(None, "--colab-bin", help="Explicit path to colab binary."),
@@ -255,6 +269,7 @@ def cmd_acquire(
             sibling_config_dir=sibling_config_dir,
             sibling_recheck_s=parse_duration(sibling_recheck),
             account_lock=account_lock,
+            account_lock_timeout_s=resolve_account_lock_timeout_s(account_lock_timeout),
             config=cfg,
         )
 

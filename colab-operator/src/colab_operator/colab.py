@@ -22,14 +22,97 @@ DEFAULT_NO_PROXY_ENTRIES = ("localhost", "127.0.0.1", "::1")
 MANAGED_SESSION_PREFIXES = ("mlr-", "prep-")
 EXEC_RC_MARKER = "__COLAB_OP_RC__="
 
-# Real colab-cli 0.8.0 format:
-#   [mlr-x] <endpoint> | Hardware: H100 | Shape: Standard | Variant: GPU
-#   [?] <endpoint> | Hardware: T4 | Shape: Standard | Variant: GPU
-_REAL_SESSION_RE = re.compile(
-    r"^\[(?P<name>[^\]]+)\]\s+(?P<endpoint>\S+)\s*\|\s*"
-    r"Hardware:\s*(?P<hw>[^|]+?)\s*\|\s*"
-    r"Shape:\s*(?P<shape>[^|]+?)\s*\|\s*"
-    r"Variant:\s*(?P<variant>.+)$"
+DEFAULT_LIST_SESSIONS_TIMEOUT_S = 60.0
+DEFAULT_LIST_SESSIONS_RETRIES = 2
+
+# Tightly bounded timeouts for `stop_session` so pre-stop/verify/usage probes never starve `colab stop`
+# and default worst-case runtime (15 + 81 + 83 + 15 = 194s) stays well below outer 240s budgets.
+PRE_STOP_LIST_TIMEOUT_S = 15.0
+PRE_STOP_LIST_RETRIES = 0
+STOP_COMMAND_TIMEOUT_S = 40.0
+STOP_COMMAND_RETRIES = 1
+VERIFY_STOP_LIST_TIMEOUT_S = 15.0
+VERIFY_STOP_LIST_RETRIES = 0
+POST_STOP_USAGE_TIMEOUT_S = 15.0
+POST_STOP_USAGE_RETRIES = 0
+
+# Session list output patterns (tolerates column reordering, optional/extra columns, `Key: Value` pipe records,
+# and `name: endpoint` headers; fails closed on ambiguous/error lines).
+_EMPTY_SESSIONS_RE = re.compile(
+    r"^(?:\[colab\]\s*)?no\s+(?:active\s+)?sessions?"
+    r"(?:\s+(?:found|running|active)(?:\s+on\s+(?:the\s+)?server)?)?\.?$",
+    re.IGNORECASE,
+)
+_SESSION_BANNER_OR_WARNING_RE = re.compile(
+    r"^(?:"
+    r"\[colab\]\s+(?:checking|fetching|listing)\s+(?:active\s+)?sessions?\b.*|"
+    r"(?:\[colab\]\s+)?active\s+sessions?(?:\s*\(\d+\))?\s*:?\s*$|"
+    r"(?:\[colab\]\s+)?warning\s*:.*"
+    r")$",
+    re.IGNORECASE,
+)
+_SESSION_FETCH_ERROR_WARNING_RE = re.compile(
+    r"(?:failed\s+to\s+(?:fetch|list|query|load|get)|http\s+\d{3}\b|timed\s*out|connection\s*(?:error|refused|reset|lost))",
+    re.IGNORECASE,
+)
+_COLAB_PREFIX_RE = re.compile(r"^\[colab\]\s+", re.IGNORECASE)
+_BRACKET_SESSION_HEAD_RE = re.compile(r"^\[(?P<name>[^\]]+)\]\s+(?P<endpoint>\S+)$")
+_COLON_SESSION_HEAD_RE = re.compile(
+    r"^(?P<name>\?|[A-Za-z0-9][A-Za-z0-9._-]*)\s*:\s+(?P<endpoint>\S+)$"
+)
+_META_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _-]{0,39}$")
+_ENDPOINT_TOKEN_RE = re.compile(r"^(?:[a-z]-[a-z]-|ep[_-]|https?://)\S+$", re.IGNORECASE)
+_NON_SESSION_COLON_PREFIXES: frozenset[str] = frozenset(
+    {
+        "error",
+        "warning",
+        "info",
+        "debug",
+        "status",
+        "note",
+        "hint",
+        "usage",
+        "traceback",
+        "detail",
+        "details",
+        "message",
+        "total",
+        "count",
+        "active",
+        "current",
+        "http",
+        "https",
+        "session",
+        "name",
+        "session_name",
+        "endpoint",
+        "hardware",
+        "gpu",
+        "accelerator",
+        "shape",
+        "machine_shape",
+        "variant",
+        "runtime",
+        "region",
+    }
+)
+_SESSION_IDENTITY_KEYS: frozenset[str] = frozenset(
+    {"session", "name", "session_name", "endpoint"}
+)
+_KNOWN_SESSION_META_KEYS: frozenset[str] = frozenset(
+    {
+        "hardware",
+        "gpu",
+        "accelerator",
+        "shape",
+        "machine_shape",
+        "machine shape",
+        "variant",
+        "runtime",
+    }
+)
+_KV_RECORD_HEAD_KEYS: frozenset[str] = (
+    _SESSION_IDENTITY_KEYS | _KNOWN_SESSION_META_KEYS | {"status", "region", "id"}
 )
 
 
@@ -197,61 +280,175 @@ def run_colab(
     raise OperatorError(ErrorClass.UNKNOWN, "Unexpected retry loop termination")
 
 
+def _parse_session_line(line: str) -> dict[str, Any] | None:
+    """Parse a single `colab sessions` line with flexible header and pipe-separated Key: Value columns.
+
+    Handles:
+    - `[name] <endpoint> | Key: Value | ...` (with optional leading `[colab]` prefix)
+    - `Session: <name> | Endpoint: <endpoint> | Key: Value | ...` (all Key: Value pipe columns in any order)
+    - `<name>: <endpoint> | Key: Value | ...` (when endpoint is a recognized endpoint token)
+    """
+    candidate = _COLAB_PREFIX_RE.sub("", line, count=1).strip()
+    if not candidate:
+        return None
+
+    parts = [part.strip() for part in candidate.split("|")]
+    head = parts[0]
+    meta_parts = parts[1:]
+    if not head:
+        return None
+
+    meta: dict[str, str] = {}
+    for segment in meta_parts:
+        if not segment or ":" not in segment:
+            return None
+        raw_key, raw_val = segment.split(":", 1)
+        clean_key = raw_key.strip()
+        if not clean_key or not _META_KEY_RE.match(clean_key):
+            return None
+        meta[clean_key.lower()] = raw_val.strip()
+
+    bracket_match = _BRACKET_SESSION_HEAD_RE.match(head)
+    if bracket_match:
+        name = bracket_match.group("name").strip()
+        endpoint = bracket_match.group("endpoint").strip()
+        if not name or name.lower() == "colab" or not endpoint:
+            return None
+    elif ":" in head:
+        raw_head_key, raw_head_val = head.split(":", 1)
+        head_key_clean = raw_head_key.strip()
+        head_key_lower = head_key_clean.lower()
+        head_val_clean = raw_head_val.strip()
+
+        is_kv_record = (
+            head_key_lower in _KV_RECORD_HEAD_KEYS
+            or any(k in meta for k in _SESSION_IDENTITY_KEYS)
+        )
+        if is_kv_record:
+            if not meta or not head_key_clean or not _META_KEY_RE.match(head_key_clean):
+                return None
+            all_fields: dict[str, str] = {head_key_lower: head_val_clean, **meta}
+            name = (
+                all_fields.get("session")
+                or all_fields.get("name")
+                or all_fields.get("session_name")
+                or ""
+            ).strip()
+            endpoint = (all_fields.get("endpoint") or "").strip()
+            if (
+                not name
+                or name.lower() == "colab"
+                or not endpoint
+                or any(ch.isspace() for ch in endpoint)
+            ):
+                return None
+            meta = {k: v for k, v in all_fields.items() if k not in _SESSION_IDENTITY_KEYS}
+        else:
+            colon_match = _COLON_SESSION_HEAD_RE.match(head)
+            if not colon_match:
+                return None
+            name = colon_match.group("name").strip()
+            endpoint = colon_match.group("endpoint").strip()
+            if not name or name.lower() in _NON_SESSION_COLON_PREFIXES or not endpoint:
+                return None
+            if not _ENDPOINT_TOKEN_RE.match(endpoint):
+                return None
+    else:
+        return None
+
+    hw = meta.get("hardware") or meta.get("gpu") or meta.get("accelerator") or ""
+    shape = meta.get("shape") or meta.get("machine_shape") or meta.get("machine shape") or ""
+    variant = meta.get("variant") or meta.get("runtime") or ""
+
+    orphan = name == "?"
+    managed_prefix = (
+        next((p for p in MANAGED_SESSION_PREFIXES if name.startswith(p)), None)
+        if not orphan
+        else None
+    )
+    extra_fields = {k: v for k, v in meta.items() if k not in _KNOWN_SESSION_META_KEYS}
+    record: dict[str, Any] = {
+        "name": name,
+        "endpoint": endpoint,
+        "gpu": hw,
+        "shape": shape,
+        "variant": variant,
+        "managed_prefix": managed_prefix,
+        "orphan": orphan,
+    }
+    if "status" in extra_fields:
+        record["status"] = extra_fields["status"]
+    if extra_fields:
+        record["extra"] = extra_fields
+    return record
+
+
 def parse_sessions_output(stdout: str) -> list[dict[str, Any]]:
-    """Parse real `colab sessions` output into structured session records.
+    """Parse `colab sessions` output into structured session records (fail-closed on format drift).
 
-    Real colab-cli 0.8.0 line format:
+    Supports:
         [mlr-x] <endpoint> | Hardware: H100 | Shape: Standard | Variant: GPU
-        [?] <endpoint> | Hardware: T4 | Shape: Standard | Variant: GPU
+        [colab] [mlr-x] <endpoint> | Hardware: H100
+        [?] <endpoint> | Variant: GPU | Hardware: T4 | Region: us-central1
+        Session: mlr-x | Endpoint: <endpoint> | Hardware: H100
+        mlr-x: <endpoint> | Hardware: H100
 
-    Lines starting with `[colab]` are ignored.
+    - Tolerates reordered, omitted, or extra pipe-separated `Key: Value` columns.
+    - Checks live session lines before benign banners so `[colab] [name] <ep>` is never skipped.
+    - Strictly matches genuine empty-sessions notices and rejects error/status text such as
+      `No session data available: HTTP 503`.
+    - Fails closed by raising `OperatorError(ErrorClass.UNKNOWN, retryable=False)` on non-empty
+      unparseable output so `stop --verify` can never falsely report a live VM as stopped.
     """
     text = (stdout or "").strip()
     if not text:
         return []
-    lowered = text.lower()
-    if "no active session" in lowered or "no sessions" in lowered:
-        return []
 
     sessions: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
+    unparsed_lines: list[str] = []
+    saw_empty_notice = False
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("[colab]"):
+        if not line:
+            continue
+        if _EMPTY_SESSIONS_RE.match(line):
+            saw_empty_notice = True
             continue
 
-        match = _REAL_SESSION_RE.match(line)
-        if not match:
+        parsed = _parse_session_line(line)
+        if parsed is not None:
+            key = (parsed["name"], parsed["endpoint"])
+            if key not in seen_keys:
+                seen_keys.add(key)
+                sessions.append(parsed)
             continue
 
-        name = match.group("name").strip()
-        endpoint = match.group("endpoint").strip()
-        hw = match.group("hw").strip()
-        shape = match.group("shape").strip()
-        variant = match.group("variant").strip()
-
-        key = (name, endpoint)
-        if key in seen_keys:
+        if _SESSION_BANNER_OR_WARNING_RE.match(line) and not _SESSION_FETCH_ERROR_WARNING_RE.search(
+            line
+        ):
             continue
-        seen_keys.add(key)
 
-        orphan = name == "?"
-        managed_prefix = (
-            next((p for p in MANAGED_SESSION_PREFIXES if name.startswith(p)), None)
-            if not orphan
-            else None
+        unparsed_lines.append(line)
+
+    if unparsed_lines:
+        raise OperatorError(
+            ErrorClass.UNKNOWN,
+            f"Failed to parse `colab sessions` output ({len(unparsed_lines)} unrecognized line(s)): "
+            f"{unparsed_lines[0]!r}",
+            retryable=False,
+            raw_output=text,
+            details={"unparsed_lines": unparsed_lines},
         )
-        sessions.append(
-            {
-                "name": name,
-                "endpoint": endpoint,
-                "gpu": hw,
-                "shape": shape,
-                "variant": variant,
-                "managed_prefix": managed_prefix,
-                "orphan": orphan,
-            }
+
+    if not sessions and not saw_empty_notice:
+        raise OperatorError(
+            ErrorClass.UNKNOWN,
+            "Failed to parse `colab sessions` output: non-empty output contained neither active "
+            f"sessions nor an empty-sessions notice. Raw output: {text!r}",
+            retryable=False,
+            raw_output=text,
         )
 
     return sessions
@@ -260,11 +457,12 @@ def parse_sessions_output(stdout: str) -> list[dict[str, Any]]:
 def list_sessions(
     config: OperatorConfig | None = None,
     *,
-    timeout_s: float = 60.0,
+    timeout_s: float = DEFAULT_LIST_SESSIONS_TIMEOUT_S,
+    retries: int = DEFAULT_LIST_SESSIONS_RETRIES,
     run_fn: Callable[..., ColabResult] = run_colab,
 ) -> list[dict[str, Any]]:
     """Run `colab sessions` and return parsed active sessions."""
-    res = run_fn(["sessions"], config=config, timeout_s=timeout_s)
+    res = run_fn(["sessions"], config=config, timeout_s=timeout_s, retries=retries)
     return parse_sessions_output(res.stdout)
 
 
@@ -429,26 +627,51 @@ def stop_session(
         if expected_endpoint and expected_endpoint.strip():
             target_endpoints.add(expected_endpoint.strip())
         else:
+            from colab_operator.ownership import (
+                default_colab_cli_config_path,
+                read_session_endpoint_from_config,
+            )
+
             try:
-                pre_active = list_sessions(config=config, run_fn=run_fn)
+                explicit_cfg = (
+                    config.colab_config.strip()
+                    if config is not None and config.colab_config and config.colab_config.strip()
+                    else ""
+                )
+                local_cfg_path: str | Path = (
+                    explicit_cfg if explicit_cfg else default_colab_cli_config_path()
+                )
+                cfg_ep = read_session_endpoint_from_config(local_cfg_path, session)
+                if cfg_ep:
+                    target_endpoints.add(cfg_ep)
+            except Exception:
+                pass
+
+        if not target_endpoints:
+            try:
+                pre_active = list_sessions(
+                    config=config,
+                    timeout_s=PRE_STOP_LIST_TIMEOUT_S,
+                    retries=PRE_STOP_LIST_RETRIES,
+                    run_fn=run_fn,
+                )
                 for item in pre_active:
                     if item.get("name") == session and isinstance(item.get("endpoint"), str):
                         ep = item["endpoint"].strip()
                         if ep:
                             target_endpoints.add(ep)
-            except OperatorError as pre_exc:
-                if pre_exc.error_class == ErrorClass.AUTH:
+            except Exception as pre_exc:
+                if isinstance(pre_exc, OperatorError) and pre_exc.error_class == ErrorClass.AUTH:
                     raise
-        if not target_endpoints and config is not None and config.colab_config:
-            from colab_operator.ownership import read_session_endpoint_from_config
-
-            cfg_ep = read_session_endpoint_from_config(config.colab_config, session)
-            if cfg_ep:
-                target_endpoints.add(cfg_ep)
 
     already_gone = False
     try:
-        run_fn(["stop", "-s", session], config=config, timeout_s=60.0)
+        run_fn(
+            ["stop", "-s", session],
+            config=config,
+            timeout_s=STOP_COMMAND_TIMEOUT_S,
+            retries=STOP_COMMAND_RETRIES,
+        )
     except OperatorError as exc:
         if exc.error_class == ErrorClass.NOT_FOUND:
             already_gone = True
@@ -458,8 +681,23 @@ def stop_session(
     verified = not verify
     last_active: list[dict[str, Any]] = []
     if verify:
-        for attempt in range(max(1, retries)):
-            active = list_sessions(config=config, run_fn=run_fn)
+        total_attempts = max(1, retries)
+        for attempt in range(total_attempts):
+            try:
+                active = list_sessions(
+                    config=config,
+                    timeout_s=VERIFY_STOP_LIST_TIMEOUT_S,
+                    retries=VERIFY_STOP_LIST_RETRIES,
+                    run_fn=run_fn,
+                )
+            except OperatorError as verify_exc:
+                if (
+                    verify_exc.error_class == ErrorClass.TRANSIENT
+                    and attempt + 1 < total_attempts
+                ):
+                    sleep_fn(poll_interval_s)
+                    continue
+                raise
             last_active = active
             name_present = any(s.get("name") == session for s in active)
             endpoint_present = bool(
@@ -473,14 +711,19 @@ def stop_session(
             if not name_present and not endpoint_present:
                 verified = True
                 break
-            if attempt + 1 < retries:
+            if attempt + 1 < total_attempts:
                 sleep_fn(poll_interval_s)
 
     usage_after: dict[str, Any] | None = None
     try:
         from colab_operator.usage import get_usage
 
-        usage_after = get_usage(config=config, run_fn=run_fn).to_dict()
+        usage_after = get_usage(
+            config=config,
+            timeout_s=POST_STOP_USAGE_TIMEOUT_S,
+            retries=POST_STOP_USAGE_RETRIES,
+            run_fn=run_fn,
+        ).to_dict()
     except OperatorError as exc:
         if exc.error_class == ErrorClass.AUTH:
             raise

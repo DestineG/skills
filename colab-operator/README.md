@@ -14,28 +14,28 @@ Windows-enhanced Colab VM lifecycle and remote background-job operator wrapping 
 
 ```powershell
 # Check environment & auth
-uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator doctor --json
+uv run --project "<SKILL_DIR>" colab-operator doctor --json
 
 # Check compute-unit balance & burn rate
-uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator usage --json
+uv run --project "<SKILL_DIR>" colab-operator usage --json
 
 # List active sessions
-uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator sessions --json
+uv run --project "<SKILL_DIR>" colab-operator sessions --json
 
 # Acquire GPU by priority
-uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator acquire -s mlr-exp-a1 --priority H100,G4,A100 --max-wait 4h --poll 120s --json
+uv run --project "<SKILL_DIR>" colab-operator acquire -s mlr-exp-a1 --priority H100,G4,A100 --max-wait 4h --poll 120s --json
 
 # Stop with verification
-uv run --project "D:\Projects\tools\skills\colab-operator" colab-operator stop -s mlr-exp-a1 --verify --json
+uv run --project "<SKILL_DIR>" colab-operator stop -s mlr-exp-a1 --verify --json
 ```
 
 ## Configuration
 
-Precedence: CLI flags > environment variables (`COLAB_OP_PROXY`, `COLAB_BIN`, `COLAB_CLI_CONFIG`, `COLAB_OP_AUTH`) > `%USERPROFILE%\.config\colab-operator\config.toml`.
+Precedence: CLI flags > environment variables (`COLAB_OP_PROXY`, `COLAB_BIN`, `COLAB_CLI_CONFIG`, `COLAB_OP_AUTH`, `COLAB_OPERATOR_ACCOUNT_LOCK`, `COLAB_OPERATOR_ACCOUNT_LOCK_TIMEOUT`) > `%USERPROFILE%\.config\colab-operator\config.toml`.
 
 Example `config.toml`:
 ```toml
-proxy = "http://127.0.0.1:7897"
+# proxy = "http://127.0.0.1:<port>"  # optional
 auth = "oauth2"
 ```
 
@@ -44,5 +44,5 @@ auth = "oauth2"
 All tests are 100% offline using mocked subprocess calls and real CLI output fixtures:
 
 ```powershell
-uv run --project "D:\Projects\tools\skills\colab-operator" pytest -v
+uv run --project "<SKILL_DIR>" pytest -v
 ```

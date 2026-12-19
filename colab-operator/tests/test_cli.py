@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +14,33 @@ from typer.testing import CliRunner
 
 from colab_operator import cli
 from colab_operator.errors import ErrorClass, ExitCode, OperatorError
+from colab_operator.ownership import (
+    ACCOUNT_LOCK_ENV,
+    ACCOUNT_LOCK_TIMEOUT_ENV,
+    DEFAULT_ACCOUNT_LOCK_TIMEOUT_S,
+    SIBLING_CONFIG_DIR_ENV,
+    SIBLING_CONFIGS_ENV,
+)
 from colab_operator.usage import UsageInfo
 
 runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cli_operator_env() -> Any:
+    """Prevent host COLAB_OPERATOR_* env vars from leaking into CLI tests."""
+    with pytest.MonkeyPatch.context() as mp:
+        for env_key in (
+            ACCOUNT_LOCK_ENV,
+            ACCOUNT_LOCK_TIMEOUT_ENV,
+            SIBLING_CONFIGS_ENV,
+            SIBLING_CONFIG_DIR_ENV,
+        ):
+            mp.delenv(env_key, raising=False)
+        for key in list(os.environ):
+            if key.startswith("COLAB_OPERATOR_"):
+                mp.delenv(key, raising=False)
+        yield
 
 
 def test_cli_usage_json_success(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -283,8 +309,10 @@ def test_cli_job_wait_forwards_keepalive_and_disconnect_threshold(monkeypatch: p
 
 
 def test_skill_docs_enforce_long_task_runner_rule() -> None:
-    """Both colab-operator and colab-ml-runner SKILL.md document the >10min colab-ml-runner rule."""
-    op_skill = (Path(__file__).parent.parent / "SKILL.md").read_text(encoding="utf-8")
+    """Both SKILL.md and README.md stay portable and document required flags."""
+    skill_root = Path(__file__).parent.parent
+    op_skill = (skill_root / "SKILL.md").read_text(encoding="utf-8")
+    op_readme = (skill_root / "README.md").read_text(encoding="utf-8")
     assert "超过 10 分钟" in op_skill
     assert "colab-ml-runner" in op_skill
     assert "--keepalive" in op_skill
@@ -293,7 +321,17 @@ def test_skill_docs_enforce_long_task_runner_rule() -> None:
     assert "--sibling-config-dir" in op_skill
     assert "--sibling-recheck" in op_skill
     assert "--account-lock" in op_skill
+    assert "--account-lock-timeout" in op_skill
     assert "COLAB_OPERATOR_SIBLING_CONFIGS" in op_skill
+    assert "COLAB_OPERATOR_ACCOUNT_LOCK_TIMEOUT" in op_skill
+
+    for doc_name, content in (("SKILL.md", op_skill), ("README.md", op_readme)):
+        assert not re.search(r"[A-Za-z]:\\(?:Projects|Users)\\", content), (
+            f"Hardcoded machine-specific path in {doc_name}"
+        )
+        assert not re.search(r"127\.0\.0\.1:\d+", content), (
+            f"Hardcoded local proxy port in {doc_name}"
+        )
 
 
 def test_cli_acquire_forwards_sibling_and_account_lock_options(
@@ -366,3 +404,89 @@ def test_static_no_reverse_dependency_on_colab_ml_runner() -> None:
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 assert not mod.startswith("colab_ml_runner"), f"Forbidden import-from in {py_file}"
+
+
+def test_cli_acquire_account_lock_timeout_precedence_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Medium #5: CLI `--account-lock-timeout` and `COLAB_OPERATOR_ACCOUNT_LOCK_TIMEOUT` precedence & validation."""
+    captured: dict[str, Any] = {}
+
+    def fake_acquire(**kw: Any) -> dict[str, Any]:
+        captured.clear()
+        captured.update(kw)
+        return {
+            "session": kw["session"],
+            "gpu": "H100",
+            "nvidia_smi_name": "NVIDIA H100 80GB HBM3",
+            "reused": False,
+            "attempts": [],
+            "waited_s": 0.1,
+            "usage_before": None,
+            "usage_after": None,
+        }
+
+    monkeypatch.setattr(cli, "acquire_session", fake_acquire)
+
+    # 1. Default when neither CLI nor env is set -> DEFAULT_ACCOUNT_LOCK_TIMEOUT_S.
+    res_default = runner.invoke(
+        cli.app,
+        ["acquire", "-s", "mlr-lock-def", "--priority", "H100", "--json"],
+    )
+    assert res_default.exit_code == ExitCode.OK
+    assert captured["account_lock_timeout_s"] == DEFAULT_ACCOUNT_LOCK_TIMEOUT_S
+
+    # 2. Env fallback when CLI option omitted.
+    monkeypatch.setenv(ACCOUNT_LOCK_TIMEOUT_ENV, "2m")
+    res_env = runner.invoke(
+        cli.app,
+        ["acquire", "-s", "mlr-lock-env", "--priority", "H100", "--json"],
+    )
+    assert res_env.exit_code == ExitCode.OK
+    assert captured["account_lock_timeout_s"] == 120.0
+
+    # 3. CLI option overrides env var.
+    res_cli = runner.invoke(
+        cli.app,
+        [
+            "acquire",
+            "-s",
+            "mlr-lock-cli",
+            "--priority",
+            "H100",
+            "--account-lock-timeout",
+            "45s",
+            "--json",
+        ],
+    )
+    assert res_cli.exit_code == ExitCode.OK
+    assert captured["account_lock_timeout_s"] == 45.0
+
+    # 4. Invalid CLI duration -> USAGE exit code 2 with JSON error.
+    res_bad_cli = runner.invoke(
+        cli.app,
+        [
+            "acquire",
+            "-s",
+            "mlr-lock-bad",
+            "--priority",
+            "H100",
+            "--account-lock-timeout=-5s",
+            "--json",
+        ],
+    )
+    assert res_bad_cli.exit_code == ExitCode.USAGE
+    bad_cli_payload = json.loads(res_bad_cli.stdout.strip())
+    assert bad_cli_payload["ok"] is False
+    assert bad_cli_payload["error"]["class"] == "USAGE"
+
+    # 5. Invalid env duration -> USAGE exit code 2 with JSON error.
+    monkeypatch.setenv(ACCOUNT_LOCK_TIMEOUT_ENV, "not-a-duration")
+    res_bad_env = runner.invoke(
+        cli.app,
+        ["acquire", "-s", "mlr-lock-bad-env", "--priority", "H100", "--json"],
+    )
+    assert res_bad_env.exit_code == ExitCode.USAGE
+    bad_env_payload = json.loads(res_bad_env.stdout.strip())
+    assert bad_env_payload["ok"] is False
+    assert bad_env_payload["error"]["class"] == "USAGE"

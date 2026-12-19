@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -166,8 +167,10 @@ def load_config(
 
 def parse_duration(value: str | int | float) -> float:
     """Parse a duration string such as '4h', '120s', '10m', '1h30m', or plain seconds into float seconds."""
+    if isinstance(value, bool):
+        raise OperatorError(ErrorClass.USAGE, f"Invalid duration format: '{value}'")
     if isinstance(value, (int, float)):
-        if value < 0:
+        if not math.isfinite(value) or value < 0:
             raise OperatorError(ErrorClass.USAGE, f"Duration must be non-negative, got {value}")
         return float(value)
 
