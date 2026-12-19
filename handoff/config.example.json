@@ -1,4 +1,5 @@
 {
-  "handoff_dir": "D:\\Projects\\notes\\handoffs",
+  "handoff_dir": "~/handoffs",
+  "lock_timeout": 10.0,
   "stale_days": 14
 }

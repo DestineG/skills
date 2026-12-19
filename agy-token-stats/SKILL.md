@@ -9,28 +9,30 @@ Offline, zero-dependency Python CLI (`uv run python`) that parses local Antigrav
 
 ## Quick Commands
 
+Replace `<SKILL_DIR>` with the directory containing this file. For `config init`, use your subscription start time for `<ISO-8601-timestamp>` and your renewal day for `--billing-day`. The example configuration uses `2026-01-01T00:00:00+08:00` and day `1` for illustration.
+
 ```powershell
 # 1. Default: usage since Ultra subscription start (grouped by official / third_party / unknown)
-uv run python D:\Projects\tools\skills\agy-token-stats\scripts\agy_token_stats.py stats --window ultra
+uv run python "<SKILL_DIR>/scripts/agy_token_stats.py" stats --window ultra
 
 # 2. Only official group (Gemini) since Ultra start, with daily trend
-uv run python D:\Projects\tools\skills\agy-token-stats\scripts\agy_token_stats.py stats --window ultra --group official --by-day
+uv run python "<SKILL_DIR>/scripts/agy_token_stats.py" stats --window ultra --group official --by-day
 
 # 3. Current monthly billing cycle, today, or last 7 days
-uv run python D:\Projects\tools\skills\agy-token-stats\scripts\agy_token_stats.py stats --window cycle --by-day
-uv run python D:\Projects\tools\skills\agy-token-stats\scripts\agy_token_stats.py stats --window today
-uv run python D:\Projects\tools\skills\agy-token-stats\scripts\agy_token_stats.py stats --window 7d --top 5
+uv run python "<SKILL_DIR>/scripts/agy_token_stats.py" stats --window cycle --by-day
+uv run python "<SKILL_DIR>/scripts/agy_token_stats.py" stats --window today
+uv run python "<SKILL_DIR>/scripts/agy_token_stats.py" stats --window 7d --top 5
 
 # 4. Custom date range or JSON output for downstream processing
-uv run python D:\Projects\tools\skills\agy-token-stats\scripts\agy_token_stats.py stats --from 2026-12-03 --to 2026-12-05 --format json
+uv run python "<SKILL_DIR>/scripts/agy_token_stats.py" stats --from 2026-01-01 --to 2026-01-03 --format json
 
 # 5. Environment & model discovery self-check
-uv run python D:\Projects\tools\skills\agy-token-stats\scripts\agy_token_stats.py doctor
+uv run python "<SKILL_DIR>/scripts/agy_token_stats.py" doctor
 
 # 6. Personal config management (~/.agy-token-stats.json)
-uv run python D:\Projects\tools\skills\agy-token-stats\scripts\agy_token_stats.py config show
-uv run python D:\Projects\tools\skills\agy-token-stats\scripts\agy_token_stats.py config validate
-uv run python D:\Projects\tools\skills\agy-token-stats\scripts\agy_token_stats.py config init --ultra-start "2026-12-03T08:54:53+08:00" --billing-day 3
+uv run python "<SKILL_DIR>/scripts/agy_token_stats.py" config show
+uv run python "<SKILL_DIR>/scripts/agy_token_stats.py" config validate
+uv run python "<SKILL_DIR>/scripts/agy_token_stats.py" config init --ultra-start "<ISO-8601-timestamp>" --billing-day 1
 ```
 
 ## Accounting Rules & Scope

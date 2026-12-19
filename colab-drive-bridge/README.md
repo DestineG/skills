@@ -33,14 +33,16 @@ An incomplete pair exits with `USAGE` (2) before contacting the VM. By default t
 
 ## Quick Start
 
+Replace `<SKILL_DIR>` with the directory containing this README and `pyproject.toml`.
+
 ```powershell
 # 1. One-time Google Drive authorization
 rclone config create gdrive drive
 
 # 2. Check Drive storage
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge drive about --json
+uv run --project "<SKILL_DIR>" colab-drive-bridge drive about --json
 
 # 3. Run unit tests
-Set-Location "D:\Projects\tools\skills\colab-drive-bridge"
+Set-Location "<SKILL_DIR>"
 uv run pytest -v
 ```

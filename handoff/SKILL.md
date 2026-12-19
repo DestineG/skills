@@ -19,10 +19,8 @@ description: >-
 
 ## 存储与脚本
 
-- 存档根目录：默认 `D:\Projects\notes\handoffs\`。它和 skills 仓库是分开的，**绝不能把存档写进 skills 仓库**。目录结构：`active/<slug>.md`、`archive/YYYY-MM/<slug>.md`，`INDEX.md` 由脚本生成，不要手改。
-- 脚本：`<skill_dir>/scripts/handoff.py`，本机路径是 `D:\Projects\tools\skills\handoff\scripts\handoff.py`。只依赖标准库，下面统一写成 `HP`：
-  `uv run python D:\Projects\tools\skills\handoff\scripts\handoff.py <subcommand> ...`
-  没有 uv 时直接用 `python`。
+- 存档根目录：默认 `~/handoffs`。它和 skills 仓库是分开的，**绝不能把存档写进 skills 仓库**。目录结构：`active/<slug>.md`、`archive/YYYY-MM/<slug>.md`，`INDEX.md` 由脚本生成，不要手改。
+- 将 `<SKILL_DIR>` 替换为本文件所在目录。下文用 `HP` 代表 `uv run python "<SKILL_DIR>/scripts/handoff.py"`。脚本只依赖标准库，没有 uv 时可直接用 `python`。
 - 目录解析优先级：`--dir` > 环境变量 `HANDOFF_DIR` > `~/.handoff-config.json` 中的 `handoff_dir` > 默认值。
 - 用你所在工具自带的 shell / 文件读写能力执行即可，本 Skill 不依赖任何特定工具名。
 
@@ -35,7 +33,8 @@ description: >-
 | `HP reindex [--stale-days 14]` | 重建 INDEX |
 
 - `show` 优先读取 active。没有时取最近归档月份中编号最大的版本，同月依次为 `<slug>.md`、`<slug>--2.md`、`<slug>--3.md` 等。可用 `HP show <slug>--2` 指定版本。
-- `save`、`archive`、`reindex` 共用存档根目录的 `.handoff.lock`，等待超过 10 秒会报错。归档时若检测到外部修改，脚本会保留归档副本和当前文件并报错，请先核对两份内容。
+- `save`、`archive`、`reindex` 共用存档根目录的 `.handoff.lock`。等待超时后脚本会报错。超时秒数必须是大于 0 的有限数，按以下优先级取值：`--lock-timeout` > 环境变量 `HANDOFF_LOCK_TIMEOUT` > `~/.handoff-config.json` 中的 `lock_timeout` > 默认值 `10.0`。例如，`HP reindex --lock-timeout 2.5` 最多等待 2.5 秒。
+- 归档时若检测到外部修改，脚本会保留归档副本和当前文件并报错，请先核对两份内容。
 
 ---
 
@@ -87,11 +86,11 @@ git log -3 --oneline
 PowerShell 5.1 必须先设置管道编码，否则中文会变成 `?`：
 ```powershell
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-Get-Content -Raw -Encoding UTF8 $env:TEMP\handoff-<slug>.md | uv run python D:\Projects\tools\skills\handoff\scripts\handoff.py save <slug> --project <p> --summary "<≤25字>" --head <sha7> --source <antigravity|claude-code|codex>
+Get-Content -Raw -Encoding UTF8 $env:TEMP\handoff-<slug>.md | uv run python "<SKILL_DIR>/scripts/handoff.py" save <slug> --project <p> --summary "<≤25字>" --head <sha7> --source <antigravity|claude-code|codex>
 ```
 bash：
 ```bash
-uv run python ~/…/handoff/scripts/handoff.py save <slug> --project <p> --summary "…" --head <sha7> --source claude-code < /tmp/handoff-<slug>.md
+uv run python "<SKILL_DIR>/scripts/handoff.py" save <slug> --project <p> --summary "…" --head <sha7> --source claude-code < /tmp/handoff-<slug>.md
 ```
 脚本如果对字数给出提示，**这只是提示，不是错误**，不用为它删内容。成功后删除临时文件。
 
@@ -138,7 +137,7 @@ uv run python ~/…/handoff/scripts/handoff.py save <slug> --project <p> --summa
 **路径 B：用户说“恢复 <slug/关键词>”或“继续上次的任务”**
 1. 运行 `HP list --format json`。用户没给 slug，或者关键词匹配到多条时，列出 active/paused 让用户选；标了 `stale` 的要说明可能已过期。
 2. 运行 `HP show <slug>`，读出正文。
-3. **漂移校验**：在当前机器上找到仓库。先试 `repo_hint`；找不到就按 remote 在常用目录（如 `D:\Projects\`）里找；还找不到就问用户在哪，或者问是否需要 clone。然后运行 save 第 1 步的那组探测命令，和存档对比：分支是否一致，HEAD 是否一致（不一致就看 `git log <old>..HEAD --oneline`），锚点文件是否存在，距今多少天。
+3. **漂移校验**：在当前机器上找到仓库。先试 `repo_hint`；找不到就按 remote 在常用目录（如 `~/projects`）里找；还找不到就问用户在哪，或者问是否需要 clone。然后运行 save 第 1 步的那组探测命令，和存档对比：分支是否一致，HEAD 是否一致（不一致就看 `git log <old>..HEAD --oneline`），锚点文件是否存在，距今多少天。
 4. 用 3 行简报加差异清单汇报给用户，例如“存档说 X，现场是 Y”。**结论冲突时以现场为准**。
 5. 没有阻塞性差异，就直接执行【下一步】第 1 条；有阻塞性差异，先等用户确认。
 6. 恢复后的会话结束时如果再次 save，沿用同一个 slug，按合并规则更新。

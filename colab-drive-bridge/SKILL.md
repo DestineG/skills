@@ -13,10 +13,10 @@ Automate bi-directional data, environment, dataset, model, and checkpoint flow b
 
 ## Tool Invocation
 
-Run the skill CLI from any working directory using `uv`:
+Replace `<SKILL_DIR>` with the directory containing this file. Run the CLI from any working directory using `uv`.
 
 ```powershell
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge <command>
+uv run --project "<SKILL_DIR>" colab-drive-bridge <command>
 ```
 
 Global options (before subcommand):
@@ -76,48 +76,48 @@ Default remote is `gdrive:` and default hub folder is `colab_hub/`:
 
 ### 1. Inspect & Transfer on Google Drive Locally (No VM Needed)
 ```powershell
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge drive about --json
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge drive snapshots --json
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge drive upload .\plan.toml runs/exp1/plan.toml --json
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge drive exists runs/exp1/plan.toml --json
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge drive cat runs/exp1/plan.toml
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge drive download runs/exp1/plan.toml .\downloaded.toml
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge drive dedupe outputs/run-01 --mode newest
+uv run --project "<SKILL_DIR>" colab-drive-bridge drive about --json
+uv run --project "<SKILL_DIR>" colab-drive-bridge drive snapshots --json
+uv run --project "<SKILL_DIR>" colab-drive-bridge drive upload .\plan.toml runs/exp1/plan.toml --json
+uv run --project "<SKILL_DIR>" colab-drive-bridge drive exists runs/exp1/plan.toml --json
+uv run --project "<SKILL_DIR>" colab-drive-bridge drive cat runs/exp1/plan.toml
+uv run --project "<SKILL_DIR>" colab-drive-bridge drive download runs/exp1/plan.toml .\downloaded.toml
+uv run --project "<SKILL_DIR>" colab-drive-bridge drive dedupe outputs/run-01 --mode newest
 ```
 
 ### 2. Bootstrap a Colab Session
 ```powershell
 colab new -s work --gpu L4
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge bootstrap -s work
+uv run --project "<SKILL_DIR>" colab-drive-bridge bootstrap -s work
 
 # Refresh credentials without reinstalling tools
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge bootstrap -s work --conf-only
+uv run --project "<SKILL_DIR>" colab-drive-bridge bootstrap -s work --conf-only
 ```
 
 ### 3. Atomic Checksummed Snapshot & Restore (`pack` / `unpack`)
 ```powershell
 # Save any directory as an atomic, sha256-checksummed snapshot (zstd level 1-19)
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge pack -s work /content/.venv --name py312-torch --note "PyTorch + AI Toolkit" --json
+uv run --project "<SKILL_DIR>" colab-drive-bridge pack -s work /content/.venv --name py312-torch --note "PyTorch + AI Toolkit" --json
 
 # Restore on a brand-new VM (stages, verifies sha256, checks python_version mismatch)
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge unpack -s work --name py312-torch --json
+uv run --project "<SKILL_DIR>" colab-drive-bridge unpack -s work --name py312-torch --json
 
 # Overwrite existing directory or stream-extract (skips sha256):
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge unpack -s work --name py312-torch --force
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge unpack -s work --name py312-torch --stream
+uv run --project "<SKILL_DIR>" colab-drive-bridge unpack -s work --name py312-torch --force
+uv run --project "<SKILL_DIR>" colab-drive-bridge unpack -s work --name py312-torch --stream
 ```
 
 ### 4. Direct Push / Pull & Background Prefetch
 ```powershell
 # Pull model weights from Drive to Colab SSD
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge pull -s work models/flux-dev /content/models/flux-dev
+uv run --project "<SKILL_DIR>" colab-drive-bridge pull -s work models/flux-dev /content/models/flux-dev
 
 # Background prefetch + wait
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge pull -s work models/qwen7b /content/models/qwen7b --background --tag prefetch-qwen --json
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge jobs wait -s work --tag prefetch-qwen --json
+uv run --project "<SKILL_DIR>" colab-drive-bridge pull -s work models/qwen7b /content/models/qwen7b --background --tag prefetch-qwen --json
+uv run --project "<SKILL_DIR>" colab-drive-bridge jobs wait -s work --tag prefetch-qwen --json
 
 # Push outputs from Colab to Drive (destructive --sync requires --yes)
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge push -s work /content/output outputs/run-01
+uv run --project "<SKILL_DIR>" colab-drive-bridge push -s work /content/output outputs/run-01
 ```
 
 ### 5. Periodic Auto-Backup + Quiet Pause + Safe Stop
@@ -128,14 +128,14 @@ By default, backup failure still stops the VM. Use `--keep-on-fail` to keep it r
 
 ```powershell
 # Start background checkpoint sync every 3 minutes
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge watch start -s work /content/output run-01 --interval 180
+uv run --project "<SKILL_DIR>" colab-drive-bridge watch start -s work /content/output run-01 --interval 180
 
 # Pause during latency benchmarks, then resume
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge watch pause -s work --tag default
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge watch resume -s work --tag default
+uv run --project "<SKILL_DIR>" colab-drive-bridge watch pause -s work --tag default
+uv run --project "<SKILL_DIR>" colab-drive-bridge watch resume -s work --tag default
 
 # Stop the VM only after the final push succeeds
-uv run --project "D:\Projects\tools\skills\colab-drive-bridge" colab-drive-bridge finish -s work --src /content/output --dest run-01 --keep-on-fail --json
+uv run --project "<SKILL_DIR>" colab-drive-bridge finish -s work --src /content/output --dest run-01 --keep-on-fail --json
 ```
 
 ## Rules & Safety Guardrails (Exit Code 8)

@@ -24,10 +24,10 @@ Extracts subtitles (preferred when available) or compact speech-optimized audio 
 
 ### Step 1: Fetch metadata + subtitle or compressed audio
 
-Run the unified fetcher via `uv`, writing temporary media into the conversation's scratch directory (e.g. `<Artifact Directory Path>/scratch/video_summarizer/<unique_slug>`):
+Replace `<SKILL_DIR>` with the directory containing this file. Set `<SCRATCH_DIR>` to a temporary media directory for this conversation (e.g. `<Artifact Directory Path>/scratch/video_summarizer/<unique_slug>`).
 
 ```powershell
-uv run --directory D:\Projects\tools\skills\video-summarizer python scripts/fetch.py "<URL>" --out-dir "<SCRATCH_DIR>"
+uv run --directory "<SKILL_DIR>" python scripts/fetch.py "<URL>" --out-dir "<SCRATCH_DIR>"
 ```
 
 Useful flags & optional enhancements:

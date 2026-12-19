@@ -4,9 +4,11 @@ import io
 import json
 import multiprocessing
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,11 +19,16 @@ import handoff as hp
 SAVE = ["save", "task", "--project", "项目", "--summary", "新进展"]
 
 
-@pytest.fixture
-def cli(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(hp, "CONFIG_PATH", tmp_path / "missing.json")
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path, monkeypatch):
+    monkeypatch.delenv("HANDOFF_DIR", raising=False)
+    monkeypatch.delenv("HANDOFF_LOCK_TIMEOUT", raising=False)
+    monkeypatch.setattr(hp, "CONFIG_PATH", tmp_path / ".handoff-config.json")
     monkeypatch.setattr(hp, "configure_stdio", lambda: None)
 
+
+@pytest.fixture
+def cli(tmp_path, monkeypatch, capsys):
     def run(*args, body="", code=0):
         monkeypatch.setattr(sys, "stdin", io.StringIO(body))
         result = hp.main(["--dir", str(tmp_path), *args])
@@ -30,6 +37,66 @@ def cli(tmp_path, monkeypatch, capsys):
         return output
 
     return run
+
+
+@pytest.mark.parametrize("platform", ["nt", "posix"])
+def test_default_dir_uses_home(monkeypatch, platform):
+    # Simulate the platform in handoff without changing pathlib's host OS.
+    monkeypatch.setattr(hp, "os", SimpleNamespace(name=platform, environ=os.environ))
+    assert hp.resolve_handoff_dir(None, {}) == Path.home() / "handoffs"
+    assert not re.search(r"(?i)\b[a-z]:[\\/]+Projects", SCRIPT.read_text(encoding="utf-8"))
+
+
+def test_directory_precedence(tmp_path, monkeypatch, capsys):
+    def listed_dir(expected, *args):
+        assert hp.main(list(args)) == 0
+        assert f"in {expected} (archived:" in capsys.readouterr().out
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    listed_dir(tmp_path / "handoffs", "list")
+    hp.CONFIG_PATH.write_text(json.dumps({"handoff_dir": str(tmp_path / "cfg")}), encoding="utf-8")
+    listed_dir(tmp_path / "cfg", "list")
+    monkeypatch.setenv("HANDOFF_DIR", str(tmp_path / "env"))
+    listed_dir(tmp_path / "env", "list")
+    listed_dir(tmp_path / "cli", "--dir", str(tmp_path / "cli"), "list")
+    listed_dir(tmp_path / "cli", "list", "--dir", str(tmp_path / "cli"))
+
+
+def test_lock_timeout_precedence(cli, monkeypatch):
+    timeouts = []
+    store_lock = hp.store_lock
+
+    def observe(base_dir, timeout):
+        timeouts.append(timeout)
+        return store_lock(base_dir, timeout)
+
+    monkeypatch.setattr(hp, "store_lock", observe)
+    cli("reindex")
+    hp.CONFIG_PATH.write_text('{"lock_timeout": 3.5}', encoding="utf-8")
+    cli("reindex")
+    monkeypatch.setenv("HANDOFF_LOCK_TIMEOUT", "2")
+    cli("reindex")
+    monkeypatch.setenv("HANDOFF_LOCK_TIMEOUT", "invalid")
+    cli("--lock-timeout", "1.25", "reindex")
+    cli("reindex", "--lock-timeout", "0.5")
+    assert timeouts == [10.0, 3.5, 2.0, 1.25, 0.5]
+
+
+@pytest.mark.parametrize("source", ["--lock-timeout", "HANDOFF_LOCK_TIMEOUT", "lock_timeout"])
+@pytest.mark.parametrize("value", [0, -1, "bad", "nan", "inf", True, None])
+def test_invalid_lock_timeout(source, value, tmp_path, monkeypatch, capsys):
+    args = ["--dir", str(tmp_path), "reindex"]
+    if source == "--lock-timeout":
+        args.extend([source, str(value)])
+    elif source == "HANDOFF_LOCK_TIMEOUT":
+        monkeypatch.setenv(source, str(value))
+    else:
+        hp.CONFIG_PATH.write_text(json.dumps({source: value}), encoding="utf-8")
+    with pytest.raises(SystemExit) as error:
+        hp.main(args)
+    assert error.value.code == 2
+    assert f"{source} must be" in capsys.readouterr().err
+    assert not (tmp_path / ".handoff.lock").exists()
 
 
 def _competing_writer(store, args, waiting):
@@ -101,12 +168,11 @@ def test_overlapping_writers(cli, tmp_path, monkeypatch, first, second):
 
 
 @pytest.mark.parametrize("command", [SAVE, ["archive", "task"], ["reindex"]])
-def test_contention_times_out_without_mutations(cli, tmp_path, monkeypatch, command):
+def test_contention_times_out_without_mutations(cli, tmp_path, command):
     cli(*SAVE, body="original")
     before = {p: p.read_bytes() for p in tmp_path.rglob("*.md")}
-    monkeypatch.setattr(hp, "LOCK_TIMEOUT", 0.05)
     with hp.store_lock(tmp_path):
-        error = cli(*command, body="overwrite", code=1).err
+        error = cli(*command, "--lock-timeout", "0.05", body="overwrite", code=1).err
         assert "timed out waiting for handoff store lock" in error
         assert {p: p.read_bytes() for p in tmp_path.rglob("*.md")} == before
     assert hp.rebuild_index(tmp_path, 14) == (1, 0)

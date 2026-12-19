@@ -1,7 +1,7 @@
 """Unit tests for proxy-monitor (zero live network: all curl/socket I/O is mocked).
 
 Run:
-    uv run python -m unittest discover -s D:\\Projects\\tools\\skills\\proxy-monitor\\tests -v
+    uv run python -m unittest discover -s proxy-monitor/tests -v
 """
 
 from __future__ import annotations

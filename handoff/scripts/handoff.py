@@ -7,6 +7,7 @@ import argparse
 import datetime as dt
 import errno
 import json
+import math
 import os
 import re
 import sys
@@ -22,7 +23,7 @@ else:
 
 DEFAULT_STALE_DAYS = 14
 SOFT_BUDGET_UNITS = 450
-LOCK_TIMEOUT = 10.0
+DEFAULT_LOCK_TIMEOUT = 10.0
 CONFIG_PATH = Path.home() / ".handoff-config.json"
 
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
@@ -102,9 +103,29 @@ def resolve_handoff_dir(cli_dir: str | None, config: dict[str, Any]) -> Path:
     cfg_dir = config.get("handoff_dir")
     if isinstance(cfg_dir, str) and cfg_dir.strip():
         return Path(cfg_dir.strip()).expanduser()
-    if os.name == "nt":
-        return Path(r"D:\Projects\notes\handoffs")
     return Path.home() / "handoffs"
+
+
+def resolve_lock_timeout(cli_timeout: str | None, config: dict[str, Any]) -> float:
+    if cli_timeout is not None:
+        source, value = "--lock-timeout", cli_timeout
+    elif "HANDOFF_LOCK_TIMEOUT" in os.environ:
+        source, value = "HANDOFF_LOCK_TIMEOUT", os.environ["HANDOFF_LOCK_TIMEOUT"]
+    elif "lock_timeout" in config:
+        source, value = "lock_timeout", config["lock_timeout"]
+    else:
+        return DEFAULT_LOCK_TIMEOUT
+
+    error = f"{source} must be a finite number of seconds > 0"
+    if isinstance(value, bool):
+        raise ValueError(error)
+    try:
+        timeout = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(error) from None
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(error)
+    return timeout
 
 
 def resolve_stale_days(cli_stale: int | None, config: dict[str, Any]) -> int:
@@ -236,9 +257,9 @@ def _try_lock(lock: BinaryIO) -> bool:
 
 
 @contextmanager
-def store_lock(base_dir: Path) -> Iterator[None]:
+def store_lock(base_dir: Path, timeout: float = DEFAULT_LOCK_TIMEOUT) -> Iterator[None]:
     base_dir.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + LOCK_TIMEOUT
+    deadline = time.monotonic() + timeout
     # Closing releases the OS lock. Keep the file so waiters all lock the same inode.
     with (base_dir / ".handoff.lock").open("a+b") as lock:
         while not _try_lock(lock):
@@ -360,8 +381,10 @@ def escape_md_cell(value: str) -> str:
     return " ".join(value.splitlines()).replace("|", r"\|").strip()
 
 
-def rebuild_index(base_dir: Path, stale_days: int) -> tuple[int, int]:
-    with store_lock(base_dir):
+def rebuild_index(
+    base_dir: Path, stale_days: int, lock_timeout: float = DEFAULT_LOCK_TIMEOUT
+) -> tuple[int, int]:
+    with store_lock(base_dir, lock_timeout):
         (base_dir / "active").mkdir(exist_ok=True)
         return _rebuild_index_locked(base_dir, stale_days)
 
@@ -469,7 +492,7 @@ def cmd_save(args: argparse.Namespace, base_dir: Path, stale_days: int) -> int:
     meta["summary"] = args.summary.strip()
 
     target = base_dir / "active" / f"{slug}.md"
-    with store_lock(base_dir):
+    with store_lock(base_dir, args.lock_timeout):
         atomic_write(target, render_document(meta, body))
         active_count, archived_count = _rebuild_index_locked(base_dir, stale_days)
 
@@ -607,7 +630,7 @@ def cmd_archive(args: argparse.Namespace, base_dir: Path, stale_days: int) -> in
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    with store_lock(base_dir):
+    with store_lock(base_dir, args.lock_timeout):
         return _archive_locked(args, base_dir, stale_days, slug)
 
 
@@ -658,8 +681,8 @@ def _archive_locked(args: argparse.Namespace, base_dir: Path, stale_days: int, s
     return 0
 
 
-def cmd_reindex(_args: argparse.Namespace, base_dir: Path, stale_days: int) -> int:
-    active_count, archived_count = rebuild_index(base_dir, stale_days)
+def cmd_reindex(args: argparse.Namespace, base_dir: Path, stale_days: int) -> int:
+    active_count, archived_count = rebuild_index(base_dir, stale_days, args.lock_timeout)
     print(f"Rebuilt INDEX.md (active={active_count}, archived={archived_count})")
     return 0
 
@@ -669,21 +692,23 @@ def build_parser() -> argparse.ArgumentParser:
         prog="handoff.py",
         description="Minimal session handoff manager (zero third-party dependencies).",
     )
-    parser.add_argument(
-        "--dir",
-        dest="dir_global",
-        default=None,
-        help="Override handoff data directory.",
-    )
-    subparsers = parser.add_subparsers(dest="command", required=True)
 
-    def add_dir_arg(sub: argparse.ArgumentParser) -> None:
+    def add_store_args(sub: argparse.ArgumentParser) -> None:
+        # An omitted subcommand option must preserve the value before the command.
         sub.add_argument(
             "--dir",
-            dest="dir",
-            default=None,
+            default=argparse.SUPPRESS,
             help="Override handoff data directory.",
         )
+        sub.add_argument(
+            "--lock-timeout",
+            metavar="SECONDS",
+            default=argparse.SUPPRESS,
+            help=f"Wait for the store lock for up to SECONDS (> 0, default: {DEFAULT_LOCK_TIMEOUT}).",
+        )
+
+    add_store_args(parser)
+    subparsers = parser.add_subparsers(dest="command", required=True)
 
     # save
     p_save = subparsers.add_parser(
@@ -710,7 +735,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"Kinds: {', '.join(sorted(KNOWN_SECRET_KINDS))}"
         ),
     )
-    add_dir_arg(p_save)
+    add_store_args(p_save)
     p_save.set_defaults(func=cmd_save)
 
     # list
@@ -734,7 +759,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="table",
         help="Output format (default: table)",
     )
-    add_dir_arg(p_list)
+    add_store_args(p_list)
     p_list.set_defaults(func=cmd_list)
 
     # show
@@ -745,7 +770,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include YAML frontmatter instead of stripping it.",
     )
-    add_dir_arg(p_show)
+    add_store_args(p_show)
     p_show.set_defaults(func=cmd_show)
 
     # archive
@@ -758,7 +783,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional one-line completion/archive note.",
     )
-    add_dir_arg(p_archive)
+    add_store_args(p_archive)
     p_archive.set_defaults(func=cmd_archive)
 
     # reindex
@@ -771,7 +796,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Days before marking stale (default: config or {DEFAULT_STALE_DAYS})",
     )
-    add_dir_arg(p_reindex)
+    add_store_args(p_reindex)
     p_reindex.set_defaults(func=cmd_reindex)
 
     return parser
@@ -782,8 +807,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     config = load_user_config()
-    cli_dir = getattr(args, "dir", None) or getattr(args, "dir_global", None)
-    base_dir = resolve_handoff_dir(cli_dir, config)
+    base_dir = resolve_handoff_dir(getattr(args, "dir", None), config)
+    try:
+        args.lock_timeout = resolve_lock_timeout(getattr(args, "lock_timeout", None), config)
+    except ValueError as exc:
+        parser.error(str(exc))
     cli_stale = getattr(args, "stale_days", None)
     stale_days = resolve_stale_days(cli_stale, config)
     try:

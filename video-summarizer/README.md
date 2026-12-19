@@ -32,10 +32,12 @@ video-summarizer/
 
 ## Quick Test
 
+Replace `<SKILL_DIR>` with the directory containing this README and `pyproject.toml`.
+
 ```powershell
 # Bilibili (works without login; set $env:BILIBILI_SESSDATA optionally to unlock AI subtitles)
-uv run --directory D:\Projects\tools\skills\video-summarizer python scripts/fetch.py "https://www.bilibili.com/video/BV1kz1qzgEhE/"
+uv run --directory "<SKILL_DIR>" python scripts/fetch.py "https://www.bilibili.com/video/BV1kz1qzgEhE/"
 
 # YouTube
-uv run --directory D:\Projects\tools\skills\video-summarizer python scripts/fetch.py "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+uv run --directory "<SKILL_DIR>" python scripts/fetch.py "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 ```

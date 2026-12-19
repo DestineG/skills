@@ -10,7 +10,7 @@ Zero-dependency Python 3 stdlib CLI (`uv run python`) that probes a local proxy 
 ## Quick Commands
 
 ```powershell
-$PM = "D:\Projects\tools\skills\proxy-monitor\scripts\proxy_monitor.py"
+$PM = "<SKILL_DIR>/scripts/proxy_monitor.py"
 
 # 1. Instant check of the current exit (≈5s with --quick; full check adds 110s stream + 65s idle + 10 MiB speed)
 uv run python $PM check --quick

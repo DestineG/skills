@@ -1,7 +1,7 @@
 {
   "timezone": "Asia/Shanghai",
-  "ultra_start": "2026-12-03T08:54:53+08:00",
-  "billing_day": 3,
+  "ultra_start": "2026-01-01T00:00:00+08:00",
+  "billing_day": 1,
   "data_root": "~/.gemini/antigravity",
   "groups": {
     "official": [
