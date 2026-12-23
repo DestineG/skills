@@ -31,7 +31,11 @@ def connect(config, timeout):
         except Exception as exc:
             if not auth_rejected(exc):
                 raise
-            if config.endpoint == "auto" and site == "cn":
+            if (
+                config.endpoint == "auto"
+                and site == "cn"
+                and http_status(exc, structured_only=True) in (400, 401)
+            ):
                 continue
             raise RelayError(3, "Token rejected") from None
         require(user.username, "Missing authenticated username", 3)

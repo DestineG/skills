@@ -34,7 +34,7 @@ from .manifest import (
     valid_sha,
     validate,
 )
-from .packer import restore, volume, zstd_backend
+from .packer import push_lock, restore, volume, zstd_backend
 
 
 def target(a, h, c):
@@ -157,16 +157,19 @@ def preflight(a, c):
             "Persistent DEST must be absolute on this host",
         )
         root = checked(a.dest)
-        sandbox = [Path.cwd().resolve()]
-        for key in (
-            "ML_WORK_DIR",
-            "ML_INPUT_DIR",
-            "ML_CODE_DIR",
-            "ML_RESUME_DIR",
-            "ML_OUTPUT_DIR",
-        ):
-            if os.getenv(key):
-                sandbox.append(Path(os.environ[key]).resolve())
+        sandbox = {Path.cwd().resolve()}
+        parents = set()
+        for key, value in os.environ.items():
+            if value and key.startswith("ML_") and key.endswith("_DIR"):
+                path = Path(value).resolve()
+                sandbox.add(path)
+                if path.parent in parents or (
+                    key == "ML_WORK_DIR" and path.name == "work"
+                ):
+                    sandbox.add(path.parent)
+                parents.add(path.parent)
+        if stop := os.getenv("ML_STOP_FILE"):
+            sandbox.add(Path(stop).parent.resolve())
         require(
             root != root.parent and not any(root.is_relative_to(p) for p in sandbox),
             "Persistent DEST must be outside the sandbox",
@@ -199,9 +202,8 @@ def boilerplate(h, repo, items):
 def push(a, h, c, redactor, source):
     repo = a.repo or f"{a.namespace or h.user}/ms-relay-{a.transfer_id}"
     loc = location(h.site, repo, a.transfer_id, bool(a.repo))
-    prefix = loc["remote_prefix"]
-    control = prefix + "manifest.json"
     root, sources = source
+    dest = None
     if a.receipt_out:
         dest = checked(a.receipt_out)
         require(
@@ -227,6 +229,24 @@ def push(a, h, c, redactor, source):
             dry_run=True,
             would_consume_files=list(sources) if a.consume else [],
         )
+    base = checked(a.tmp_dir or tempfile.gettempdir())
+    identity = f"{h.site}\0{repo}\0{loc['remote_prefix']}\0{a.transfer_id}"
+    folder = checked(
+        base / (".ms-relay-push-" + digest(identity.encode())[:16]), root=base
+    )
+    require(
+        not folder.is_relative_to(root) and not root.is_relative_to(folder),
+        "Push staging overlaps source",
+    )
+    require(not dest or not dest.is_relative_to(folder), "Receipt overlaps staging")
+    with push_lock(folder):
+        return _push_locked(a, h, redactor, loc, root, sources, folder, dest)
+
+
+def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
+    repo = loc["repo_id"]
+    prefix = loc["remote_prefix"]
+    control = prefix + "manifest.json"
     # An interrupted auto-pack can have only a few sources left after consume.
     # In that case consult the existing plan before re-evaluating auto mode.
     resume_pack = (
@@ -332,16 +352,7 @@ def push(a, h, c, redactor, source):
             if baseline is not None:
                 m["initial_boilerplate"] = baseline
         sha = checkpoint()
-    base = checked(a.tmp_dir or tempfile.gettempdir())
-    folder = checked(
-        base / (".ms-relay-push-" + digest(a.transfer_id.encode())[:16]), root=base
-    )
-    require(
-        not folder.is_relative_to(root) and not root.is_relative_to(folder),
-        "Push staging overlaps source",
-    )
-    base.mkdir(parents=True, exist_ok=True)
-    if a.resume and folder.exists():
+    if a.resume:
         for part in m["parts"]:
             stale = checked(folder / Path(part["remote_path"]).name, root=folder)
             if stale.exists():
@@ -350,10 +361,6 @@ def push(a, h, c, redactor, source):
                     "Unsafe push staging file",
                 )
                 stale.unlink()
-        try:
-            folder.rmdir()
-        except OSError:
-            pass
     consumed = []
     ends = {}
     for f in m["files"]:

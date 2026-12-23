@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import os
 import shutil
+import stat
 import subprocess
 import tarfile
 from contextlib import contextmanager
@@ -97,6 +98,40 @@ def copy_exact(src, dst, size):
 
 
 @contextmanager
+def push_lock(folder):
+    # Keep the empty lock file between runs. Unlinking it could let another
+    # process lock a new inode while a contender still has the old one open.
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = checked(folder / ".active.lock", root=folder)
+    require(not path.exists() or path.is_file(), "Unsafe push lock")
+    with path.open("a+b") as lock:
+        fd = lock.fileno()
+        info = os.fstat(fd)
+        require(
+            stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0,
+            "Unsafe push lock",
+        )
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise RelayError(8, "Cannot acquire exclusive push lock") from None
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextmanager
 def volume(folder, p, sources, compression, consume):
     names = p["members"]
     expected = (
@@ -106,11 +141,11 @@ def volume(folder, p, sources, compression, consume):
     )
     path = checked(folder / Path(p["remote_path"]).name, root=folder)
     disk_check(folder.parent, expected)
-    folder.mkdir(mode=0o700, exist_ok=True)
     try:
         out = path.open("xb")
     except FileExistsError:
         raise RelayError(8, "Push staging file exists") from None
+    created = os.fstat(out.fileno())
     try:
         with out:
             writer = HashWriter(out)
@@ -154,11 +189,10 @@ def volume(folder, p, sources, compression, consume):
                 writer.hash = hashlib.file_digest(file, "sha256")
         yield path, writer.hash.hexdigest()
     finally:
-        checked(path, root=folder).unlink(missing_ok=True)
-        try:
-            folder.rmdir()
-        except OSError:
-            pass
+        checked(path, root=folder)
+        if path.exists():
+            require(os.path.samestat(created, path.stat()), "Push staging file changed")
+            path.unlink()
 
 
 class BoundedTar(tarfile.TarInfo):

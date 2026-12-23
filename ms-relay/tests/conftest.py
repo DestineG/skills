@@ -122,6 +122,10 @@ def isolated(monkeypatch, tmp_path):
         "ML_INPUT_DIR",
         "ML_RESUME_DIR",
         "ML_CODE_DIR",
+        "ML_CKPT_DIR",
+        "ML_STOP_FILE",
+        "ML_WORK_DIR",
+        "ML_OUTPUT_DIR",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr("time.sleep", lambda seconds: None)

@@ -87,7 +87,8 @@ def recipe(a, c, redactor):
         "--network",
         c.network,
     ]
-    script = ["python3", "../code/" + code]
+    python = a.python or "python3"
+    script = [python, "../code/" + code]
 
     def node(argv, outputs, push=False):
         steps = []
@@ -98,7 +99,11 @@ def recipe(a, c, redactor):
         if push and a.prep_cmd:
             steps.append("(" + a.prep_cmd + ")")
         if steps:
-            select = "PY=$(command -v python3 || command -v python)"
+            select = (
+                "PY=" + shlex.quote(python)
+                if a.python
+                else "PY=$(command -v python3 || command -v python)"
+            )
             argv = [
                 "sh",
                 "-c",
@@ -143,7 +148,7 @@ def recipe(a, c, redactor):
         )
         argv = script + ["pull", target, "../work/payload", *common]
         result = node(
-            ["python3", "-c", ARCHIVER, "../out/" + a.output_archive, *argv],
+            [python, "-c", ARCHIVER, "../out/" + a.output_archive, *argv],
             [a.output_archive],
         )
     else:
@@ -184,7 +189,7 @@ def recipe(a, c, redactor):
         if a.namespace:
             argv += ["--namespace", a.namespace]
         if len(roots) > 1 and not a.prep_cmd:
-            argv = ["python3", "-c", COLLECT, str(len(roots)), *roots, *argv]
+            argv = [python, "-c", COLLECT, str(len(roots)), *roots, *argv]
         result = node(argv, [RECEIPT], True)
         if a.kind == "colab-to-remote":
             dest = a.pull_dest or ""

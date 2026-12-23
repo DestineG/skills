@@ -20,7 +20,7 @@ BASE = [
 ORCH = Path("D:/Projects/tools/ml-orchestrator-v2/src")
 
 
-def make(cli, kind):
+def make(cli, kind, *extra):
     if kind == "ms-to-drive":
         return cli(
             "recipe",
@@ -31,11 +31,13 @@ def make(cli, kind):
             "alice",
             "--transfer-id",
             "demo",
+            *extra,
         )
     return cli(
         "recipe",
         kind,
         *BASE[2:],
+        *extra,
         *(
             ["--prep-cmd", "python prepare.py", "--consume"]
             if kind == "preprocess-to-ms"
@@ -49,11 +51,17 @@ def make(cli, kind):
 @pytest.mark.parametrize(
     "kind", ["drive-to-ms", "preprocess-to-ms", "ms-to-drive", "colab-to-remote"]
 )
-def test_contract(cli, kind, monkeypatch):
-    doc = make(cli, kind)
+@pytest.mark.parametrize("interpreter", [None, "python"])
+def test_contract(cli, kind, monkeypatch, interpreter):
+    doc = make(cli, kind, *(["--python", interpreter] if interpreter else []))
     dag = kind == "colab-to-remote"
     nodes = doc if dag else {"task": doc}
     for node in nodes.values():
+        if kind == "preprocess-to-ms":
+            if interpreter:
+                assert node["command"][2].startswith("PY=python && ")
+        else:
+            assert node["command"][0] == (interpreter or "python3")
         expected = "A100" if dag and node is doc["pull_remote"] else "CPU"
         assert node["needs"] == dict(preferences=[expected], ram_gb=12, disk_gb=60)
         assert (

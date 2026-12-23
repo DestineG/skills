@@ -1,5 +1,8 @@
 import json
+import subprocess
+import sys
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -122,7 +125,11 @@ def test_one_volume(cli, store, src, tmp_path):
 
     def upload(**kw):
         if kw["path_in_repo"] != "manifest.json":
-            assert len([p for p in folder.rglob("*") if p.is_file()]) == 1
+            part = kw["path_or_fileobj"]
+            assert {p for p in folder.rglob("*") if p.is_file()} == {
+                part,
+                part.parent / ".active.lock",
+            }
         store.upload(**kw)
 
     store.api.upload_file.side_effect = upload
@@ -140,7 +147,85 @@ def test_one_volume(cli, store, src, tmp_path):
         "gzip",
         rc=3,
     )
-    assert not list(folder.iterdir())
+    remaining = [p for p in folder.rglob("*") if p.is_file()]
+    assert len(remaining) == 1 and remaining[0].name == ".active.lock"
+    assert remaining[0].stat().st_size == 0
+
+
+@pytest.mark.parametrize("other,rc", [("shareB", 0), ("shareA", 8)])
+def test_concurrent_push(cli, store, tmp_path, src, other, rc):
+    # Pause the first writer inside upload, while the live part is on disk.
+    child = """
+import sys
+from unittest.mock import patch
+from conftest import Store, main
+store = Store()
+with patch('modelscope_hub.api.HubApi', return_value=store.api):
+    code = main(sys.argv[1:])
+if code:
+    store.api.create_repo.assert_not_called()
+else:
+    assert store.data['relays/demo/data/parts/000000.part'] == b'other'
+sys.exit(code)
+"""
+    base = tmp_path / "shared"
+    second = tmp_path / "second"
+    second.write_bytes(b"other")
+    args = ["--transfer-id", "demo", "--tmp-dir", str(base), "--resume"]
+    results = []
+
+    def upload(**kw):
+        if kw["path_in_repo"].endswith("000000.part"):
+            active = kw["path_or_fileobj"]
+            assert active.read_bytes() == b"alpha"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    child,
+                    "push",
+                    str(second),
+                    "--repo",
+                    f"alice/{other}",
+                    *args,
+                    "--json",
+                ],
+                cwd=Path(__file__).parent,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            results.append(result)
+            assert active.read_bytes() == b"alpha"
+        store.upload(**kw)
+
+    store.api.upload_file.side_effect = upload
+    cli("push", src, "--repo", "alice/shareA", *args)
+    assert len(results) == 1
+    result = results[0]
+    assert result.returncode == rc, (result.stdout, result.stderr)
+    if rc:
+        assert json.loads(result.stdout)["error"]["class"] == "GUARDRAIL"
+    assert store.data["relays/demo/data/parts/000000.part"] == b"alpha"
+    assert not list(base.rglob("*.part"))
+    assert len(list(base.rglob(".active.lock"))) == (1 if rc else 2)
+
+
+def test_push_cleanup_rejects_replaced_volume(cli, store, tmp_path, src):
+    replacement = tmp_path / "other"
+    replacement.write_bytes(b"foreign")
+    replaced = []
+
+    def upload(**kw):
+        store.upload(**kw)
+        if kw["path_in_repo"].endswith("000000.part"):
+            active = kw["path_or_fileobj"]
+            replacement.replace(active)
+            replaced.append(active)
+
+    store.api.upload_file.side_effect = upload
+    cli("push", src, "--transfer-id", "demo", rc=8)
+    assert replaced[0].read_bytes() == b"foreign"
 
 
 def test_disk_space(cli, store, src, tmp_path, monkeypatch):

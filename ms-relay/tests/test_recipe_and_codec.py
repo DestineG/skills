@@ -71,6 +71,8 @@ def test_cross_os_dag(cli, dest):
         "ML_CODE_DIR",
         "ML_RESUME_DIR",
         "ML_OUTPUT_DIR",
+        "ML_CKPT_DIR",
+        "ML_STOP_FILE",
         "cwd",
     ],
 )
@@ -79,6 +81,8 @@ def test_runtime_sandbox(cli, store, tmp_path, monkeypatch, key):
     folder.mkdir()
     if key == "cwd":
         monkeypatch.chdir(folder)
+    elif key == "ML_STOP_FILE":
+        monkeypatch.setenv(key, str(folder / "STOP"))
     else:
         monkeypatch.setenv(key, str(folder))
     cli("pull", REPO, folder / "dest", "--require-persistent-dest", rc=8)
@@ -86,7 +90,46 @@ def test_runtime_sandbox(cli, store, tmp_path, monkeypatch, key):
     assert not (folder / "dest").exists()
 
 
-def test_host_paths(cli, store, tmp_path, pushed):
+@pytest.mark.parametrize("layout", ["full", "work_only", "siblings_only"])
+def test_whole_sandbox(cli, store, tmp_path, pushed, monkeypatch, layout):
+    root = tmp_path / "sandbox"
+    for name in (
+        "work",
+        "ckpt",
+        "control",
+        "sibling",
+        "inputs",
+        "code",
+        "out",
+        "resume",
+    ):
+        (root / name).mkdir(parents=True)
+    monkeypatch.chdir(root / "work")
+    if layout != "siblings_only":
+        monkeypatch.setenv("ML_WORK_DIR", str(root / "work"))
+    if layout != "work_only":
+        monkeypatch.setenv("ML_INPUT_DIR", str(root / "inputs"))
+        monkeypatch.setenv("ML_CODE_DIR", str(root / "code"))
+    if layout == "full":
+        monkeypatch.setenv("ML_OUTPUT_DIR", str(root / "out"))
+        monkeypatch.setenv("ML_RESUME_DIR", str(root / "resume"))
+        monkeypatch.setenv("ML_CKPT_DIR", str(root / "ckpt"))
+        monkeypatch.setenv("ML_STOP_FILE", str(root / "control/STOP"))
+    store.api.whoami.reset_mock()
+    for name in ("ckpt", "control", "sibling"):
+        dest = root / name / "data"
+        cli("pull", REPO, dest, "--require-persistent-dest", rc=8)
+        assert not dest.exists()
+    store.api.whoami.assert_not_called()
+    dest = tmp_path / "outside/work/data"
+    cli("pull", REPO, dest, "--require-persistent-dest")
+    assert (dest / "a").read_bytes() == b"alpha"
+
+
+def test_host_paths(cli, store, tmp_path, pushed, monkeypatch):
+    cwd = tmp_path / "run_cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
     for path in (
         "relative",
         "../work/data",

@@ -51,6 +51,7 @@ default_repo = "alice/transfer"
 - `push` 扫描并冻结文件身份和摘要。auto 对单文件、至多 20 个文件且嵌套不超过 3 层、低于 1 MiB 的文件至多 10 个的目录使用 raw。其他目录采用 PAX tar。仅传普通文件，空目录不保留。单个文件超过卷上限时分成数字切片，即使在 pack 中也用原始切片。业务文件与控制清单物理隔离。
 - `--part-size` 默认 2GiB，范围 1MiB 到 50GiB，按未压缩字节规划。仅 pack 可用 `--compress gzip` 或 `zstd`。zstd 依次探测 compression.zstd、zstandard、zstd 命令。临时目录一次保留一卷，预留头部、10% 和 64 MiB。每卷确认后发布清单，末卷直接进入 complete。
 - 相同源、ID、站点、可见性和分卷参数重新执行即可续传。`--no-resume` 拒绝复用清单。缺少未提交卷的源文件会中止。已提交卷在远端缺失或大小、已提供的 SHA 异常时停止，避免覆盖异常状态。
+- 推送临时目录按站点、仓库、远端前缀和 ID 隔离。共用同一临时目录时，同一传输的并发写入会以 8 退出。结束后释放系统锁并保留空的 `.active.lock`，请勿在推送期间删除它。不同机器或不同临时目录之间仍需自行保证单写。
 - 使用 `--consume` 时请指定源树之外的 `--receipt-out`。首次删源前会原子写入 `state=in_progress` 的定位信息，成功后替换为可供 `--from-receipt` 使用的完整回执。中断后从临时回执或失败 JSON 的 `data.transfer_id` 找回原 ID，先用 `status owner/ms-relay-ID` 核对，再用原命令加 `--resume --transfer-id 原ID` 重跑。即使源已全部消费，也要保留原路径参数并显式传这两个选项。勿换新 ID。重跑只清除当前 ID 的计划残卷，保留其他任务的临时文件。
 - **不可逆**的 `--consume` 只用于已获授权的可写临时源。先用 `--consume --dry-run` 检查清单。每个文件所有卷上传并确认清单后再校验身份与内容，逐文件 unlink。失败前已消费的文件不会回滚。根目录、工作目录及祖先、家目录、Drive、只读沙箱、链接和重复身份均受保护。远端副本仍需独立备份。
 - `pull` 默认 4 线程，可选 1 到 16。仅重试瞬时错误及卷损坏，默认 3 次。按清单摘要隔离 staging，校验通过的已有文件可复用。自定义 `--tmp-dir` 应选独立目录。`--keep-staging` 保留分卷。先预检所有路径和归档，再在目标同盘核验并原子发布每个文件。不同内容需显式 `--overwrite`。操作整体不提供事务回滚。确保有分卷和解包两份空间。
@@ -66,9 +67,11 @@ default_repo = "alice/transfer"
 
 单独复制 `standalone/ms_relay_standalone.py` 到目标机，安装 `modelscope>=1.40.3` 与 `modelscope-hub>=0.7.3`。可用 `python3 ms_relay_standalone.py --help`。脚本与包共用解析器。以下生成 JSON 并预演，不提交任务。
 
+配方默认用 `python3`。Windows 节点仅有 `python.exe` 时，在生成配方的命令中加 `--python python`。此选项作用于配方的所有节点。`--prep-cmd` 和 `--ensure-modelscope` 需要 POSIX `sh`，原生 Windows 可预装依赖并使用直接执行的配方。
+
 ```powershell
 uv run --project ms-relay ms-relay recipe drive-to-ms --input-root store://data/images --token-uri store://private/auth.txt --transfer-id demo1234 --out push.json
-uv run --project ms-relay ms-relay recipe preprocess-to-ms --input-root store://data/images --token-uri store://private/auth.txt --prep-cmd 'mkdir -p payload && cp -r ../inputs/images payload/' --out prep.json
+uv run --project ms-relay ms-relay recipe preprocess-to-ms --input-root store://data/images --token-uri store://private/auth.txt --prep-cmd 'mkdir -p payload && cp -r ../inputs/images payload/ && chmod -R u+w payload' --out prep.json
 uv run --project ms-relay ms-relay recipe ms-to-drive --token-uri store://private/auth.txt --namespace alice --transfer-id demo1234 --out pull.json
 uv run --project ms-relay ms-relay recipe colab-to-remote --input-root store://data/images --token-uri store://private/auth.txt --push-needs T4 --pull-needs A100 --disk-gb 120 --pull-dest /home/alice/work/datasets/demo1234 --out workflow.json
 ml-orch-v2 --json plan GRANT '@push.json'

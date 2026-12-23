@@ -74,12 +74,14 @@ class SecretRedactor:
                 self.check(v)
 
 
-def http_status(exc):
+def http_status(exc, *, structured_only=False):
     code = getattr(exc, "status_code", None) or getattr(
         getattr(exc, "response", None), "status_code", None
     )
     if code:
         return int(code)
+    if structured_only:
+        return None
     m = re.search(
         r"(?i)(?:HTTP(?: error)?\s+|status(?:_code)?[=: ]+|\[)([45]\d\d)\b", str(exc)
     )
@@ -96,15 +98,25 @@ def details(exc):
             getattr(exc, "code", ""),
         )
     )
+QUOTA_CODES = {
+    "E3027",
+    "QuotaLimitExceed",
+    "QuotaLimitExceeded",
+    "QuotaExceeded",
+    "StorageQuotaExceeded",
+    "InsufficientSpace",
+    "InsufficientStorage",
+    "空间不足",
+}
 
 
 def quota_error(exc):
-    return "Quota" in type(exc).__name__ or bool(
-        re.search(
-            r"(?i)\bE3027\b|quota|(?:storage|space)[_\s-]*(?:limit|full|exceed|insufficient)"
-            r"|insufficient[_\s-]*(?:storage|space)|配额|空间不足|容量超限",
-            details(exc),
-        )
+    body = getattr(exc, "response_body", None)
+    codes = [getattr(exc, "error_code", None), getattr(exc, "code", None)]
+    if isinstance(body, dict):
+        codes.extend(body.get(k) for k in ("code", "Code", "error_code"))
+    return "QuotaExceeded" in type(exc).__name__ or any(
+        isinstance(code, str) and code in QUOTA_CODES for code in codes
     )
 
 
@@ -648,12 +660,10 @@ def atomic_output(path, overwrite=True, *, root=None):
         if not overwrite:
             exclusive_publish(temp, path)
         else:
-            readonly = (
-                os.name == "nt"
-                and path.is_file()
-                and not path.stat().st_mode & stat.S_IWRITE
-            )
+            info = path.stat() if os.name == "nt" and path.is_file() else None
+            readonly = info is not None and not info.st_mode & stat.S_IWRITE
             if readonly:
+                require(info.st_nlink == 1, "Cannot change read-only hard links")
                 path.chmod(stat.S_IWRITE)
             try:
                 os.replace(temp, path)
@@ -1084,7 +1094,11 @@ def connect(config, timeout):
         except Exception as exc:
             if not auth_rejected(exc):
                 raise
-            if config.endpoint == "auto" and site == "cn":
+            if (
+                config.endpoint == "auto"
+                and site == "cn"
+                and http_status(exc, structured_only=True) in (400, 401)
+            ):
                 continue
             raise RelayError(3, "Token rejected") from None
         require(user.username, "Missing authenticated username", 3)
@@ -1286,6 +1300,40 @@ def copy_exact(src, dst, size):
 
 
 @contextmanager
+def push_lock(folder):
+    # Keep the empty lock file between runs. Unlinking it could let another
+    # process lock a new inode while a contender still has the old one open.
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = checked(folder / ".active.lock", root=folder)
+    require(not path.exists() or path.is_file(), "Unsafe push lock")
+    with path.open("a+b") as lock:
+        fd = lock.fileno()
+        info = os.fstat(fd)
+        require(
+            stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0,
+            "Unsafe push lock",
+        )
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise RelayError(8, "Cannot acquire exclusive push lock") from None
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextmanager
 def volume(folder, p, sources, compression, consume):
     names = p["members"]
     expected = (
@@ -1295,11 +1343,11 @@ def volume(folder, p, sources, compression, consume):
     )
     path = checked(folder / Path(p["remote_path"]).name, root=folder)
     disk_check(folder.parent, expected)
-    folder.mkdir(mode=0o700, exist_ok=True)
     try:
         out = path.open("xb")
     except FileExistsError:
         raise RelayError(8, "Push staging file exists") from None
+    created = os.fstat(out.fileno())
     try:
         with out:
             writer = HashWriter(out)
@@ -1343,11 +1391,10 @@ def volume(folder, p, sources, compression, consume):
                 writer.hash = hashlib.file_digest(file, "sha256")
         yield path, writer.hash.hexdigest()
     finally:
-        checked(path, root=folder).unlink(missing_ok=True)
-        try:
-            folder.rmdir()
-        except OSError:
-            pass
+        checked(path, root=folder)
+        if path.exists():
+            require(os.path.samestat(created, path.stat()), "Push staging file changed")
+            path.unlink()
 
 
 class BoundedTar(tarfile.TarInfo):
@@ -1573,16 +1620,19 @@ def preflight(a, c):
             "Persistent DEST must be absolute on this host",
         )
         root = checked(a.dest)
-        sandbox = [Path.cwd().resolve()]
-        for key in (
-            "ML_WORK_DIR",
-            "ML_INPUT_DIR",
-            "ML_CODE_DIR",
-            "ML_RESUME_DIR",
-            "ML_OUTPUT_DIR",
-        ):
-            if os.getenv(key):
-                sandbox.append(Path(os.environ[key]).resolve())
+        sandbox = {Path.cwd().resolve()}
+        parents = set()
+        for key, value in os.environ.items():
+            if value and key.startswith("ML_") and key.endswith("_DIR"):
+                path = Path(value).resolve()
+                sandbox.add(path)
+                if path.parent in parents or (
+                    key == "ML_WORK_DIR" and path.name == "work"
+                ):
+                    sandbox.add(path.parent)
+                parents.add(path.parent)
+        if stop := os.getenv("ML_STOP_FILE"):
+            sandbox.add(Path(stop).parent.resolve())
         require(
             root != root.parent and not any(root.is_relative_to(p) for p in sandbox),
             "Persistent DEST must be outside the sandbox",
@@ -1613,9 +1663,8 @@ def boilerplate(h, repo, items):
 def push(a, h, c, redactor, source):
     repo = a.repo or f"{a.namespace or h.user}/ms-relay-{a.transfer_id}"
     loc = location(h.site, repo, a.transfer_id, bool(a.repo))
-    prefix = loc["remote_prefix"]
-    control = prefix + "manifest.json"
     root, sources = source
+    dest = None
     if a.receipt_out:
         dest = checked(a.receipt_out)
         require(
@@ -1641,6 +1690,24 @@ def push(a, h, c, redactor, source):
             dry_run=True,
             would_consume_files=list(sources) if a.consume else [],
         )
+    base = checked(a.tmp_dir or tempfile.gettempdir())
+    identity = f"{h.site}\0{repo}\0{loc['remote_prefix']}\0{a.transfer_id}"
+    folder = checked(
+        base / (".ms-relay-push-" + digest(identity.encode())[:16]), root=base
+    )
+    require(
+        not folder.is_relative_to(root) and not root.is_relative_to(folder),
+        "Push staging overlaps source",
+    )
+    require(not dest or not dest.is_relative_to(folder), "Receipt overlaps staging")
+    with push_lock(folder):
+        return _push_locked(a, h, redactor, loc, root, sources, folder, dest)
+
+
+def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
+    repo = loc["repo_id"]
+    prefix = loc["remote_prefix"]
+    control = prefix + "manifest.json"
     # An interrupted auto-pack can have only a few sources left after consume.
     # In that case consult the existing plan before re-evaluating auto mode.
     resume_pack = (
@@ -1746,16 +1813,7 @@ def push(a, h, c, redactor, source):
             if baseline is not None:
                 m["initial_boilerplate"] = baseline
         sha = checkpoint()
-    base = checked(a.tmp_dir or tempfile.gettempdir())
-    folder = checked(
-        base / (".ms-relay-push-" + digest(a.transfer_id.encode())[:16]), root=base
-    )
-    require(
-        not folder.is_relative_to(root) and not root.is_relative_to(folder),
-        "Push staging overlaps source",
-    )
-    base.mkdir(parents=True, exist_ok=True)
-    if a.resume and folder.exists():
+    if a.resume:
         for part in m["parts"]:
             stale = checked(folder / Path(part["remote_path"]).name, root=folder)
             if stale.exists():
@@ -1764,10 +1822,6 @@ def push(a, h, c, redactor, source):
                     "Unsafe push staging file",
                 )
                 stale.unlink()
-        try:
-            folder.rmdir()
-        except OSError:
-            pass
     consumed = []
     ends = {}
     for f in m["files"]:
@@ -2188,7 +2242,8 @@ def recipe(a, c, redactor):
         "--network",
         c.network,
     ]
-    script = ["python3", "../code/" + code]
+    python = a.python or "python3"
+    script = [python, "../code/" + code]
 
     def node(argv, outputs, push=False):
         steps = []
@@ -2199,7 +2254,11 @@ def recipe(a, c, redactor):
         if push and a.prep_cmd:
             steps.append("(" + a.prep_cmd + ")")
         if steps:
-            select = "PY=$(command -v python3 || command -v python)"
+            select = (
+                "PY=" + shlex.quote(python)
+                if a.python
+                else "PY=$(command -v python3 || command -v python)"
+            )
             argv = [
                 "sh",
                 "-c",
@@ -2244,7 +2303,7 @@ def recipe(a, c, redactor):
         )
         argv = script + ["pull", target, "../work/payload", *common]
         result = node(
-            ["python3", "-c", ARCHIVER, "../out/" + a.output_archive, *argv],
+            [python, "-c", ARCHIVER, "../out/" + a.output_archive, *argv],
             [a.output_archive],
         )
     else:
@@ -2285,7 +2344,7 @@ def recipe(a, c, redactor):
         if a.namespace:
             argv += ["--namespace", a.namespace]
         if len(roots) > 1 and not a.prep_cmd:
-            argv = ["python3", "-c", COLLECT, str(len(roots)), *roots, *argv]
+            argv = [python, "-c", COLLECT, str(len(roots)), *roots, *argv]
         result = node(argv, [RECEIPT], True)
         if a.kind == "colab-to-remote":
             dest = a.pull_dest or ""
@@ -2443,6 +2502,7 @@ def parser():
             for name in ("prep-cmd", "pull-dest", "out"):
                 add("--" + name)
             add("--output-archive", default="payload.tar")
+            add("--python", metavar="EXE", help="Node interpreter (default: python3)")
             add("--push-needs", default="CPU")
             add("--pull-needs", help="Required for colab-to-remote")
             for k, v in (("duration-s", 3600), ("disk-gb", 60), ("ram-gb", 12)):

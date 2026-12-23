@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import HTTP, REPO, TOKEN
 from modelscope_hub.api import HubApi
+from modelscope_hub.errors import AuthenticationError
 from ms_relay.config import SITES, Config
 from ms_relay.hub import Hub
 from ms_relay.standalone_entry import arguments
@@ -40,6 +41,8 @@ def test_priority(monkeypatch, tmp_path):
         (HTTP(503), 6, 1),
         (TimeoutError(), 6, 1),
         (HTTP(429), 6, 1),
+        (AuthenticationError("Token rejected"), 3, 1),
+        (AuthenticationError("HTTP 401 in text only"), 3, 1),
     ],
 )
 def test_site(cli, store, monkeypatch, err, rc, count):

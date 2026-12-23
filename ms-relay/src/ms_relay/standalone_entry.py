@@ -137,6 +137,7 @@ def parser():
             for name in ("prep-cmd", "pull-dest", "out"):
                 add("--" + name)
             add("--output-archive", default="payload.tar")
+            add("--python", metavar="EXE", help="Node interpreter (default: python3)")
             add("--push-needs", default="CPU")
             add("--pull-needs", help="Required for colab-to-remote")
             for k, v in (("duration-s", 3600), ("disk-gb", 60), ("ram-gb", 12)):

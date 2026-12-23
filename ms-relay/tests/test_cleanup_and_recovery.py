@@ -103,7 +103,7 @@ def test_change_between_listings(cli, store, pushed):
 
 
 @pytest.mark.parametrize(
-    "message",
+    "code",
     [
         "QuotaLimitExceed",
         "StorageQuotaExceeded",
@@ -112,11 +112,35 @@ def test_change_between_listings(cli, store, pushed):
         "E3027",
     ],
 )
-def test_quota_not_degraded(cli, store, pushed, message):
-    store.api.delete_repo.side_effect = HTTP(403, message)
+def test_quota_not_degraded(cli, store, pushed, code):
+    err = HTTP(403)
+    err.response_body = {"code": code}
+    store.api.delete_repo.side_effect = err
     error = cli("clean", REPO, "--yes", rc=4)
     assert error["retryable"]
     store.api.delete_files.assert_not_called()
+
+
+QUOTA_REPO = "alice/ms-relay-quota"
+QUOTA_URL = "https://modelscope.cn/datasets/" + QUOTA_REPO
+
+
+@pytest.mark.parametrize("status,code", [(403, None), (400, "10020301011")])
+def test_quota_repo_degrades(cli, src, store, status, code):
+    cli("push", src, "--transfer-id", "quota")
+    err = HTTP(status, QUOTA_URL)
+    err.code = code
+    store.api.delete_repo.side_effect = err
+    result = cli("clean", QUOTA_REPO, "--yes")
+    assert result["degraded"] and result["files_deleted"] and not store.data
+
+
+@pytest.mark.parametrize("status,rc,calls", [(404, 5, 1), (503, 6, 3)])
+def test_quota_repo_retry(cli, src, store, status, rc, calls):
+    store.api.upload_file.side_effect = HTTP(status, QUOTA_URL)
+    cli("push", src, "--transfer-id", "quota", "--retries", 2, rc=rc)
+    assert store.api.upload_file.call_count == calls
+    assert store.api.upload_file.call_args.kwargs["repo_id"] == QUOTA_REPO
 
 
 def test_auto_id_and_partial_receipt(cli, store, src, tmp_path, capsys, monkeypatch):
@@ -146,7 +170,9 @@ def test_auto_id_and_partial_receipt(cli, store, src, tmp_path, capsys, monkeypa
 
 def test_stale_push_files_only_in_current_plan(cli, store, tmp_path, src, monkeypatch):
     base = tmp_path / "scratch"
-    folder = base / (".ms-relay-push-" + digest(b"demo")[:16])
+    folder = base / (
+        ".ms-relay-push-" + digest(b"cn\0alice/ms-relay-demo\0\0demo")[:16]
+    )
     folder.mkdir(parents=True)
     untouched = [base / "000001.part", folder / "custom", folder / "999999.part"]
     stale = [folder / f"{i:06d}.part" for i in range(2)]

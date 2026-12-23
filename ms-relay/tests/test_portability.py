@@ -143,6 +143,23 @@ def test_readonly_overwrite(tmp_path, cli, pushed):
     assert target.read_bytes() == b"alpha"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows read-only attribute")
+def test_readonly_hardlink_overwrite(tmp_path, cli, pushed):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    external = tmp_path / "external"
+    external.write_bytes(b"keep")
+    target = dest / "a"
+    target.hardlink_to(external)
+    external.chmod(stat.S_IREAD)
+    try:
+        cli("pull", REPO, dest, "--overwrite", rc=8)
+        assert target.samefile(external) and external.read_bytes() == b"keep"
+        assert not external.stat().st_mode & stat.S_IWRITE
+    finally:
+        external.chmod(stat.S_IWRITE)
+
+
 def test_final_hash_before_unreadable_mode(cli, store, pushed, tmp_path, monkeypatch):
     from ms_relay import packer, transfer
 
@@ -239,6 +256,16 @@ def test_error_mapping():
     err = type("QuotaExceededError", (HTTP,), {})(403)
     assert not forbidden(err) and classify_error(err).exit_code == 4
     assert classify_error(BrokenPipeError()).exit_code == 7
+
+
+@pytest.mark.parametrize("field", ["code", "error_code"])
+def test_quota_requires_structured_code(field):
+    err = HTTP(503, "QuotaLimitExceed")
+    err.response_body = {"message": "StorageQuotaExceeded"}
+    setattr(err, field, "NotAQuotaLimitExceed")
+    assert classify_error(err).exit_code == 6
+    setattr(err, field, "QuotaLimitExceed")
+    assert classify_error(err).exit_code == 4
 
 
 @pytest.mark.parametrize(

@@ -288,12 +288,10 @@ def atomic_output(path, overwrite=True, *, root=None):
         if not overwrite:
             exclusive_publish(temp, path)
         else:
-            readonly = (
-                os.name == "nt"
-                and path.is_file()
-                and not path.stat().st_mode & stat.S_IWRITE
-            )
+            info = path.stat() if os.name == "nt" and path.is_file() else None
+            readonly = info is not None and not info.st_mode & stat.S_IWRITE
             if readonly:
+                require(info.st_nlink == 1, "Cannot change read-only hard links")
                 path.chmod(stat.S_IWRITE)
             try:
                 os.replace(temp, path)

@@ -70,12 +70,14 @@ class SecretRedactor:
                 self.check(v)
 
 
-def http_status(exc):
+def http_status(exc, *, structured_only=False):
     code = getattr(exc, "status_code", None) or getattr(
         getattr(exc, "response", None), "status_code", None
     )
     if code:
         return int(code)
+    if structured_only:
+        return None
     m = re.search(
         r"(?i)(?:HTTP(?: error)?\s+|status(?:_code)?[=: ]+|\[)([45]\d\d)\b", str(exc)
     )
@@ -94,13 +96,25 @@ def details(exc):
     )
 
 
+QUOTA_CODES = {
+    "E3027",
+    "QuotaLimitExceed",
+    "QuotaLimitExceeded",
+    "QuotaExceeded",
+    "StorageQuotaExceeded",
+    "InsufficientSpace",
+    "InsufficientStorage",
+    "空间不足",
+}
+
+
 def quota_error(exc):
-    return "Quota" in type(exc).__name__ or bool(
-        re.search(
-            r"(?i)\bE3027\b|quota|(?:storage|space)[_\s-]*(?:limit|full|exceed|insufficient)"
-            r"|insufficient[_\s-]*(?:storage|space)|配额|空间不足|容量超限",
-            details(exc),
-        )
+    body = getattr(exc, "response_body", None)
+    codes = [getattr(exc, "error_code", None), getattr(exc, "code", None)]
+    if isinstance(body, dict):
+        codes.extend(body.get(k) for k in ("code", "Code", "error_code"))
+    return "QuotaExceeded" in type(exc).__name__ or any(
+        isinstance(code, str) and code in QUOTA_CODES for code in codes
     )
 
 

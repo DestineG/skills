@@ -44,6 +44,8 @@ uv run --project "<SKILL_DIR>" ms-relay clean --from-receipt "<RECEIPT>" --json
 
 使用 `recipe KIND --token-uri store://private/auth.txt --out task.json` 离线生成，具体参数见 [README](README.md)。单文件 `standalone/ms_relay_standalone.py` 对应默认 `store://data/code/ms_relay_standalone.py`，需要 modelscope ≥1.40.3 和 modelscope-hub ≥0.7.3。凭据置于 inputs，数据置于 input_roots，input_cache 固定 off，env 无密钥。
 
+节点默认用 `python3`。Windows 节点仅有 `python.exe` 时，生成配方时加 `--python python`，确保所有节点都能运行该命令。`--prep-cmd` 和 `--ensure-modelscope` 需要 POSIX `sh`。
+
 - drive-to-ms 选 `--input-root` 的数据子树，禁止推整个 inputs。
 - preprocess-to-ms 的可信 `--prep-cmd` 生成 `../work/payload`，只对可写工作副本使用 consume。
 - ms-to-drive 指定仓库或 namespace 和 transfer ID，输出单文件 `../out/payload.tar`。
