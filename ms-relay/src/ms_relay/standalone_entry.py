@@ -9,7 +9,7 @@ import time
 import traceback
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 
-from .config import Config, new_id, parse_size, validate_transfer_id
+from .config import SITES, Config, new_id, parse_size, validate_transfer_id
 from .errors import (
     RelayError,
     SecretRedactor,
@@ -21,7 +21,7 @@ from .errors import (
 from .hub import connect
 from .network import network_isolation
 from .recipes import recipe
-from .transfer import run
+from .transfer import preflight, run
 
 COMMANDS = ("doctor", "push", "pull", "status", "ls", "clean", "recipe")
 
@@ -69,7 +69,12 @@ def parser():
             if cmd != "ls":
                 group.add_argument("--namespace")
         if cmd not in ("ls", "doctor"):
-            add("--transfer-id", type=validate_transfer_id)
+            add(
+                "--transfer-id",
+                type=lambda value, legacy=cmd == "pull": validate_transfer_id(
+                    value, legacy=legacy
+                ),
+            )
         if cmd in ("push", "recipe"):
             add("--mode", choices=["auto", "raw", "pack"], default="auto")
             add("--compress", choices=["none", "gzip", "zstd"], default="none")
@@ -93,11 +98,20 @@ def parser():
         if cmd == "push":
             add("src")
             add("--visibility", choices=["private", "public"], default="private")
-            add("--resume", action=argparse.BooleanOptionalAction, default=True)
+            add(
+                "--resume",
+                action=argparse.BooleanOptionalAction,
+                help="Resume by default. Pass explicitly with the original ID if all source files are gone.",
+            )
             add("--receipt-out")
             add("--note")
         elif cmd == "pull":
             add("dest")
+            add(
+                "--require-persistent-dest",
+                action="store_true",
+                help="Require a host-native absolute DEST outside the task sandbox",
+            )
             add("--workers", type=int, choices=range(1, 17), default=4)
             for flag in ("overwrite", "keep-staging", "allow-incomplete", "clean"):
                 add("--" + flag, action="store_true")
@@ -123,8 +137,8 @@ def parser():
             for name in ("prep-cmd", "pull-dest", "out"):
                 add("--" + name)
             add("--output-archive", default="payload.tar")
-            for k in ("push", "pull"):
-                add("--" + k + "-needs", default="CPU")
+            add("--push-needs", default="CPU")
+            add("--pull-needs", help="Required for colab-to-remote")
             for k, v in (("duration-s", 3600), ("disk-gb", 60), ("ram-gb", 12)):
                 add("--" + k, type=int, default=v)
             add("--ensure-modelscope", action="store_true")
@@ -158,6 +172,8 @@ def arguments(argv):
         parse_size(a.part_size)
     if a.cmd == "push":
         a.part_size = parse_size(a.part_size)
+        a.resume_without_source = bool(a.transfer_id and a.resume)
+        a.resume = a.resume is not False
         a.transfer_id = a.transfer_id or new_id()
     return a
 
@@ -203,10 +219,13 @@ def main(argv=None, render=None):
     start = time.monotonic()
     cmd = next((v for v in argv if v in COMMANDS), "")
     machine = "--json" in argv
+    verbose = "--verbose" in argv or "-v" in argv
+    a = c = h = None
     redactor = SecretRedactor(os.getenv("MODELSCOPE_API_TOKEN", ""))
     code = 0
     try:
         a = arguments(argv)
+        machine, verbose = a.json, a.verbose
         cmd = a.cmd
         c = Config.load(a)
         redactor = SecretRedactor(c.token)
@@ -215,17 +234,41 @@ def main(argv=None, render=None):
             if cmd == "recipe":
                 data = recipe(a, c, redactor)
             else:
+                local = preflight(a, c)
                 with network_isolation(c.network):
-                    data = run(a, connect(c, a.timeout), c, redactor)
+                    h = connect(c, a.timeout)
+                    data = run(a, h, c, redactor, local)
         payload = make_success_payload(cmd, data, time.monotonic() - start)
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         error = classify_error(exc)
-        if "--verbose" in argv or "-v" in argv:
+        if verbose:
             print(
                 redactor.scrub("".join(traceback.format_tb(exc.__traceback__))),
                 file=sys.stderr,
             )
         payload = make_error_payload(cmd, error)
+        if cmd == "push":
+            tid = getattr(a, "transfer_id", None)
+            site = (
+                h.site
+                if h
+                else getattr(c, "endpoint", None) or getattr(a, "endpoint", None)
+            )
+            owner = getattr(a, "namespace", None) or getattr(h, "user", None)
+            repo = getattr(a, "repo", None) or (
+                f"{owner}/ms-relay-{tid}" if owner and tid else None
+            )
+            payload["data"] = dict(
+                transfer_id=tid,
+                repo_id=repo,
+                site=site,
+                endpoint=SITES.get(site),
+                resume_hint=(
+                    f"Repeat push with --resume --transfer-id {tid} and the same source, site, repository and options."
+                    if tid
+                    else "Correct arguments before starting push."
+                ),
+            )
         code = error.exit_code
 
     def safe(obj):
@@ -242,6 +285,8 @@ def main(argv=None, render=None):
         print(json.dumps(clean, separators=(",", ":")))
     elif code:
         print(clean["error"]["class"], clean["error"]["message"], file=sys.stderr)
+        if "data" in clean:
+            print(json.dumps(clean["data"]), file=sys.stderr)
     elif render and cmd != "recipe":
         render(clean["data"])
     else:

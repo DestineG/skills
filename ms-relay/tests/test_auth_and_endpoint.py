@@ -74,7 +74,7 @@ def test_visibility(cli, store, src, repo, vis):
     )
     cli("push", src, "--transfer-id", "demo", rc=8)
     store.api.create_repo.assert_called_once_with(
-        repo_id=REPO, repo_type="dataset", visibility="private", exist_ok=True
+        repo_id=REPO, repo_type="dataset", visibility="private", exist_ok=False
     )
     store.api.upload_file.assert_not_called()
 

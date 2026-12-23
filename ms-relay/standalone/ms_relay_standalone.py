@@ -28,11 +28,12 @@ ErrorClass = StrEnum("ErrorClass", {code.name: code.name for code in ExitCode})
 
 
 class RelayError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, *, data=None):
         super().__init__(message)
         self.exit_code = ExitCode(code)
         self.error_class = ErrorClass[self.exit_code.name]
         self.retryable = code in (4, 6, 10)
+        self.data = data
 
 
 def require(test, message, code=8):
@@ -42,12 +43,16 @@ def require(test, message, code=8):
 
 class SecretRedactor:
     pattern = re.compile(
-        r"(?i)(?<![\w-])ms[_-](?!relay(?:\b|_))[a-z0-9._~-]{6,}|(?:https?|socks\w*)://[^/\s@]+@|(?:bearer\s+|(?:access[_-]?token|api[_-]?token|password|secret|token)[\"']?\s*[:=]\s*[\"']?)[^\"'\s,}]+"
+        r"(?i)ms-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+        r"|[a-z][a-z0-9+.-]*://[^/\s@]+@"
+        r"|\bbearer\s+[^\s\"',}]+"
+        r"|(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]{16,}"
+        r"|\b(?:access[_-]?token|api[_-]?token|password|secret|token)[\"']?\s*[:=]\s*[\"']?[^\"'\s,}]+"
     )
 
     def __init__(self, token=""):
         self.secrets = sorted(
-            {token, quote(token, safe=""), quote_plus(token)} - {""},
+            {token, quote(token), quote(token, safe=""), quote_plus(token)} - {""},
             key=len,
             reverse=True,
         )
@@ -81,12 +86,44 @@ def http_status(exc):
     return int(m[1]) if m else None
 
 
-def forbidden(exc):
-    return http_status(exc) == 403 or bool(
-        re.search(
-            r"\b10020301011\b",
-            f"{exc} {getattr(exc, 'response_body', '')} {getattr(exc, 'error_code', '')}",
+def details(exc):
+    return " ".join(
+        str(v)
+        for v in (
+            exc,
+            getattr(exc, "response_body", ""),
+            getattr(exc, "error_code", ""),
+            getattr(exc, "code", ""),
         )
+    )
+
+
+def quota_error(exc):
+    return "Quota" in type(exc).__name__ or bool(
+        re.search(
+            r"(?i)\bE3027\b|quota|(?:storage|space)[_\s-]*(?:limit|full|exceed|insufficient)"
+            r"|insufficient[_\s-]*(?:storage|space)|配额|空间不足|容量超限",
+            details(exc),
+        )
+    )
+
+
+def auth_rejected(exc):
+    status = http_status(exc)
+    return status == 401 or (
+        status in (None, 400)
+        and not quota_error(exc)
+        and (
+            type(exc).__name__ in ("AuthenticationError", "InvalidAuthentication")
+            or re.search(r"\b(?:10010103009|InvalidAuthentication)\b", details(exc))
+            or str(exc).strip().casefold() == "token rejected"
+        )
+    )
+
+
+def forbidden(exc):
+    return not quota_error(exc) and (
+        http_status(exc) == 403 or bool(re.search(r"\b10020301011\b", details(exc)))
     )
 
 
@@ -95,16 +132,23 @@ def classify_error(exc):
         return exc
     s = http_status(exc)
     kind = type(exc).__name__
-    if (
-        forbidden(exc)
-        or s == 401
-        or kind in ("PermissionDeniedError", "AuthenticationError")
-    ):
+    if isinstance(exc, BrokenPipeError):
+        code = 7
+    elif quota_error(exc):
+        code = 4
+    elif forbidden(exc) or auth_rejected(exc) or kind == "PermissionDeniedError":
         code = 3
     elif s == 404 or kind == "NotExistError":
         code = 5
     elif (
         s == 429
+        or kind
+        in (
+            "StorageError",
+            "FileDownloadError",
+            "ChunkedEncodingError",
+            "ContentDecodingError",
+        )
         or (s and s >= 500)
         or isinstance(exc, (ConnectionError, TimeoutError))
         or re.search(
@@ -113,7 +157,7 @@ def classify_error(exc):
         )
     ):
         code = 6
-    elif s in (400, 409, 412, 413) or "Quota" in kind:
+    elif s in (400, 409, 412, 413):
         code = 4
     elif kind in (
         "FileIntegrityError",
@@ -142,6 +186,7 @@ def make_error_payload(cmd, error):
     return dict(
         ok=False,
         cmd=cmd,
+        **({"data": error.data} if error.data is not None else {}),
         error={
             "class": error.error_class.value,
             "message": str(error),
@@ -150,6 +195,7 @@ def make_error_payload(cmd, error):
     )
 
 # ---- config ----
+import hashlib
 import os
 import secrets
 import tomllib
@@ -169,9 +215,22 @@ def parse_size(value):
     return size
 
 
-def validate_transfer_id(value, code=2):
+def portable_component(item):
+    return bool(
+        item
+        and not item.endswith((" ", "."))
+        and not re.fullmatch(
+            r"(?i)con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]",
+            item.split(".")[0].rstrip(),
+        )
+    )
+
+
+def validate_transfer_id(value, code=2, *, legacy=False):
     require(
-        isinstance(value, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{3,63}", value),
+        isinstance(value, str)
+        and re.fullmatch(r"[a-z0-9][a-z0-9._-]{3,63}", value)
+        and (legacy or portable_component(value)),
         "Invalid transfer ID",
         code,
     )
@@ -190,6 +249,7 @@ class Config:
     token: str = field(default="", repr=False)
     source: str = ""
     credential_paths: list = field(default_factory=list, repr=False)
+    token_hashes: set = field(default_factory=set, repr=False)
 
     @classmethod
     def load(cls, a):
@@ -203,6 +263,17 @@ class Config:
             )
         except (ValueError, OSError):
             raise RelayError(2, "Cannot load configuration") from None
+        require(
+            all(isinstance(v, str) for v in settings.values()),
+            "Expected string configuration values",
+            2,
+        )
+        if a.cmd == "ls":
+            require(
+                a.repo or settings.get("default_repo"),
+                "Specify --repo or default_repo",
+                2,
+            )
         site = (
             a.endpoint
             or os.getenv("MS_RELAY_ENDPOINT")
@@ -245,7 +316,9 @@ class Config:
                 p = path.parent / p
             c.credential_paths.append(p)
             try:
-                c.token = p.read_text("utf-8-sig").strip()
+                raw = p.read_bytes()
+                c.token_hashes.add(hashlib.sha256(raw).hexdigest())
+                c.token = raw.decode("utf-8-sig").strip()
             except (OSError, UnicodeError):
                 raise RelayError(3, "Cannot read token file") from None
         else:
@@ -253,6 +326,7 @@ class Config:
         require(
             c.token and not re.search(r"\s", c.token), "Missing or invalid token", 3
         )
+        c.token_hashes.add(hashlib.sha256(c.token.encode()).hexdigest())
         c.source = source
         return c
 
@@ -293,7 +367,6 @@ def network_isolation(mode):
         yield
 
 # ---- guardrails ----
-import hashlib
 import shutil
 import stat
 import tempfile
@@ -311,14 +384,9 @@ def safe_name(name):
     )
     for item in name.split("/"):
         require(
-            item
-            and not item.endswith((" ", "."))
+            portable_component(item)
             and len(item.encode("utf8")) <= 255
-            and item.casefold() != STAGE
-            and not re.fullmatch(
-                r"(?i)con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]",
-                item.split(".")[0].rstrip(),
-            ),
+            and item.casefold() != STAGE,
             "Unsafe path component",
         )
     return name
@@ -339,9 +407,20 @@ def safe_tree(names):
             seen[p.casefold()] = (p, directory)
 
 
-def checked(path):
+def checked(path, *, root=None):
+    """Resolve system ancestors once. Recheck the anchor and all descendants."""
     path = Path(path).absolute()
-    for p in (*reversed(path.parents), path):
+    if root is None:
+        path = path.parent.resolve() / path.name
+        if path.name == "..":
+            path = path.resolve()
+        root = path
+    require(path.is_relative_to(root), "Path outside root")
+    components = path.relative_to(root).parts
+    require(".." not in components, "Parent traversal")
+    p = root
+    for component in ("", *components):
+        p = p / component
         try:
             s = p.lstat()
         except FileNotFoundError:
@@ -353,11 +432,12 @@ def checked(path):
             "Link or reparse point blocked",
         )
         require(p == path or stat.S_ISDIR(s.st_mode), "Non-directory ancestor")
-    return path.resolve()
+    require(path.resolve() == path, "Path escaped root")
+    return path
 
 
 def output_path(root, name):
-    path = checked(root / safe_name(name))
+    path = checked(root / safe_name(name), root=root)
     require(
         path.is_relative_to(root) and (not path.exists() or path.is_file()),
         "Unsafe output target",
@@ -391,6 +471,13 @@ def writable(p):
     )
 
 
+def is_mount_safe(path):
+    try:
+        return path.is_mount()
+    except NotImplementedError:
+        return os.path.ismount(path)
+
+
 def protect(p):
     content = Path("/content").resolve()
     require(
@@ -398,7 +485,7 @@ def protect(p):
         and not Path.cwd().resolve().is_relative_to(p)
         and not Path.home().resolve().is_relative_to(p)
         and p != content
-        and not p.is_mount(),
+        and not is_mount_safe(p),
         "Protected consume root",
     )
     if p.is_relative_to(content):
@@ -432,7 +519,7 @@ class Source:
 
     def verify(self, consume=False):
         require(
-            checked(self.path) == self.path and self.path.is_relative_to(self.root),
+            checked(self.path, root=self.root) == self.path,
             "Source escaped root",
         )
         s = self.path.lstat()
@@ -474,7 +561,7 @@ def freeze(path, limit, size):
     return total.hexdigest(), slices
 
 
-def scan(src, consume, credentials, limit):
+def scan(src, consume, credentials, limit, token_hashes=()):
     root = checked(src)
     if consume and root.exists():
         protect(root)
@@ -482,7 +569,7 @@ def scan(src, consume, credentials, limit):
     seen = set()
 
     def visit(p):
-        require(checked(p) == p and p.is_relative_to(root), "Source escaped root")
+        checked(p, root=root)
         if consume:
             protect(p)
         s = p.lstat()
@@ -503,6 +590,7 @@ def scan(src, consume, credentials, limit):
         seen.add(key)
         name = p.name if p == root else p.relative_to(root).as_posix()
         sha, slices = freeze(p, limit, s.st_size)
+        require(sha not in token_hashes, "Credential copy in source")
         source = Source(p, root, identity(s), sha, s.st_mode & 0o777, slices)
         source.verify(consume)
         sources[name] = source
@@ -513,17 +601,66 @@ def scan(src, consume, credentials, limit):
     return root, dict(sorted(sources.items()))
 
 
+def exclusive_publish(temp, path):
+    try:
+        try:
+            os.link(temp, path)
+        except OSError as exc:
+            if exc.errno not in (
+                errno.EXDEV,
+                errno.ENOSYS,
+                errno.ENOTSUP,
+                errno.EOPNOTSUPP,
+            ) and getattr(exc, "winerror", None) not in (1, 50):
+                raise
+            if os.name == "nt":
+                # Windows rename always refuses an existing destination.
+                os.rename(temp, path)
+            else:
+                # No portable POSIX no-replace rename. Fail closed if unavailable.
+                import ctypes
+
+                libc = ctypes.CDLL(None, use_errno=True)
+                src, dst = os.fsencode(temp), os.fsencode(path)
+                if hasattr(libc, "renameat2"):
+                    rc = libc.renameat2(-100, src, -100, dst, 1)  # RENAME_NOREPLACE
+                elif hasattr(libc, "renamex_np"):
+                    rc = libc.renamex_np(src, dst, 4)  # macOS RENAME_EXCL
+                else:
+                    raise RelayError(8, "Exclusive publication unavailable") from exc
+                if rc:
+                    err = ctypes.get_errno()
+                    raise OSError(err, os.strerror(err))
+    except FileExistsError:
+        raise RelayError(8, "Output exists") from None
+
+
 @contextmanager
-def atomic_output(path, overwrite=True):
-    checked(path)
+def atomic_output(path, overwrite=True, *, root=None):
+    path = checked(path, root=root)
+    root = root or path.parent
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         temp = Path(f.name)
     try:
         yield temp
-        checked(path)
-        require(overwrite or not path.exists(), "Output exists")
-        os.replace(temp, path)
+        checked(path, root=root)
+        if not overwrite:
+            exclusive_publish(temp, path)
+        else:
+            readonly = (
+                os.name == "nt"
+                and path.is_file()
+                and not path.stat().st_mode & stat.S_IWRITE
+            )
+            if readonly:
+                path.chmod(stat.S_IWRITE)
+            try:
+                os.replace(temp, path)
+            except OSError:
+                if readonly and path.exists():
+                    path.chmod(stat.S_IREAD)
+                raise
     finally:
         temp.unlink(missing_ok=True)
 
@@ -601,9 +738,13 @@ def repo_name(repo):
     return safe_name(repo)
 
 
-def location(site, repo, tid, shared):
-    validate_transfer_id(tid, 8)
-    repo_name(repo)
+def location(site, repo, tid, shared, *, legacy=False):
+    validate_transfer_id(tid, 8, legacy=legacy)
+    # A historical trailing dot is remote metadata, never a local path.
+    if legacy and not shared and isinstance(repo, str) and repo.endswith("."):
+        repo_name(repo + "x")
+    else:
+        repo_name(repo)
     require(
         site in SITES and (shared or repo.split("/")[1] == "ms-relay-" + tid),
         "Site or repository mismatch",
@@ -779,9 +920,7 @@ def validate(m, loc):
             "Unknown manifest owner",
         )
         require(
-            m["note"] is None
-            or isinstance(m["note"], str)
-            and not re.search(r"[/\\]", m["note"]),
+            m["note"] is None or isinstance(m["note"], str) and "\\" not in m["note"],
             "Invalid note",
         )
         require(
@@ -857,7 +996,7 @@ def validate(m, loc):
         )
         for p, c in zip(parts, canonical):
             require(
-                safe_name(p["remote_path"]) == c["remote_path"]
+                p["remote_path"] == c["remote_path"]
                 and p["members"] == c["members"]
                 and p["file_relpath"] == c["file_relpath"],
                 "Unsafe part mapping",
@@ -943,18 +1082,7 @@ def connect(config, timeout):
         try:
             user = api.whoami()
         except Exception as exc:
-            status = http_status(exc)
-            rejected = status == 401 or (
-                status == 400
-                and (
-                    type(exc).__name__ == "AuthenticationError"
-                    or re.search(
-                        r"(?i)token|unauthorized|凭证",
-                        str(exc) + str(getattr(exc, "response_body", "")),
-                    )
-                )
-            )
-            if not rejected:
+            if not auth_rejected(exc):
                 raise
             if config.endpoint == "auto" and site == "cn":
                 continue
@@ -989,15 +1117,18 @@ class Hub:
             )
 
     def prepare(self, repo, visibility):
-        # 0.7.3 forwards exist_ok as extra and can still signal AlreadyExistsError.
+        # Never suppress conflicts. Only an exclusive creation can establish provenance.
+        created = True
         try:
             self.api.create_repo(
-                repo_id=repo, repo_type="dataset", visibility=visibility, exist_ok=True
+                repo_id=repo, repo_type="dataset", visibility=visibility, exist_ok=False
             )
         except Exception as exc:
             if type(exc).__name__ != "AlreadyExistsError" and http_status(exc) != 409:
                 raise
+            created = False
         self.verify_repo(repo, visibility)
+        return created
 
     def upload(self, repo, path, source, visibility):
         self.verify_repo(repo, visibility)
@@ -1029,6 +1160,7 @@ class Hub:
         return found
 
     def download(self, repo, name, folder, part=None):
+        folder = Path(folder).resolve()
         kwargs = (
             {}
             if part is None
@@ -1040,14 +1172,13 @@ class Hub:
                 repo_type="dataset",
                 file_path=name,
                 local_dir=folder,
+                cache_dir=folder / ".cache",
                 force=True,
                 **kwargs,
-            )
+            ),
+            root=folder,
         )
-        require(
-            p.is_relative_to(Path(folder).resolve()) and p.is_file(),
-            "Unexpected SDK download location",
-        )
+        require(p.is_file(), "Unexpected SDK download location")
         return p
 
     def read(self, repo, name):
@@ -1162,10 +1293,15 @@ def volume(folder, p, sources, compression, consume):
         if names
         else p["size_bytes"]
     )
-    disk_check(folder, expected)
-    with tempfile.TemporaryDirectory(dir=folder) as tmp:
-        path = Path(tmp) / Path(p["remote_path"]).name
-        with path.open("wb") as out:
+    path = checked(folder / Path(p["remote_path"]).name, root=folder)
+    disk_check(folder.parent, expected)
+    folder.mkdir(mode=0o700, exist_ok=True)
+    try:
+        out = path.open("xb")
+    except FileExistsError:
+        raise RelayError(8, "Push staging file exists") from None
+    try:
+        with out:
             writer = HashWriter(out)
             if names:
                 with (
@@ -1206,6 +1342,12 @@ def volume(folder, p, sources, compression, consume):
             with path.open("rb") as file:
                 writer.hash = hashlib.file_digest(file, "sha256")
         yield path, writer.hash.hexdigest()
+    finally:
+        checked(path, root=folder).unlink(missing_ok=True)
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
 
 
 class BoundedTar(tarfile.TarInfo):
@@ -1223,7 +1365,7 @@ class BoundedTar(tarfile.TarInfo):
 @contextmanager
 def publish(root, f, overwrite):
     path = output_path(root, f["relpath"])
-    with atomic_output(path, overwrite) as tmp:
+    with atomic_output(path, overwrite, root=root) as tmp:
         with tmp.open("wb") as stream:
             writer = HashWriter(stream)
             yield writer
@@ -1235,7 +1377,7 @@ def publish(root, f, overwrite):
             )
         require(output_path(root, f["relpath"]) == path, "Target changed")
         if os.name != "nt":
-            tmp.chmod(f["mode"] & 0o777)
+            tmp.chmod(f["mode"] | 0o400)
 
 
 def tar_pass(path, p, compression, records, root=None, skip=(), overwrite=False):
@@ -1323,6 +1465,7 @@ def target(a, h, c):
             r.get("repo_id"),
             r.get("transfer_id"),
             r.get("repo_mode") == "shared",
+            legacy=a.cmd == "pull",
         )
         check_location(r, loc)
         require(
@@ -1336,7 +1479,11 @@ def target(a, h, c):
         return loc, r
     if not a.target and not c.default_repo and a.transfer_id:
         return location(
-            h.site, f"{h.user}/ms-relay-{a.transfer_id}", a.transfer_id, False
+            h.site,
+            f"{h.user}/ms-relay-{a.transfer_id}",
+            a.transfer_id,
+            False,
+            legacy=a.cmd == "pull",
         ), None
     value = a.target or c.default_repo
     require(value, "Specify TARGET or receipt", 2)
@@ -1349,7 +1496,7 @@ def target(a, h, c):
         tid and (not a.transfer_id or tid == a.transfer_id),
         "Exact transfer ID required",
     )
-    return location(h.site, repo, tid, shared), None
+    return location(h.site, repo, tid, shared, legacy=a.cmd == "pull"), None
 
 
 def fetch(h, loc, r=None):
@@ -1398,21 +1545,77 @@ def summary(m, tree):
     return dict({k: m[k] for k in keys}, uploaded_parts=uploaded, missing_parts=missing)
 
 
-def write_json(path, data):
+def write_json(path, data, *, root=None):
     import json
 
-    with atomic_output(Path(path)) as temp:
-        temp.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf8"
+    with atomic_output(Path(path), root=root) as temp:
+        with temp.open("w", encoding="utf8") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
+def preflight(a, c):
+    if a.cmd == "push":
+        root, sources = scan(
+            a.src, a.consume, c.credential_paths, a.part_size, c.token_hashes
         )
+        require(
+            sources or (a.resume_without_source and not a.dry_run),
+            "Source missing or empty",
+            7,
+        )
+        return root, sources
+    if a.cmd == "pull" and a.require_persistent_dest:
+        require(
+            Path(a.dest).is_absolute() and ".." not in Path(a.dest).parts,
+            "Persistent DEST must be absolute on this host",
+        )
+        root = checked(a.dest)
+        sandbox = [Path.cwd().resolve()]
+        for key in (
+            "ML_WORK_DIR",
+            "ML_INPUT_DIR",
+            "ML_CODE_DIR",
+            "ML_RESUME_DIR",
+            "ML_OUTPUT_DIR",
+        ):
+            if os.getenv(key):
+                sandbox.append(Path(os.environ[key]).resolve())
+        require(
+            root != root.parent and not any(root.is_relative_to(p) for p in sandbox),
+            "Persistent DEST must be outside the sandbox",
+        )
+        return root
+BOILERPLATE = {".gitattributes", "README.md"}
 
 
-def push(a, h, c, redactor):
+def boilerplate(h, repo, items):
+    if not items.keys() <= BOILERPLATE:
+        return None
+    records = []
+    for name, item in sorted(items.items()):
+        if type(item.size) is not int or item.size < 0:
+            return None
+        sha = (item.sha256 or "").lower()
+        if not sha and item.size <= 1024 * 1024:
+            raw = h.read(repo, name)
+            if len(raw) != item.size:
+                return None
+            sha = digest(raw)
+        if not valid_sha(sha):
+            return None
+        records.append(dict(path=name, sha256=sha, size_bytes=item.size))
+    return records
+
+
+def push(a, h, c, redactor, source):
     repo = a.repo or f"{a.namespace or h.user}/ms-relay-{a.transfer_id}"
     loc = location(h.site, repo, a.transfer_id, bool(a.repo))
     prefix = loc["remote_prefix"]
     control = prefix + "manifest.json"
-    root, sources = scan(a.src, a.consume, c.credential_paths, a.part_size)
+    root, sources = source
     if a.receipt_out:
         dest = checked(a.receipt_out)
         require(
@@ -1422,7 +1625,7 @@ def push(a, h, c, redactor):
         )
     if a.note:
         require(
-            not re.search(r"[/\\]|(?:token|password)\s*[:=]", a.note, re.I)
+            not re.search(r"\\|\b(?:token|password)\s*[:=]", a.note, re.I)
             and all(a.note != p.name for p in c.credential_paths),
             "Unsafe note",
         )
@@ -1438,7 +1641,6 @@ def push(a, h, c, redactor):
             dry_run=True,
             would_consume_files=list(sources) if a.consume else [],
         )
-    require(sources or a.resume, "Missing source", 7)
     # An interrupted auto-pack can have only a few sources left after consume.
     # In that case consult the existing plan before re-evaluating auto mode.
     resume_pack = (
@@ -1452,6 +1654,7 @@ def push(a, h, c, redactor):
         )
         == "raw"
     )
+    created = False
     if resume_pack:
         try:
             h.verify_repo(repo, a.visibility)
@@ -1463,7 +1666,7 @@ def push(a, h, c, redactor):
         # Check local metadata before permitting a remote mutation.
         candidate = plan(loc, root, sources, a)
         validate(candidate, loc).encode(redactor)
-        h.prepare(repo, a.visibility)
+        created = h.prepare(repo, a.visibility)
     else:
         h.verify_repo(repo, a.visibility)
     tree = h.files(repo)
@@ -1538,9 +1741,33 @@ def push(a, h, c, redactor):
         )
         require(not resume_pack, "Compression requires pack mode", 2)
         m = candidate
+        if created and not a.repo:
+            baseline = boilerplate(h, repo, tree)
+            if baseline is not None:
+                m["initial_boilerplate"] = baseline
         sha = checkpoint()
-    folder = checked(a.tmp_dir or tempfile.gettempdir())
-    folder.mkdir(parents=True, exist_ok=True)
+    base = checked(a.tmp_dir or tempfile.gettempdir())
+    folder = checked(
+        base / (".ms-relay-push-" + digest(a.transfer_id.encode())[:16]), root=base
+    )
+    require(
+        not folder.is_relative_to(root) and not root.is_relative_to(folder),
+        "Push staging overlaps source",
+    )
+    base.mkdir(parents=True, exist_ok=True)
+    if a.resume and folder.exists():
+        for part in m["parts"]:
+            stale = checked(folder / Path(part["remote_path"]).name, root=folder)
+            if stale.exists():
+                require(
+                    stale.is_file() and stale.stat().st_nlink == 1,
+                    "Unsafe push staging file",
+                )
+                stale.unlink()
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
     consumed = []
     ends = {}
     for f in m["files"]:
@@ -1553,7 +1780,7 @@ def push(a, h, c, redactor):
             ):
                 p.update(sha256=part_sha, size_bytes=path.stat().st_size)
 
-                def upload():
+                def upload(p=p, path=path):
                     h.upload(repo, p["remote_path"], path, a.visibility)
                     require(present(p, h.files(repo)), "Uploaded part not confirmed", 7)
 
@@ -1575,12 +1802,16 @@ def push(a, h, c, redactor):
                         "Unconfirmed part",
                         7,
                     )
+                    if not consumed and a.receipt_out:
+                        write_json(
+                            dest, dict(loc, state="in_progress"), root=dest.parent
+                        )
                     sources[name].unlink()
                     consumed.append(name)
     result = receipt(m, sha)
     redactor.check(result)
     if a.receipt_out:
-        write_json(a.receipt_out, result)
+        write_json(dest, result, root=dest.parent)
     return dict(result, consumed_files=consumed)
 
 
@@ -1615,25 +1846,31 @@ def clean(a, h, loc, r=None, expected=None):
             )
         }
 
-    def eligible():
-        return bool(
-            sha
-            and not a.files_only
-            and not getattr(a, "force_no_manifest", False)
-            and loc["repo_mode"] == "ephemeral"
-            and repo.split("/")[1] == "ms-relay-" + loc["transfer_id"]
-            and set(tree) <= allowed | {control}
-        )
+    def skip_reason():
+        if a.files_only:
+            return "FILES_ONLY"
+        if not sha or getattr(a, "force_no_manifest", False):
+            return "NO_VERIFIED_MANIFEST"
+        if (
+            loc["repo_mode"] != "ephemeral"
+            or repo.split("/")[1] != "ms-relay-" + loc["transfer_id"]
+        ):
+            return "SHARED_REPOSITORY"
+        baseline = m.get("initial_boilerplate")
+        if not isinstance(baseline, list):
+            return "NO_INITIAL_BOILERPLATE"
+        extra = {n: tree[n] for n in tree.keys() - allowed - {control}}
+        if not extra.keys() <= BOILERPLATE:
+            return "FOREIGN_FILES"
+        if baseline != boilerplate(h, repo, extra) or any(
+            type(b["size_bytes"]) is not int for b in baseline
+        ):
+            return "BOILERPLATE_CHANGED"
+        return None
 
     result = dict(
         **loc, dry_run=dry, repo_deleted=False, files_deleted=False, degraded=False
     )
-    if dry:
-        return dict(
-            result,
-            delete_repo=eligible(),
-            paths=sorted(allowed & tree.keys()) + ([control] if sha else []),
-        )
 
     def unchanged():
         if sha:
@@ -1644,9 +1881,24 @@ def clean(a, h, loc, r=None, expected=None):
         else:
             require(control not in tree, "Manifest appeared during clean")
 
-    tree = h.files(repo)
-    unchanged()
-    if eligible():
+    if not dry:
+        tree = h.files(repo)
+        unchanged()
+    reason = skip_reason()
+    url = f"{loc['endpoint']}/datasets/{repo}/settings"
+    if reason:
+        result.update(skip_reason=reason, manual_delete_url=url)
+        if a.strict_delete and not a.files_only:
+            raise RelayError(
+                8, f"Repository deletion blocked ({reason}) {url}", data=result
+            )
+    if dry:
+        return dict(
+            result,
+            delete_repo=not reason,
+            paths=sorted(allowed & tree.keys()) + ([control] if sha else []),
+        )
+    if not reason:
         try:
             h.delete_repo(repo)
             return dict(result, repo_deleted=True, files_deleted=True)
@@ -1654,11 +1906,19 @@ def clean(a, h, loc, r=None, expected=None):
             if not forbidden(exc):
                 raise
             if a.strict_delete:
-                raise RelayError(3, "Repository deletion forbidden") from None
+                raise RelayError(
+                    3,
+                    f"Repository deletion forbidden. {url}",
+                    data=dict(
+                        result,
+                        skip_reason="DELETE_DATASET_FORBIDDEN",
+                        manual_delete_url=url,
+                    ),
+                ) from None
             result.update(
                 degraded=True,
                 degrade_reason="DELETE_DATASET_FORBIDDEN",
-                manual_delete_url=f"{loc['endpoint']}/datasets/{repo}/settings",
+                manual_delete_url=url,
             )
             print(
                 "WARNING: repository deletion forbidden. Clearing files only. LFS history may still consume quota.",
@@ -1680,20 +1940,24 @@ def clean(a, h, loc, r=None, expected=None):
             tree = h.files(repo)
         require(not set(batch) <= tree.keys(), "No deletion progress", 7)
     if sha:
-        require(
-            not any(n.startswith(prefix + "data/") for n in tree),
-            "Foreign payloads remain. Keeping manifest",
-        )
+        if any(n.startswith(prefix + "data/") for n in tree):
+            raise RelayError(
+                8, f"Foreign payloads remain. Keeping manifest. {url}", data=result
+            )
         unchanged()
         h.delete_files(repo, [control])
         require(control not in h.files(repo), "Manifest deletion failed", 7)
     return dict(result, files_deleted=True)
 
 
-def pull(a, h, loc, r):
+def pull(a, h, loc, r, persistent_root=None):
     m, sha = fetch(h, loc, r)
     require(m["state"] == "complete" or a.allow_incomplete, "Incomplete transfer", 7)
     root = checked(a.dest)
+    require(
+        persistent_root is None or root == persistent_root,
+        "Persistent destination changed",
+    )
     require(not root.exists() or root.is_dir(), "Destination must be a directory")
     parts = m["parts"]
     skip = set()
@@ -1714,20 +1978,20 @@ def pull(a, h, loc, r):
                 a.overwrite or not path.exists(), "Different destination file exists"
             )
             wanted.update(f["part_indices"])
-    base = checked(a.tmp_dir or root / STAGE)
+    base = checked(a.tmp_dir) if a.tmp_dir else checked(root / STAGE, root=root)
     require(
         not base.is_relative_to(root) or base == root / STAGE,
         "Staging must be separate from payloads",
     )
-    safe_name(loc["transfer_id"])
-    stage = checked(base / loc["transfer_id"] / sha[:12])
+    stage_id = "staging-" + digest(loc["transfer_id"].encode())[:16]
+    stage = checked(base / stage_id / sha[:12], root=base)
     require(
         not root.is_relative_to(stage)
         and (base == root / STAGE or not stage.is_relative_to(root)),
         "Staging overlaps destination",
     )
     stage.mkdir(parents=True, exist_ok=True)
-    paths = {i: checked(stage / f"{i:06d}") for i in wanted}
+    paths = {i: checked(stage / f"{i:06d}", root=base) for i in sorted(wanted)}
     require(
         all(
             not p.exists() or p.is_file() and p.stat().st_nlink == 1
@@ -1758,11 +2022,16 @@ def pull(a, h, loc, r):
         "Final verification failed",
         7,
     )
+    if os.name != "nt":
+        for name, f in records.items():
+            if name not in skip and not f["mode"] & 0o400:
+                output_path(root, name).chmod(f["mode"])
     if not a.keep_staging:
-        for path in paths.values():
+        for p in parts:
+            path = checked(stage / f"{p['index']:06d}", root=base)
             require(
-                checked(path) == path and path.is_relative_to(stage),
-                "Staging path changed",
+                not path.exists() or path.is_file() and path.stat().st_nlink == 1,
+                "Unsafe staging file",
             )
             path.unlink(missing_ok=True)
         for folder in [stage, stage.parent] + ([] if a.tmp_dir else [base]):
@@ -1781,7 +2050,7 @@ def pull(a, h, loc, r):
     return result
 
 
-def run(a, h, c, redactor):
+def run(a, h, c, redactor, local=None):
     if a.cmd == "doctor":
         import requests
 
@@ -1806,7 +2075,7 @@ def run(a, h, c, redactor):
             zstd=bool(zstd_backend()),
         )
     if a.cmd == "push":
-        return push(a, h, c, redactor)
+        return push(a, h, c, redactor, local)
     if a.cmd == "ls":
         repo = repo_name(a.repo or c.default_repo)
         tree = h.files(repo)
@@ -1814,15 +2083,28 @@ def run(a, h, c, redactor):
         for n in sorted(tree):
             match = re.fullmatch("relays/([a-z0-9][a-z0-9._-]{3,63})/manifest.json", n)
             if match:
-                items.append(
-                    summary(fetch(h, location(h.site, repo, match[1], True))[0], tree)
-                )
+                try:
+                    items.append(
+                        summary(
+                            fetch(h, location(h.site, repo, match[1], True))[0], tree
+                        )
+                    )
+                except RelayError as exc:
+                    if exc.exit_code not in (7, 8):
+                        raise
+                    items.append(
+                        dict(
+                            transfer_id=match[1],
+                            state="error",
+                            error=exc.error_class.value,
+                        )
+                    )
         return dict(transfers=items)
     loc, r = target(a, h, c)
     if a.cmd == "clean":
         return clean(a, h, loc, r)
     if a.cmd == "pull":
-        return pull(a, h, loc, r)
+        return pull(a, h, loc, r, local)
     return summary(fetch(h, loc, r)[0], h.files(loc["repo_id"]))
 
 # ---- recipes ----
@@ -1831,14 +2113,25 @@ import shlex
 from pathlib import PurePosixPath, PureWindowsPath
 RECEIPT = "relay_receipt.json"
 ARCHIVER = """import sys,subprocess,tarfile
-subprocess.run(sys.argv[2:],check=True)
+subprocess.run([sys.executable,*sys.argv[3:]],check=True)
 with tarfile.open(sys.argv[1],'w') as archive:
     archive.add('../work/payload',arcname='.')
 """
-COLLECT = """import sys,subprocess,shutil
+COLLECT = """import os,sys,subprocess,shutil,stat
+from pathlib import Path
+payload = Path('../work/payload')
+payload.mkdir()
 for name in sys.argv[2:2+int(sys.argv[1])]:
-    shutil.copytree('../inputs/'+name,'../work/payload/'+name,symlinks=True)
-subprocess.run(sys.argv[2+int(sys.argv[1]):],check=True)
+    src = Path('../inputs') / name
+    if src.is_symlink():
+        raise ValueError('linked input')
+    shutil.copytree(src,payload/name,symlinks=True)
+for directory, dirs, files in os.walk(payload):
+    for path in [Path(directory), *(Path(directory)/n for n in dirs+files)]:
+        mode = path.lstat().st_mode
+        if stat.S_ISREG(mode) or stat.S_ISDIR(mode):
+            path.chmod(mode | 0o600 | (0o100 if stat.S_ISDIR(mode) or mode & 0o111 else 0))
+subprocess.run([sys.executable,*sys.argv[3+int(sys.argv[1]):]],check=True)
 """
 
 
@@ -1874,11 +2167,13 @@ def recipe(a, c, redactor):
             "Use preprocessing recipe",
             2,
         )
+        flattened = re.sub(r"""['"\\]""", "", a.prep_cmd)
         require(
-            token.casefold() not in a.prep_cmd.casefold()
+            not re.search(r"(?i)(?<!\w)" + re.escape(token) + r"(?!\w)", flattened)
             and not re.search(
-                r"(?i)token|secret|password|authorization|(?:^|\s)\.\./inputs(?:/)?(?:\s|$)",
-                a.prep_cmd,
+                r"(?i)(?<![a-z0-9])(?:token|secret|password|authorization)(?![a-z0-9])|\$\{?ML_INPUT_DIR\b"
+                r"|\.\./+inputs\b(?!/[a-z0-9_-])|\.\./+inputs/\S*/\.\.(?:/|\s|$)",
+                flattened,
             ),
             "Unsafe preprocessing command",
         )
@@ -1893,19 +2188,28 @@ def recipe(a, c, redactor):
         "--network",
         c.network,
     ]
-    script = ["python", "../code/" + code]
+    script = ["python3", "../code/" + code]
 
     def node(argv, outputs, push=False):
         steps = []
         if a.ensure_modelscope:
             steps.append(
-                "python -m pip install 'modelscope>=1.40.3' 'modelscope-hub>=0.7.3'"
+                "\"$PY\" -m pip install 'modelscope>=1.40.3' 'modelscope-hub>=0.7.3'"
             )
         if push and a.prep_cmd:
             steps.append("(" + a.prep_cmd + ")")
         if steps:
-            argv = ["sh", "-c", " && ".join(steps + ["exec " + shlex.join(argv)])]
-        prefs = (a.push_needs if push else a.pull_needs).split(",")
+            select = "PY=$(command -v python3 || command -v python)"
+            argv = [
+                "sh",
+                "-c",
+                " && ".join([select, *steps, 'exec "$PY" ' + shlex.join(argv[1:])]),
+            ]
+        prefs = (
+            a.push_needs
+            if push
+            else (a.pull_needs if a.pull_needs is not None else "CPU")
+        ).split(",")
         require(all(v.strip() for v in prefs), "Empty preferences", 2)
         return dict(
             command=argv,
@@ -1940,7 +2244,7 @@ def recipe(a, c, redactor):
         )
         argv = script + ["pull", target, "../work/payload", *common]
         result = node(
-            ["python", "-c", ARCHIVER, "../out/" + a.output_archive, *argv],
+            ["python3", "-c", ARCHIVER, "../out/" + a.output_archive, *argv],
             [a.output_archive],
         )
     else:
@@ -1981,7 +2285,7 @@ def recipe(a, c, redactor):
         if a.namespace:
             argv += ["--namespace", a.namespace]
         if len(roots) > 1 and not a.prep_cmd:
-            argv = ["python", "-c", COLLECT, str(len(roots)), *roots, *argv]
+            argv = ["python3", "-c", COLLECT, str(len(roots)), *roots, *argv]
         result = node(argv, [RECEIPT], True)
         if a.kind == "colab-to-remote":
             dest = a.pull_dest or ""
@@ -1994,13 +2298,20 @@ def recipe(a, c, redactor):
                 path.is_absolute()
                 and len(path.parts) > 1
                 and ".." not in path.parts
-                and not set(x.lower() for x in path.parts)
-                & {"work", "inputs", "code", "out", "resume", "tmp", "temp"},
+                and path.parts[1].lower() not in {"tmp", "temp"},
                 "Explicit persistent --pull-dest required",
             )
+            require(a.pull_needs, "Specify --pull-needs for the receiving host", 2)
             remote = node(
                 script
-                + ["pull", dest, "--from-receipt", "../inputs/" + RECEIPT, *common],
+                + [
+                    "pull",
+                    dest,
+                    "--require-persistent-dest",
+                    "--from-receipt",
+                    "../inputs/" + RECEIPT,
+                    *common,
+                ],
                 [],
             )
             remote.update(
@@ -2064,7 +2375,12 @@ def parser():
             if cmd != "ls":
                 group.add_argument("--namespace")
         if cmd not in ("ls", "doctor"):
-            add("--transfer-id", type=validate_transfer_id)
+            add(
+                "--transfer-id",
+                type=lambda value, legacy=cmd == "pull": validate_transfer_id(
+                    value, legacy=legacy
+                ),
+            )
         if cmd in ("push", "recipe"):
             add("--mode", choices=["auto", "raw", "pack"], default="auto")
             add("--compress", choices=["none", "gzip", "zstd"], default="none")
@@ -2088,11 +2404,20 @@ def parser():
         if cmd == "push":
             add("src")
             add("--visibility", choices=["private", "public"], default="private")
-            add("--resume", action=argparse.BooleanOptionalAction, default=True)
+            add(
+                "--resume",
+                action=argparse.BooleanOptionalAction,
+                help="Resume by default. Pass explicitly with the original ID if all source files are gone.",
+            )
             add("--receipt-out")
             add("--note")
         elif cmd == "pull":
             add("dest")
+            add(
+                "--require-persistent-dest",
+                action="store_true",
+                help="Require a host-native absolute DEST outside the task sandbox",
+            )
             add("--workers", type=int, choices=range(1, 17), default=4)
             for flag in ("overwrite", "keep-staging", "allow-incomplete", "clean"):
                 add("--" + flag, action="store_true")
@@ -2118,8 +2443,8 @@ def parser():
             for name in ("prep-cmd", "pull-dest", "out"):
                 add("--" + name)
             add("--output-archive", default="payload.tar")
-            for k in ("push", "pull"):
-                add("--" + k + "-needs", default="CPU")
+            add("--push-needs", default="CPU")
+            add("--pull-needs", help="Required for colab-to-remote")
             for k, v in (("duration-s", 3600), ("disk-gb", 60), ("ram-gb", 12)):
                 add("--" + k, type=int, default=v)
             add("--ensure-modelscope", action="store_true")
@@ -2153,6 +2478,8 @@ def arguments(argv):
         parse_size(a.part_size)
     if a.cmd == "push":
         a.part_size = parse_size(a.part_size)
+        a.resume_without_source = bool(a.transfer_id and a.resume)
+        a.resume = a.resume is not False
         a.transfer_id = a.transfer_id or new_id()
     return a
 
@@ -2198,10 +2525,13 @@ def main(argv=None, render=None):
     start = time.monotonic()
     cmd = next((v for v in argv if v in COMMANDS), "")
     machine = "--json" in argv
+    verbose = "--verbose" in argv or "-v" in argv
+    a = c = h = None
     redactor = SecretRedactor(os.getenv("MODELSCOPE_API_TOKEN", ""))
     code = 0
     try:
         a = arguments(argv)
+        machine, verbose = a.json, a.verbose
         cmd = a.cmd
         c = Config.load(a)
         redactor = SecretRedactor(c.token)
@@ -2210,17 +2540,41 @@ def main(argv=None, render=None):
             if cmd == "recipe":
                 data = recipe(a, c, redactor)
             else:
+                local = preflight(a, c)
                 with network_isolation(c.network):
-                    data = run(a, connect(c, a.timeout), c, redactor)
+                    h = connect(c, a.timeout)
+                    data = run(a, h, c, redactor, local)
         payload = make_success_payload(cmd, data, time.monotonic() - start)
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         error = classify_error(exc)
-        if "--verbose" in argv or "-v" in argv:
+        if verbose:
             print(
                 redactor.scrub("".join(traceback.format_tb(exc.__traceback__))),
                 file=sys.stderr,
             )
         payload = make_error_payload(cmd, error)
+        if cmd == "push":
+            tid = getattr(a, "transfer_id", None)
+            site = (
+                h.site
+                if h
+                else getattr(c, "endpoint", None) or getattr(a, "endpoint", None)
+            )
+            owner = getattr(a, "namespace", None) or getattr(h, "user", None)
+            repo = getattr(a, "repo", None) or (
+                f"{owner}/ms-relay-{tid}" if owner and tid else None
+            )
+            payload["data"] = dict(
+                transfer_id=tid,
+                repo_id=repo,
+                site=site,
+                endpoint=SITES.get(site),
+                resume_hint=(
+                    f"Repeat push with --resume --transfer-id {tid} and the same source, site, repository and options."
+                    if tid
+                    else "Correct arguments before starting push."
+                ),
+            )
         code = error.exit_code
 
     def safe(obj):
@@ -2237,6 +2591,8 @@ def main(argv=None, render=None):
         print(json.dumps(clean, separators=(",", ":")))
     elif code:
         print(clean["error"]["class"], clean["error"]["message"], file=sys.stderr)
+        if "data" in clean:
+            print(json.dumps(clean["data"]), file=sys.stderr)
     elif render and cmd != "recipe":
         render(clean["data"])
     else:

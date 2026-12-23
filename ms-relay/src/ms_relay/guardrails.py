@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import os
 import re
@@ -8,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import MIB
+from .config import MIB, portable_component
 from .errors import RelayError, require
 
 STAGE = ".ms-relay-staging"
@@ -23,14 +24,9 @@ def safe_name(name):
     )
     for item in name.split("/"):
         require(
-            item
-            and not item.endswith((" ", "."))
+            portable_component(item)
             and len(item.encode("utf8")) <= 255
-            and item.casefold() != STAGE
-            and not re.fullmatch(
-                r"(?i)con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]",
-                item.split(".")[0].rstrip(),
-            ),
+            and item.casefold() != STAGE,
             "Unsafe path component",
         )
     return name
@@ -51,9 +47,20 @@ def safe_tree(names):
             seen[p.casefold()] = (p, directory)
 
 
-def checked(path):
+def checked(path, *, root=None):
+    """Resolve system ancestors once. Recheck the anchor and all descendants."""
     path = Path(path).absolute()
-    for p in (*reversed(path.parents), path):
+    if root is None:
+        path = path.parent.resolve() / path.name
+        if path.name == "..":
+            path = path.resolve()
+        root = path
+    require(path.is_relative_to(root), "Path outside root")
+    components = path.relative_to(root).parts
+    require(".." not in components, "Parent traversal")
+    p = root
+    for component in ("", *components):
+        p = p / component
         try:
             s = p.lstat()
         except FileNotFoundError:
@@ -65,11 +72,12 @@ def checked(path):
             "Link or reparse point blocked",
         )
         require(p == path or stat.S_ISDIR(s.st_mode), "Non-directory ancestor")
-    return path.resolve()
+    require(path.resolve() == path, "Path escaped root")
+    return path
 
 
 def output_path(root, name):
-    path = checked(root / safe_name(name))
+    path = checked(root / safe_name(name), root=root)
     require(
         path.is_relative_to(root) and (not path.exists() or path.is_file()),
         "Unsafe output target",
@@ -103,6 +111,13 @@ def writable(p):
     )
 
 
+def is_mount_safe(path):
+    try:
+        return path.is_mount()
+    except NotImplementedError:
+        return os.path.ismount(path)
+
+
 def protect(p):
     content = Path("/content").resolve()
     require(
@@ -110,7 +125,7 @@ def protect(p):
         and not Path.cwd().resolve().is_relative_to(p)
         and not Path.home().resolve().is_relative_to(p)
         and p != content
-        and not p.is_mount(),
+        and not is_mount_safe(p),
         "Protected consume root",
     )
     if p.is_relative_to(content):
@@ -144,7 +159,7 @@ class Source:
 
     def verify(self, consume=False):
         require(
-            checked(self.path) == self.path and self.path.is_relative_to(self.root),
+            checked(self.path, root=self.root) == self.path,
             "Source escaped root",
         )
         s = self.path.lstat()
@@ -186,7 +201,7 @@ def freeze(path, limit, size):
     return total.hexdigest(), slices
 
 
-def scan(src, consume, credentials, limit):
+def scan(src, consume, credentials, limit, token_hashes=()):
     root = checked(src)
     if consume and root.exists():
         protect(root)
@@ -194,7 +209,7 @@ def scan(src, consume, credentials, limit):
     seen = set()
 
     def visit(p):
-        require(checked(p) == p and p.is_relative_to(root), "Source escaped root")
+        checked(p, root=root)
         if consume:
             protect(p)
         s = p.lstat()
@@ -215,6 +230,7 @@ def scan(src, consume, credentials, limit):
         seen.add(key)
         name = p.name if p == root else p.relative_to(root).as_posix()
         sha, slices = freeze(p, limit, s.st_size)
+        require(sha not in token_hashes, "Credential copy in source")
         source = Source(p, root, identity(s), sha, s.st_mode & 0o777, slices)
         source.verify(consume)
         sources[name] = source
@@ -225,16 +241,65 @@ def scan(src, consume, credentials, limit):
     return root, dict(sorted(sources.items()))
 
 
+def exclusive_publish(temp, path):
+    try:
+        try:
+            os.link(temp, path)
+        except OSError as exc:
+            if exc.errno not in (
+                errno.EXDEV,
+                errno.ENOSYS,
+                errno.ENOTSUP,
+                errno.EOPNOTSUPP,
+            ) and getattr(exc, "winerror", None) not in (1, 50):
+                raise
+            if os.name == "nt":
+                # Windows rename always refuses an existing destination.
+                os.rename(temp, path)
+            else:
+                # No portable POSIX no-replace rename. Fail closed if unavailable.
+                import ctypes
+
+                libc = ctypes.CDLL(None, use_errno=True)
+                src, dst = os.fsencode(temp), os.fsencode(path)
+                if hasattr(libc, "renameat2"):
+                    rc = libc.renameat2(-100, src, -100, dst, 1)  # RENAME_NOREPLACE
+                elif hasattr(libc, "renamex_np"):
+                    rc = libc.renamex_np(src, dst, 4)  # macOS RENAME_EXCL
+                else:
+                    raise RelayError(8, "Exclusive publication unavailable") from exc
+                if rc:
+                    err = ctypes.get_errno()
+                    raise OSError(err, os.strerror(err))
+    except FileExistsError:
+        raise RelayError(8, "Output exists") from None
+
+
 @contextmanager
-def atomic_output(path, overwrite=True):
-    checked(path)
+def atomic_output(path, overwrite=True, *, root=None):
+    path = checked(path, root=root)
+    root = root or path.parent
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         temp = Path(f.name)
     try:
         yield temp
-        checked(path)
-        require(overwrite or not path.exists(), "Output exists")
-        os.replace(temp, path)
+        checked(path, root=root)
+        if not overwrite:
+            exclusive_publish(temp, path)
+        else:
+            readonly = (
+                os.name == "nt"
+                and path.is_file()
+                and not path.stat().st_mode & stat.S_IWRITE
+            )
+            if readonly:
+                path.chmod(stat.S_IWRITE)
+            try:
+                os.replace(temp, path)
+            except OSError:
+                if readonly and path.exists():
+                    path.chmod(stat.S_IREAD)
+                raise
     finally:
         temp.unlink(missing_ok=True)

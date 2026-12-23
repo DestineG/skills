@@ -6,13 +6,12 @@ import os
 import shutil
 import subprocess
 import tarfile
-import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
 from .config import MIB
 from .errors import RelayError, require
-from .guardrails import atomic_output, disk_check, output_path, safe_name
+from .guardrails import atomic_output, checked, disk_check, output_path, safe_name
 
 
 def zstd_backend():
@@ -105,10 +104,15 @@ def volume(folder, p, sources, compression, consume):
         if names
         else p["size_bytes"]
     )
-    disk_check(folder, expected)
-    with tempfile.TemporaryDirectory(dir=folder) as tmp:
-        path = Path(tmp) / Path(p["remote_path"]).name
-        with path.open("wb") as out:
+    path = checked(folder / Path(p["remote_path"]).name, root=folder)
+    disk_check(folder.parent, expected)
+    folder.mkdir(mode=0o700, exist_ok=True)
+    try:
+        out = path.open("xb")
+    except FileExistsError:
+        raise RelayError(8, "Push staging file exists") from None
+    try:
+        with out:
             writer = HashWriter(out)
             if names:
                 with (
@@ -149,6 +153,12 @@ def volume(folder, p, sources, compression, consume):
             with path.open("rb") as file:
                 writer.hash = hashlib.file_digest(file, "sha256")
         yield path, writer.hash.hexdigest()
+    finally:
+        checked(path, root=folder).unlink(missing_ok=True)
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
 
 
 class BoundedTar(tarfile.TarInfo):
@@ -166,7 +176,7 @@ class BoundedTar(tarfile.TarInfo):
 @contextmanager
 def publish(root, f, overwrite):
     path = output_path(root, f["relpath"])
-    with atomic_output(path, overwrite) as tmp:
+    with atomic_output(path, overwrite, root=root) as tmp:
         with tmp.open("wb") as stream:
             writer = HashWriter(stream)
             yield writer
@@ -178,7 +188,7 @@ def publish(root, f, overwrite):
             )
         require(output_path(root, f["relpath"]) == path, "Target changed")
         if os.name != "nt":
-            tmp.chmod(f["mode"] & 0o777)
+            tmp.chmod(f["mode"] | 0o400)
 
 
 def tar_pass(path, p, compression, records, root=None, skip=(), overwrite=False):

@@ -24,11 +24,12 @@ ErrorClass = StrEnum("ErrorClass", {code.name: code.name for code in ExitCode})
 
 
 class RelayError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, *, data=None):
         super().__init__(message)
         self.exit_code = ExitCode(code)
         self.error_class = ErrorClass[self.exit_code.name]
         self.retryable = code in (4, 6, 10)
+        self.data = data
 
 
 def require(test, message, code=8):
@@ -38,12 +39,16 @@ def require(test, message, code=8):
 
 class SecretRedactor:
     pattern = re.compile(
-        r"(?i)(?<![\w-])ms[_-](?!relay(?:\b|_))[a-z0-9._~-]{6,}|(?:https?|socks\w*)://[^/\s@]+@|(?:bearer\s+|(?:access[_-]?token|api[_-]?token|password|secret|token)[\"']?\s*[:=]\s*[\"']?)[^\"'\s,}]+"
+        r"(?i)ms-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+        r"|[a-z][a-z0-9+.-]*://[^/\s@]+@"
+        r"|\bbearer\s+[^\s\"',}]+"
+        r"|(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]{16,}"
+        r"|\b(?:access[_-]?token|api[_-]?token|password|secret|token)[\"']?\s*[:=]\s*[\"']?[^\"'\s,}]+"
     )
 
     def __init__(self, token=""):
         self.secrets = sorted(
-            {token, quote(token, safe=""), quote_plus(token)} - {""},
+            {token, quote(token), quote(token, safe=""), quote_plus(token)} - {""},
             key=len,
             reverse=True,
         )
@@ -77,12 +82,44 @@ def http_status(exc):
     return int(m[1]) if m else None
 
 
-def forbidden(exc):
-    return http_status(exc) == 403 or bool(
-        re.search(
-            r"\b10020301011\b",
-            f"{exc} {getattr(exc, 'response_body', '')} {getattr(exc, 'error_code', '')}",
+def details(exc):
+    return " ".join(
+        str(v)
+        for v in (
+            exc,
+            getattr(exc, "response_body", ""),
+            getattr(exc, "error_code", ""),
+            getattr(exc, "code", ""),
         )
+    )
+
+
+def quota_error(exc):
+    return "Quota" in type(exc).__name__ or bool(
+        re.search(
+            r"(?i)\bE3027\b|quota|(?:storage|space)[_\s-]*(?:limit|full|exceed|insufficient)"
+            r"|insufficient[_\s-]*(?:storage|space)|配额|空间不足|容量超限",
+            details(exc),
+        )
+    )
+
+
+def auth_rejected(exc):
+    status = http_status(exc)
+    return status == 401 or (
+        status in (None, 400)
+        and not quota_error(exc)
+        and (
+            type(exc).__name__ in ("AuthenticationError", "InvalidAuthentication")
+            or re.search(r"\b(?:10010103009|InvalidAuthentication)\b", details(exc))
+            or str(exc).strip().casefold() == "token rejected"
+        )
+    )
+
+
+def forbidden(exc):
+    return not quota_error(exc) and (
+        http_status(exc) == 403 or bool(re.search(r"\b10020301011\b", details(exc)))
     )
 
 
@@ -91,16 +128,23 @@ def classify_error(exc):
         return exc
     s = http_status(exc)
     kind = type(exc).__name__
-    if (
-        forbidden(exc)
-        or s == 401
-        or kind in ("PermissionDeniedError", "AuthenticationError")
-    ):
+    if isinstance(exc, BrokenPipeError):
+        code = 7
+    elif quota_error(exc):
+        code = 4
+    elif forbidden(exc) or auth_rejected(exc) or kind == "PermissionDeniedError":
         code = 3
     elif s == 404 or kind == "NotExistError":
         code = 5
     elif (
         s == 429
+        or kind
+        in (
+            "StorageError",
+            "FileDownloadError",
+            "ChunkedEncodingError",
+            "ContentDecodingError",
+        )
         or (s and s >= 500)
         or isinstance(exc, (ConnectionError, TimeoutError))
         or re.search(
@@ -109,7 +153,7 @@ def classify_error(exc):
         )
     ):
         code = 6
-    elif s in (400, 409, 412, 413) or "Quota" in kind:
+    elif s in (400, 409, 412, 413):
         code = 4
     elif kind in (
         "FileIntegrityError",
@@ -138,6 +182,7 @@ def make_error_payload(cmd, error):
     return dict(
         ok=False,
         cmd=cmd,
+        **({"data": error.data} if error.data is not None else {}),
         error={
             "class": error.error_class.value,
             "message": str(error),

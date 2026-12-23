@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import HTTP, REPO
 from ms_relay.config import MIB
-from ms_relay.manifest import auto_mode
+from ms_relay.manifest import auto_mode, digest
 
 
 @pytest.mark.parametrize(
@@ -238,7 +238,12 @@ def test_incompatible_manifest(cli, store, pushed, tmp_path):
 def test_staging_version(cli, store, pushed, tmp_path):
     target = tmp_path / "dest"
     cli("pull", REPO, target, "--keep-staging")
-    stage = target / ".ms-relay-staging" / "demo" / pushed["manifest_sha256"][:12]
+    stage = (
+        target
+        / ".ms-relay-staging"
+        / ("staging-" + digest(b"demo")[:16])
+        / pushed["manifest_sha256"][:12]
+    )
     assert len(list(stage.iterdir())) == 2
     store.alter(dict(store.manifest, note="next version"))
     (target / "a").unlink()

@@ -1,3 +1,4 @@
+import hashlib
 import os
 import re
 import secrets
@@ -21,9 +22,22 @@ def parse_size(value):
     return size
 
 
-def validate_transfer_id(value, code=2):
+def portable_component(item):
+    return bool(
+        item
+        and not item.endswith((" ", "."))
+        and not re.fullmatch(
+            r"(?i)con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]",
+            item.split(".")[0].rstrip(),
+        )
+    )
+
+
+def validate_transfer_id(value, code=2, *, legacy=False):
     require(
-        isinstance(value, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{3,63}", value),
+        isinstance(value, str)
+        and re.fullmatch(r"[a-z0-9][a-z0-9._-]{3,63}", value)
+        and (legacy or portable_component(value)),
         "Invalid transfer ID",
         code,
     )
@@ -42,6 +56,7 @@ class Config:
     token: str = field(default="", repr=False)
     source: str = ""
     credential_paths: list = field(default_factory=list, repr=False)
+    token_hashes: set = field(default_factory=set, repr=False)
 
     @classmethod
     def load(cls, a):
@@ -55,6 +70,17 @@ class Config:
             )
         except (ValueError, OSError):
             raise RelayError(2, "Cannot load configuration") from None
+        require(
+            all(isinstance(v, str) for v in settings.values()),
+            "Expected string configuration values",
+            2,
+        )
+        if a.cmd == "ls":
+            require(
+                a.repo or settings.get("default_repo"),
+                "Specify --repo or default_repo",
+                2,
+            )
         site = (
             a.endpoint
             or os.getenv("MS_RELAY_ENDPOINT")
@@ -97,7 +123,9 @@ class Config:
                 p = path.parent / p
             c.credential_paths.append(p)
             try:
-                c.token = p.read_text("utf-8-sig").strip()
+                raw = p.read_bytes()
+                c.token_hashes.add(hashlib.sha256(raw).hexdigest())
+                c.token = raw.decode("utf-8-sig").strip()
             except (OSError, UnicodeError):
                 raise RelayError(3, "Cannot read token file") from None
         else:
@@ -105,5 +133,6 @@ class Config:
         require(
             c.token and not re.search(r"\s", c.token), "Missing or invalid token", 3
         )
+        c.token_hashes.add(hashlib.sha256(c.token.encode()).hexdigest())
         c.source = source
         return c

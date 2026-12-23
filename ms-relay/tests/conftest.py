@@ -2,6 +2,7 @@
 
 import json
 import socket
+import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,11 +64,13 @@ class Store:
         repo_type,
         file_path,
         local_dir,
+        cache_dir,
         force,
         expected_sha256=None,
         file_size=None,
     ):
         assert repo_type == "dataset" and force
+        assert Path(cache_dir).parent == Path(local_dir)
         if file_path not in self.data:
             raise HTTP(404)
         with self.lock:
@@ -108,6 +111,8 @@ def isolated(monkeypatch, tmp_path):
         raise AssertionError("Network forbidden")
 
     monkeypatch.setattr(socket.socket, "connect", offline)
+    # Concurrent interpreter runs reuse demo IDs but have independent mock hubs.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setenv("MODELSCOPE_API_TOKEN", TOKEN)
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))

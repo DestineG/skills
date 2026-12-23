@@ -80,9 +80,13 @@ def repo_name(repo):
     return safe_name(repo)
 
 
-def location(site, repo, tid, shared):
-    validate_transfer_id(tid, 8)
-    repo_name(repo)
+def location(site, repo, tid, shared, *, legacy=False):
+    validate_transfer_id(tid, 8, legacy=legacy)
+    # A historical trailing dot is remote metadata, never a local path.
+    if legacy and not shared and isinstance(repo, str) and repo.endswith("."):
+        repo_name(repo + "x")
+    else:
+        repo_name(repo)
     require(
         site in SITES and (shared or repo.split("/")[1] == "ms-relay-" + tid),
         "Site or repository mismatch",
@@ -258,9 +262,7 @@ def validate(m, loc):
             "Unknown manifest owner",
         )
         require(
-            m["note"] is None
-            or isinstance(m["note"], str)
-            and not re.search(r"[/\\]", m["note"]),
+            m["note"] is None or isinstance(m["note"], str) and "\\" not in m["note"],
             "Invalid note",
         )
         require(
@@ -336,7 +338,7 @@ def validate(m, loc):
         )
         for p, c in zip(parts, canonical):
             require(
-                safe_name(p["remote_path"]) == c["remote_path"]
+                p["remote_path"] == c["remote_path"]
                 and p["members"] == c["members"]
                 and p["file_relpath"] == c["file_relpath"],
                 "Unsafe part mapping",

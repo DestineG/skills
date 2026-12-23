@@ -17,7 +17,6 @@ from .guardrails import (
     checked,
     matches,
     output_path,
-    safe_name,
     scan,
 )
 from .hub import retry
@@ -50,6 +49,7 @@ def target(a, h, c):
             r.get("repo_id"),
             r.get("transfer_id"),
             r.get("repo_mode") == "shared",
+            legacy=a.cmd == "pull",
         )
         check_location(r, loc)
         require(
@@ -63,7 +63,11 @@ def target(a, h, c):
         return loc, r
     if not a.target and not c.default_repo and a.transfer_id:
         return location(
-            h.site, f"{h.user}/ms-relay-{a.transfer_id}", a.transfer_id, False
+            h.site,
+            f"{h.user}/ms-relay-{a.transfer_id}",
+            a.transfer_id,
+            False,
+            legacy=a.cmd == "pull",
         ), None
     value = a.target or c.default_repo
     require(value, "Specify TARGET or receipt", 2)
@@ -76,7 +80,7 @@ def target(a, h, c):
         tid and (not a.transfer_id or tid == a.transfer_id),
         "Exact transfer ID required",
     )
-    return location(h.site, repo, tid, shared), None
+    return location(h.site, repo, tid, shared, legacy=a.cmd == "pull"), None
 
 
 def fetch(h, loc, r=None):
@@ -125,21 +129,79 @@ def summary(m, tree):
     return dict({k: m[k] for k in keys}, uploaded_parts=uploaded, missing_parts=missing)
 
 
-def write_json(path, data):
+def write_json(path, data, *, root=None):
     import json
 
-    with atomic_output(Path(path)) as temp:
-        temp.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf8"
+    with atomic_output(Path(path), root=root) as temp:
+        with temp.open("w", encoding="utf8") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
+def preflight(a, c):
+    if a.cmd == "push":
+        root, sources = scan(
+            a.src, a.consume, c.credential_paths, a.part_size, c.token_hashes
         )
+        require(
+            sources or (a.resume_without_source and not a.dry_run),
+            "Source missing or empty",
+            7,
+        )
+        return root, sources
+    if a.cmd == "pull" and a.require_persistent_dest:
+        require(
+            Path(a.dest).is_absolute() and ".." not in Path(a.dest).parts,
+            "Persistent DEST must be absolute on this host",
+        )
+        root = checked(a.dest)
+        sandbox = [Path.cwd().resolve()]
+        for key in (
+            "ML_WORK_DIR",
+            "ML_INPUT_DIR",
+            "ML_CODE_DIR",
+            "ML_RESUME_DIR",
+            "ML_OUTPUT_DIR",
+        ):
+            if os.getenv(key):
+                sandbox.append(Path(os.environ[key]).resolve())
+        require(
+            root != root.parent and not any(root.is_relative_to(p) for p in sandbox),
+            "Persistent DEST must be outside the sandbox",
+        )
+        return root
 
 
-def push(a, h, c, redactor):
+BOILERPLATE = {".gitattributes", "README.md"}
+
+
+def boilerplate(h, repo, items):
+    if not items.keys() <= BOILERPLATE:
+        return None
+    records = []
+    for name, item in sorted(items.items()):
+        if type(item.size) is not int or item.size < 0:
+            return None
+        sha = (item.sha256 or "").lower()
+        if not sha and item.size <= 1024 * 1024:
+            raw = h.read(repo, name)
+            if len(raw) != item.size:
+                return None
+            sha = digest(raw)
+        if not valid_sha(sha):
+            return None
+        records.append(dict(path=name, sha256=sha, size_bytes=item.size))
+    return records
+
+
+def push(a, h, c, redactor, source):
     repo = a.repo or f"{a.namespace or h.user}/ms-relay-{a.transfer_id}"
     loc = location(h.site, repo, a.transfer_id, bool(a.repo))
     prefix = loc["remote_prefix"]
     control = prefix + "manifest.json"
-    root, sources = scan(a.src, a.consume, c.credential_paths, a.part_size)
+    root, sources = source
     if a.receipt_out:
         dest = checked(a.receipt_out)
         require(
@@ -149,7 +211,7 @@ def push(a, h, c, redactor):
         )
     if a.note:
         require(
-            not re.search(r"[/\\]|(?:token|password)\s*[:=]", a.note, re.I)
+            not re.search(r"\\|\b(?:token|password)\s*[:=]", a.note, re.I)
             and all(a.note != p.name for p in c.credential_paths),
             "Unsafe note",
         )
@@ -165,7 +227,6 @@ def push(a, h, c, redactor):
             dry_run=True,
             would_consume_files=list(sources) if a.consume else [],
         )
-    require(sources or a.resume, "Missing source", 7)
     # An interrupted auto-pack can have only a few sources left after consume.
     # In that case consult the existing plan before re-evaluating auto mode.
     resume_pack = (
@@ -179,6 +240,7 @@ def push(a, h, c, redactor):
         )
         == "raw"
     )
+    created = False
     if resume_pack:
         try:
             h.verify_repo(repo, a.visibility)
@@ -190,7 +252,7 @@ def push(a, h, c, redactor):
         # Check local metadata before permitting a remote mutation.
         candidate = plan(loc, root, sources, a)
         validate(candidate, loc).encode(redactor)
-        h.prepare(repo, a.visibility)
+        created = h.prepare(repo, a.visibility)
     else:
         h.verify_repo(repo, a.visibility)
     tree = h.files(repo)
@@ -265,9 +327,33 @@ def push(a, h, c, redactor):
         )
         require(not resume_pack, "Compression requires pack mode", 2)
         m = candidate
+        if created and not a.repo:
+            baseline = boilerplate(h, repo, tree)
+            if baseline is not None:
+                m["initial_boilerplate"] = baseline
         sha = checkpoint()
-    folder = checked(a.tmp_dir or tempfile.gettempdir())
-    folder.mkdir(parents=True, exist_ok=True)
+    base = checked(a.tmp_dir or tempfile.gettempdir())
+    folder = checked(
+        base / (".ms-relay-push-" + digest(a.transfer_id.encode())[:16]), root=base
+    )
+    require(
+        not folder.is_relative_to(root) and not root.is_relative_to(folder),
+        "Push staging overlaps source",
+    )
+    base.mkdir(parents=True, exist_ok=True)
+    if a.resume and folder.exists():
+        for part in m["parts"]:
+            stale = checked(folder / Path(part["remote_path"]).name, root=folder)
+            if stale.exists():
+                require(
+                    stale.is_file() and stale.stat().st_nlink == 1,
+                    "Unsafe push staging file",
+                )
+                stale.unlink()
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
     consumed = []
     ends = {}
     for f in m["files"]:
@@ -280,7 +366,7 @@ def push(a, h, c, redactor):
             ):
                 p.update(sha256=part_sha, size_bytes=path.stat().st_size)
 
-                def upload():
+                def upload(p=p, path=path):
                     h.upload(repo, p["remote_path"], path, a.visibility)
                     require(present(p, h.files(repo)), "Uploaded part not confirmed", 7)
 
@@ -302,12 +388,16 @@ def push(a, h, c, redactor):
                         "Unconfirmed part",
                         7,
                     )
+                    if not consumed and a.receipt_out:
+                        write_json(
+                            dest, dict(loc, state="in_progress"), root=dest.parent
+                        )
                     sources[name].unlink()
                     consumed.append(name)
     result = receipt(m, sha)
     redactor.check(result)
     if a.receipt_out:
-        write_json(a.receipt_out, result)
+        write_json(dest, result, root=dest.parent)
     return dict(result, consumed_files=consumed)
 
 
@@ -342,25 +432,31 @@ def clean(a, h, loc, r=None, expected=None):
             )
         }
 
-    def eligible():
-        return bool(
-            sha
-            and not a.files_only
-            and not getattr(a, "force_no_manifest", False)
-            and loc["repo_mode"] == "ephemeral"
-            and repo.split("/")[1] == "ms-relay-" + loc["transfer_id"]
-            and set(tree) <= allowed | {control}
-        )
+    def skip_reason():
+        if a.files_only:
+            return "FILES_ONLY"
+        if not sha or getattr(a, "force_no_manifest", False):
+            return "NO_VERIFIED_MANIFEST"
+        if (
+            loc["repo_mode"] != "ephemeral"
+            or repo.split("/")[1] != "ms-relay-" + loc["transfer_id"]
+        ):
+            return "SHARED_REPOSITORY"
+        baseline = m.get("initial_boilerplate")
+        if not isinstance(baseline, list):
+            return "NO_INITIAL_BOILERPLATE"
+        extra = {n: tree[n] for n in tree.keys() - allowed - {control}}
+        if not extra.keys() <= BOILERPLATE:
+            return "FOREIGN_FILES"
+        if baseline != boilerplate(h, repo, extra) or any(
+            type(b["size_bytes"]) is not int for b in baseline
+        ):
+            return "BOILERPLATE_CHANGED"
+        return None
 
     result = dict(
         **loc, dry_run=dry, repo_deleted=False, files_deleted=False, degraded=False
     )
-    if dry:
-        return dict(
-            result,
-            delete_repo=eligible(),
-            paths=sorted(allowed & tree.keys()) + ([control] if sha else []),
-        )
 
     def unchanged():
         if sha:
@@ -371,9 +467,24 @@ def clean(a, h, loc, r=None, expected=None):
         else:
             require(control not in tree, "Manifest appeared during clean")
 
-    tree = h.files(repo)
-    unchanged()
-    if eligible():
+    if not dry:
+        tree = h.files(repo)
+        unchanged()
+    reason = skip_reason()
+    url = f"{loc['endpoint']}/datasets/{repo}/settings"
+    if reason:
+        result.update(skip_reason=reason, manual_delete_url=url)
+        if a.strict_delete and not a.files_only:
+            raise RelayError(
+                8, f"Repository deletion blocked ({reason}) {url}", data=result
+            )
+    if dry:
+        return dict(
+            result,
+            delete_repo=not reason,
+            paths=sorted(allowed & tree.keys()) + ([control] if sha else []),
+        )
+    if not reason:
         try:
             h.delete_repo(repo)
             return dict(result, repo_deleted=True, files_deleted=True)
@@ -381,11 +492,19 @@ def clean(a, h, loc, r=None, expected=None):
             if not forbidden(exc):
                 raise
             if a.strict_delete:
-                raise RelayError(3, "Repository deletion forbidden") from None
+                raise RelayError(
+                    3,
+                    f"Repository deletion forbidden. {url}",
+                    data=dict(
+                        result,
+                        skip_reason="DELETE_DATASET_FORBIDDEN",
+                        manual_delete_url=url,
+                    ),
+                ) from None
             result.update(
                 degraded=True,
                 degrade_reason="DELETE_DATASET_FORBIDDEN",
-                manual_delete_url=f"{loc['endpoint']}/datasets/{repo}/settings",
+                manual_delete_url=url,
             )
             print(
                 "WARNING: repository deletion forbidden. Clearing files only. LFS history may still consume quota.",
@@ -407,20 +526,24 @@ def clean(a, h, loc, r=None, expected=None):
             tree = h.files(repo)
         require(not set(batch) <= tree.keys(), "No deletion progress", 7)
     if sha:
-        require(
-            not any(n.startswith(prefix + "data/") for n in tree),
-            "Foreign payloads remain. Keeping manifest",
-        )
+        if any(n.startswith(prefix + "data/") for n in tree):
+            raise RelayError(
+                8, f"Foreign payloads remain. Keeping manifest. {url}", data=result
+            )
         unchanged()
         h.delete_files(repo, [control])
         require(control not in h.files(repo), "Manifest deletion failed", 7)
     return dict(result, files_deleted=True)
 
 
-def pull(a, h, loc, r):
+def pull(a, h, loc, r, persistent_root=None):
     m, sha = fetch(h, loc, r)
     require(m["state"] == "complete" or a.allow_incomplete, "Incomplete transfer", 7)
     root = checked(a.dest)
+    require(
+        persistent_root is None or root == persistent_root,
+        "Persistent destination changed",
+    )
     require(not root.exists() or root.is_dir(), "Destination must be a directory")
     parts = m["parts"]
     skip = set()
@@ -441,20 +564,20 @@ def pull(a, h, loc, r):
                 a.overwrite or not path.exists(), "Different destination file exists"
             )
             wanted.update(f["part_indices"])
-    base = checked(a.tmp_dir or root / STAGE)
+    base = checked(a.tmp_dir) if a.tmp_dir else checked(root / STAGE, root=root)
     require(
         not base.is_relative_to(root) or base == root / STAGE,
         "Staging must be separate from payloads",
     )
-    safe_name(loc["transfer_id"])
-    stage = checked(base / loc["transfer_id"] / sha[:12])
+    stage_id = "staging-" + digest(loc["transfer_id"].encode())[:16]
+    stage = checked(base / stage_id / sha[:12], root=base)
     require(
         not root.is_relative_to(stage)
         and (base == root / STAGE or not stage.is_relative_to(root)),
         "Staging overlaps destination",
     )
     stage.mkdir(parents=True, exist_ok=True)
-    paths = {i: checked(stage / f"{i:06d}") for i in wanted}
+    paths = {i: checked(stage / f"{i:06d}", root=base) for i in sorted(wanted)}
     require(
         all(
             not p.exists() or p.is_file() and p.stat().st_nlink == 1
@@ -485,11 +608,16 @@ def pull(a, h, loc, r):
         "Final verification failed",
         7,
     )
+    if os.name != "nt":
+        for name, f in records.items():
+            if name not in skip and not f["mode"] & 0o400:
+                output_path(root, name).chmod(f["mode"])
     if not a.keep_staging:
-        for path in paths.values():
+        for p in parts:
+            path = checked(stage / f"{p['index']:06d}", root=base)
             require(
-                checked(path) == path and path.is_relative_to(stage),
-                "Staging path changed",
+                not path.exists() or path.is_file() and path.stat().st_nlink == 1,
+                "Unsafe staging file",
             )
             path.unlink(missing_ok=True)
         for folder in [stage, stage.parent] + ([] if a.tmp_dir else [base]):
@@ -508,7 +636,7 @@ def pull(a, h, loc, r):
     return result
 
 
-def run(a, h, c, redactor):
+def run(a, h, c, redactor, local=None):
     if a.cmd == "doctor":
         import requests
 
@@ -533,7 +661,7 @@ def run(a, h, c, redactor):
             zstd=bool(zstd_backend()),
         )
     if a.cmd == "push":
-        return push(a, h, c, redactor)
+        return push(a, h, c, redactor, local)
     if a.cmd == "ls":
         repo = repo_name(a.repo or c.default_repo)
         tree = h.files(repo)
@@ -541,13 +669,26 @@ def run(a, h, c, redactor):
         for n in sorted(tree):
             match = re.fullmatch("relays/([a-z0-9][a-z0-9._-]{3,63})/manifest.json", n)
             if match:
-                items.append(
-                    summary(fetch(h, location(h.site, repo, match[1], True))[0], tree)
-                )
+                try:
+                    items.append(
+                        summary(
+                            fetch(h, location(h.site, repo, match[1], True))[0], tree
+                        )
+                    )
+                except RelayError as exc:
+                    if exc.exit_code not in (7, 8):
+                        raise
+                    items.append(
+                        dict(
+                            transfer_id=match[1],
+                            state="error",
+                            error=exc.error_class.value,
+                        )
+                    )
         return dict(transfers=items)
     loc, r = target(a, h, c)
     if a.cmd == "clean":
         return clean(a, h, loc, r)
     if a.cmd == "pull":
-        return pull(a, h, loc, r)
+        return pull(a, h, loc, r, local)
     return summary(fetch(h, loc, r)[0], h.files(loc["repo_id"]))

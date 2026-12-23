@@ -1,12 +1,11 @@
 """Small dataset-only adapter for modelscope-hub 0.7.3."""
 
-import re
 import tempfile
 import time
 from pathlib import Path
 
 from .config import SITES
-from .errors import RelayError, classify_error, http_status, require
+from .errors import RelayError, auth_rejected, classify_error, http_status, require
 from .guardrails import checked
 
 
@@ -30,18 +29,7 @@ def connect(config, timeout):
         try:
             user = api.whoami()
         except Exception as exc:
-            status = http_status(exc)
-            rejected = status == 401 or (
-                status == 400
-                and (
-                    type(exc).__name__ == "AuthenticationError"
-                    or re.search(
-                        r"(?i)token|unauthorized|凭证",
-                        str(exc) + str(getattr(exc, "response_body", "")),
-                    )
-                )
-            )
-            if not rejected:
+            if not auth_rejected(exc):
                 raise
             if config.endpoint == "auto" and site == "cn":
                 continue
@@ -76,15 +64,18 @@ class Hub:
             )
 
     def prepare(self, repo, visibility):
-        # 0.7.3 forwards exist_ok as extra and can still signal AlreadyExistsError.
+        # Never suppress conflicts. Only an exclusive creation can establish provenance.
+        created = True
         try:
             self.api.create_repo(
-                repo_id=repo, repo_type="dataset", visibility=visibility, exist_ok=True
+                repo_id=repo, repo_type="dataset", visibility=visibility, exist_ok=False
             )
         except Exception as exc:
             if type(exc).__name__ != "AlreadyExistsError" and http_status(exc) != 409:
                 raise
+            created = False
         self.verify_repo(repo, visibility)
+        return created
 
     def upload(self, repo, path, source, visibility):
         self.verify_repo(repo, visibility)
@@ -116,6 +107,7 @@ class Hub:
         return found
 
     def download(self, repo, name, folder, part=None):
+        folder = Path(folder).resolve()
         kwargs = (
             {}
             if part is None
@@ -127,14 +119,13 @@ class Hub:
                 repo_type="dataset",
                 file_path=name,
                 local_dir=folder,
+                cache_dir=folder / ".cache",
                 force=True,
                 **kwargs,
-            )
+            ),
+            root=folder,
         )
-        require(
-            p.is_relative_to(Path(folder).resolve()) and p.is_file(),
-            "Unexpected SDK download location",
-        )
+        require(p.is_file(), "Unexpected SDK download location")
         return p
 
     def read(self, repo, name):

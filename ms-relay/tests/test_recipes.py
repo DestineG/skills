@@ -39,7 +39,7 @@ def make(cli, kind):
         *(
             ["--prep-cmd", "python prepare.py", "--consume"]
             if kind == "preprocess-to-ms"
-            else ["--pull-dest", "/mnt/datasets/demo"]
+            else ["--pull-dest", "/mnt/datasets/demo", "--pull-needs", "A100"]
             if kind == "colab-to-remote"
             else []
         ),
@@ -54,7 +54,8 @@ def test_contract(cli, kind, monkeypatch):
     dag = kind == "colab-to-remote"
     nodes = doc if dag else {"task": doc}
     for node in nodes.values():
-        assert node["needs"] == dict(preferences=["CPU"], ram_gb=12, disk_gb=60)
+        expected = "A100" if dag and node is doc["pull_remote"] else "CPU"
+        assert node["needs"] == dict(preferences=[expected], ram_gb=12, disk_gb=60)
         assert (
             node["env"] == {}
             and node["input_cache"] == "off"
@@ -82,7 +83,8 @@ def test_contract(cli, kind, monkeypatch):
             if kind == "drive-to-ms"
             else "../work/payload" in doc["command"][-1]
         )
-    if ORCH.is_dir():
+    # ml-orchestrator-v2 itself requires Python 3.12 (PEP 695 type aliases).
+    if ORCH.is_dir() and sys.version_info >= (3, 12):
         monkeypatch.setattr(sys, "dont_write_bytecode", True)
         monkeypatch.syspath_prepend(str(ORCH))
         from ml_orch_v2 import workflow

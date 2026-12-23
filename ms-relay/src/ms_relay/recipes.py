@@ -12,14 +12,25 @@ from .transfer import write_json
 
 RECEIPT = "relay_receipt.json"
 ARCHIVER = """import sys,subprocess,tarfile
-subprocess.run(sys.argv[2:],check=True)
+subprocess.run([sys.executable,*sys.argv[3:]],check=True)
 with tarfile.open(sys.argv[1],'w') as archive:
     archive.add('../work/payload',arcname='.')
 """
-COLLECT = """import sys,subprocess,shutil
+COLLECT = """import os,sys,subprocess,shutil,stat
+from pathlib import Path
+payload = Path('../work/payload')
+payload.mkdir()
 for name in sys.argv[2:2+int(sys.argv[1])]:
-    shutil.copytree('../inputs/'+name,'../work/payload/'+name,symlinks=True)
-subprocess.run(sys.argv[2+int(sys.argv[1]):],check=True)
+    src = Path('../inputs') / name
+    if src.is_symlink():
+        raise ValueError('linked input')
+    shutil.copytree(src,payload/name,symlinks=True)
+for directory, dirs, files in os.walk(payload):
+    for path in [Path(directory), *(Path(directory)/n for n in dirs+files)]:
+        mode = path.lstat().st_mode
+        if stat.S_ISREG(mode) or stat.S_ISDIR(mode):
+            path.chmod(mode | 0o600 | (0o100 if stat.S_ISDIR(mode) or mode & 0o111 else 0))
+subprocess.run([sys.executable,*sys.argv[3+int(sys.argv[1]):]],check=True)
 """
 
 
@@ -55,11 +66,13 @@ def recipe(a, c, redactor):
             "Use preprocessing recipe",
             2,
         )
+        flattened = re.sub(r"""['"\\]""", "", a.prep_cmd)
         require(
-            token.casefold() not in a.prep_cmd.casefold()
+            not re.search(r"(?i)(?<!\w)" + re.escape(token) + r"(?!\w)", flattened)
             and not re.search(
-                r"(?i)token|secret|password|authorization|(?:^|\s)\.\./inputs(?:/)?(?:\s|$)",
-                a.prep_cmd,
+                r"(?i)(?<![a-z0-9])(?:token|secret|password|authorization)(?![a-z0-9])|\$\{?ML_INPUT_DIR\b"
+                r"|\.\./+inputs\b(?!/[a-z0-9_-])|\.\./+inputs/\S*/\.\.(?:/|\s|$)",
+                flattened,
             ),
             "Unsafe preprocessing command",
         )
@@ -74,19 +87,28 @@ def recipe(a, c, redactor):
         "--network",
         c.network,
     ]
-    script = ["python", "../code/" + code]
+    script = ["python3", "../code/" + code]
 
     def node(argv, outputs, push=False):
         steps = []
         if a.ensure_modelscope:
             steps.append(
-                "python -m pip install 'modelscope>=1.40.3' 'modelscope-hub>=0.7.3'"
+                "\"$PY\" -m pip install 'modelscope>=1.40.3' 'modelscope-hub>=0.7.3'"
             )
         if push and a.prep_cmd:
             steps.append("(" + a.prep_cmd + ")")
         if steps:
-            argv = ["sh", "-c", " && ".join(steps + ["exec " + shlex.join(argv)])]
-        prefs = (a.push_needs if push else a.pull_needs).split(",")
+            select = "PY=$(command -v python3 || command -v python)"
+            argv = [
+                "sh",
+                "-c",
+                " && ".join([select, *steps, 'exec "$PY" ' + shlex.join(argv[1:])]),
+            ]
+        prefs = (
+            a.push_needs
+            if push
+            else (a.pull_needs if a.pull_needs is not None else "CPU")
+        ).split(",")
         require(all(v.strip() for v in prefs), "Empty preferences", 2)
         return dict(
             command=argv,
@@ -121,7 +143,7 @@ def recipe(a, c, redactor):
         )
         argv = script + ["pull", target, "../work/payload", *common]
         result = node(
-            ["python", "-c", ARCHIVER, "../out/" + a.output_archive, *argv],
+            ["python3", "-c", ARCHIVER, "../out/" + a.output_archive, *argv],
             [a.output_archive],
         )
     else:
@@ -162,7 +184,7 @@ def recipe(a, c, redactor):
         if a.namespace:
             argv += ["--namespace", a.namespace]
         if len(roots) > 1 and not a.prep_cmd:
-            argv = ["python", "-c", COLLECT, str(len(roots)), *roots, *argv]
+            argv = ["python3", "-c", COLLECT, str(len(roots)), *roots, *argv]
         result = node(argv, [RECEIPT], True)
         if a.kind == "colab-to-remote":
             dest = a.pull_dest or ""
@@ -175,13 +197,20 @@ def recipe(a, c, redactor):
                 path.is_absolute()
                 and len(path.parts) > 1
                 and ".." not in path.parts
-                and not set(x.lower() for x in path.parts)
-                & {"work", "inputs", "code", "out", "resume", "tmp", "temp"},
+                and path.parts[1].lower() not in {"tmp", "temp"},
                 "Explicit persistent --pull-dest required",
             )
+            require(a.pull_needs, "Specify --pull-needs for the receiving host", 2)
             remote = node(
                 script
-                + ["pull", dest, "--from-receipt", "../inputs/" + RECEIPT, *common],
+                + [
+                    "pull",
+                    dest,
+                    "--require-persistent-dest",
+                    "--from-receipt",
+                    "../inputs/" + RECEIPT,
+                    *common,
+                ],
                 [],
             )
             remote.update(
