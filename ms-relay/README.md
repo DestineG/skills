@@ -1,0 +1,79 @@
+# ms-relay
+
+通过 ModelScope **dataset** 仓库在本地、Colab 和远程训练机间中转文件。支持双站点、逐卷检查点、并发拉取、逐文件 SHA-256 校验和离线生成 ml-orch-v2 任务。Python ≥3.11。
+
+## PowerShell 5.1 快速开始
+
+在包含 `ms-relay` 的目录运行。命令逐条执行，检查 `$LASTEXITCODE` 后再继续。先在受保护位置准备仅含 Token 的文本文件，数据目录和回执位置应与凭据分开。
+
+```powershell
+uv sync --project ms-relay --dev
+uv run --project ms-relay ms-relay doctor --json
+uv run --project ms-relay ms-relay push .\images --transfer-id demo1234 --dry-run --json
+uv run --project ms-relay ms-relay push .\images --transfer-id demo1234 --receipt-out .\relay_receipt.json --json
+uv run --project ms-relay ms-relay status --from-receipt .\relay_receipt.json --json
+uv run --project ms-relay ms-relay pull .\restored --from-receipt .\relay_receipt.json --workers 4 --json
+uv run --project ms-relay ms-relay clean --from-receipt .\relay_receipt.json --json
+```
+
+最后一条只列计划。检查站点、仓名、ID、路径和其他接收方需求后才加 `--yes`。默认临时私有仓为 `<username>/ms-relay-demo1234`。指定 `--repo alice/transfer` 则使用共享仓的 `relays/demo1234/`，后续以 `alice/transfer:demo1234` 寻址。共享仓可用 `ls --repo alice/transfer` 枚举。TARGET 与 `--from-receipt` 互斥。
+
+## 配置与网络
+
+凭据从高到低依次为 `--token-file`、`MODELSCOPE_API_TOKEN`、`~/.config/ms-relay/config.toml` 中的 `token_file` 或 `token`、`~/.config/ms-relay/token.txt`。配置中的相对凭据路径按配置目录解析。禁止把明文放在命令行、注释、数据树、提交记录或任务配置。可用 `--config` 指定 TOML 文件。
+
+```toml
+token_file = "token.txt"
+endpoint = "auto"
+network = "direct"
+default_repo = "alice/transfer"
+```
+
+- `--endpoint` 覆盖 `MS_RELAY_ENDPOINT` 和配置。auto 用只读 whoami 探测 cn，只有明确拒绝 Token 的 400/401 才试 ai。超时、5xx、429 不切站。回执和远端清单都必须匹配站点。多站同名任务建议固定 `--endpoint cn` 或 `--endpoint ai`。
+- `--network` 覆盖 `MS_RELAY_NETWORK` 和配置。默认 direct 屏蔽环境、WinINET 代理和 requests 会话继承。env 保留系统策略。隔离为进程级，建议每个命令单独进程。API 超时默认 60 秒。SDK 可能另有内部重试。
+- `doctor` 报告版本、凭据来源、脱敏预览、用户名和代理状态。用 `-v` 将诊断栈写到 stderr。
+
+## 传输与恢复
+
+自动 ID 为 UTC 时间加 8 位随机十六进制。手工 ID 用 4–64 位小写字母、数字、点、下划线或短横线，以字母或数字开头，并遵守 Windows 路径约束。默认只写私有仓，公开需显式 `--visibility public`。复用前复核可见性。禁用 SDK 上传器隐式建仓回调，缺少该回调时拒绝上传。单个 ID 同时只用一个写入者，清理时避免其他客户端改写仓库。
+
+- `push` 扫描并冻结文件身份和摘要。auto 对单文件、至多 20 个文件且嵌套不超过 3 层、低于 1 MiB 的文件至多 10 个的目录使用 raw。其他目录采用 PAX tar。仅传普通文件，空目录不保留。单个文件超过卷上限时分成数字切片，即使在 pack 中也用原始切片。业务文件与控制清单物理隔离。
+- `--part-size` 默认 2GiB，范围 1MiB 到 50GiB，按未压缩字节规划。仅 pack 可用 `--compress gzip` 或 `zstd`。zstd 依次探测 compression.zstd、zstandard、zstd 命令。临时目录一次保留一卷，预留头部、10% 和 64 MiB。每卷确认后发布清单，末卷直接进入 complete。
+- 相同源、ID、站点、可见性和分卷参数重新执行即可续传。`--no-resume` 拒绝复用清单。缺少未提交卷的源文件会中止。已提交卷在远端缺失或大小、已提供的 SHA 异常时停止，避免覆盖异常状态。
+- **不可逆**的 `--consume` 只用于已获授权的可写临时源。先用 `--consume --dry-run` 检查清单。每个文件所有卷上传并确认清单后再校验身份与内容，逐文件 unlink。失败前已消费的文件不会回滚。根目录、工作目录及祖先、家目录、Drive、只读沙箱、链接和重复身份均受保护。远端副本仍需独立备份。
+- `pull` 默认 4 线程，可选 1 到 16。仅重试瞬时错误及卷损坏，默认 3 次。按清单摘要隔离 staging，校验通过的已有文件可复用。自定义 `--tmp-dir` 应选独立目录。`--keep-staging` 保留分卷。先预检所有路径和归档，再在目标同盘核验并原子发布每个文件。不同内容需显式 `--overwrite`。操作整体不提供事务回滚。确保有分卷和解包两份空间。
+- 默认拒绝未完成清单。`--allow-incomplete` 仅恢复完整文件且不得联用清理。多机分发保留默认远端副本。仅在最后一台接收机验证成功且已授权时使用 `pull --clean --yes`。
+- `clean` 默认预演，`--dry-run` 高于 `--yes`。仅精确匹配的自建临时仓且没有外来文件才可删整仓。共享仓、`--files-only` 和残骸清理均逐文件删除。无清单残骸需 `--force-no-manifest --endpoint cn|ai --yes`，仅处理白名单数字卷。每批至多 100 个精确路径，清空 data 后最后删清单。删仓遇 403 或 10020301011 时自动降级并报告 `manual_delete_url`，`--strict-delete` 直接失败。文件清空后 Git LFS 历史可能继续占用配额。
+
+## 独立脚本和 ml-orch-v2
+
+单独复制 `standalone/ms_relay_standalone.py` 到目标机，安装 `modelscope>=1.40.3` 与 `modelscope-hub>=0.7.3`。可用 `python ms_relay_standalone.py --help`。脚本与包共用解析器。以下只生成 JSON，不提交任务。
+
+```powershell
+uv run --project ms-relay ms-relay recipe drive-to-ms --input-root store://data/images --token-uri store://private/auth.txt --transfer-id demo1234 --out push.json
+uv run --project ms-relay ms-relay recipe preprocess-to-ms --input-root store://data/images --token-uri store://private/auth.txt --prep-cmd 'mkdir -p payload && cp -r ../inputs/images payload/' --out prep.json
+uv run --project ms-relay ms-relay recipe ms-to-drive --token-uri store://private/auth.txt --namespace alice --transfer-id demo1234 --out pull.json
+uv run --project ms-relay ms-relay recipe colab-to-remote --input-root store://data/images --token-uri store://private/auth.txt --pull-dest /mnt/datasets/demo1234 --out workflow.json
+```
+
+将脚本预放到 `store://data/code/ms_relay_standalone.py` 或指定 `--code-uri`。存储路径需在 Grant 范围内且对目标可达。凭据用只读 inputs 单独挂载，关闭 input_cache。单根只传数据子树，多根会复制选定子树到 work/payload，需要额外磁盘。可信的预处理命令应在 work/payload 生成数据，严禁复制整个 inputs。可用 `--ensure-modelscope` 安装依赖。推送声明并写入 `../out/relay_receipt.json`。ms-to-drive 输出单个未压缩 tar，默认 `../out/payload.tar`。DAG 通过上游回执寻址，远端必须提供持久绝对路径。提交前按设备、预算和授权范围核对资源偏好、存储、可用空间及超时。
+
+## 自动化与开发
+
+`--json` 的 stdout 只有一行，诊断走 stderr。成功含 `ok, cmd, data, duration_s`。失败含 `ok, cmd, error`，其中 error 包含 class、message、retryable。
+
+| 退出码 | 类别 | 处理 |
+|---|---|---|
+| 0 | OK | 查看 dry_run、degraded 和实际结果 |
+| 1 / 2 | UNKNOWN / USAGE | 查诊断或修正参数 |
+| 3 / 4 | AUTH / UNAVAILABLE | 检查权限或配额 |
+| 5 / 6 | NOT_FOUND / TRANSIENT | 检查对象或稍后重试 |
+| 7 / 8 | INTEGRITY / GUARDRAIL | 停止写删并核实数据与范围 |
+| 9 / 10 | BUDGET / WAIT_TIMEOUT | 保留 |
+
+4、6、10 的 retryable 为真。修改核心后重建脚本，再运行离线测试。测试通过严格模拟 SDK 服务避免云端读写。存在本机 ml-orchestrator-v2 源码时额外验证实际解析器。
+
+```powershell
+uv run --project ms-relay python ms-relay/scripts/build_standalone.py
+uv run --project ms-relay pytest ms-relay/tests -v
+```

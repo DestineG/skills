@@ -1,0 +1,249 @@
+"""Single parser for both installations."""
+
+import argparse
+import json
+import logging
+import os
+import sys
+import time
+import traceback
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+
+from .config import Config, new_id, parse_size, validate_transfer_id
+from .errors import (
+    RelayError,
+    SecretRedactor,
+    classify_error,
+    make_error_payload,
+    make_success_payload,
+    require,
+)
+from .hub import connect
+from .network import network_isolation
+from .recipes import recipe
+from .transfer import run
+
+COMMANDS = ("doctor", "push", "pull", "status", "ls", "clean", "recipe")
+
+
+class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
+    def error(self, message):
+        raise RelayError(2, "Invalid arguments. See --help")
+
+
+def parser():
+    common = Parser(add_help=False, argument_default=argparse.SUPPRESS)
+    common.add_argument("--json", action="store_true")
+    common.add_argument("-v", "--verbose", action="store_true")
+    for name in ("token-file", "config"):
+        common.add_argument("--" + name)
+    common.add_argument("--endpoint", choices=["auto", "cn", "ai"])
+    common.add_argument("--network", choices=["direct", "env"])
+    common.add_argument("--timeout", type=float)
+    top = Parser(
+        prog="ms-relay",
+        description="Verified ModelScope dataset relay",
+        parents=[common],
+    )
+    sub = top.add_subparsers(dest="cmd", required=True)
+    for cmd in COMMANDS:
+        descriptions = {
+            "doctor": "Check credentials, endpoint and proxy isolation (read only)",
+            "push": "Upload a file or directory with resumable checkpoints",
+            "pull": "Verify and restore a relay to DEST",
+            "status": "Compare a manifest with the repository file tree",
+            "ls": "List relay manifests in a shared dataset",
+            "clean": "Preview exact deletions (requires --yes to execute)",
+            "recipe": "Generate an ml-orch-v2 task or workflow offline",
+        }
+        p = sub.add_parser(
+            cmd, parents=[common], help=descriptions[cmd], description=descriptions[cmd]
+        )
+        add = p.add_argument
+        if cmd in ("push", "recipe", "ls"):
+            group = p.add_mutually_exclusive_group()
+            group.add_argument("--repo")
+            if cmd != "ls":
+                group.add_argument("--namespace")
+        if cmd not in ("ls", "doctor"):
+            add("--transfer-id", type=validate_transfer_id)
+        if cmd in ("push", "recipe"):
+            add("--mode", choices=["auto", "raw", "pack"], default="auto")
+            add("--compress", choices=["none", "gzip", "zstd"], default="none")
+            add("--part-size", default="2GiB")
+            add(
+                "--consume",
+                action="store_true",
+                help="Delete source files only after verified remote commits",
+            )
+        if cmd in ("push", "pull"):
+            add("--tmp-dir")
+            add("--retries", type=int, default=3, choices=range(11))
+        if cmd in ("push", "clean"):
+            add("--dry-run", action="store_true")
+        if cmd in ("pull", "status", "clean"):
+            add("target", nargs="?", help="owner/ms-relay-ID or owner/repo:ID")
+            add("--from-receipt")
+        if cmd in ("pull", "clean"):
+            for flag in ("yes", "files-only", "strict-delete"):
+                add("--" + flag, action="store_true")
+        if cmd == "push":
+            add("src")
+            add("--visibility", choices=["private", "public"], default="private")
+            add("--resume", action=argparse.BooleanOptionalAction, default=True)
+            add("--receipt-out")
+            add("--note")
+        elif cmd == "pull":
+            add("dest")
+            add("--workers", type=int, choices=range(1, 17), default=4)
+            for flag in ("overwrite", "keep-staging", "allow-incomplete", "clean"):
+                add("--" + flag, action="store_true")
+        elif cmd == "clean":
+            add(
+                "--force-no-manifest",
+                action="store_true",
+                help="Only numeric orphan parts, requires explicit site and --yes",
+            )
+        elif cmd == "recipe":
+            add(
+                "kind",
+                choices=[
+                    "drive-to-ms",
+                    "preprocess-to-ms",
+                    "ms-to-drive",
+                    "colab-to-remote",
+                ],
+            )
+            add("--token-uri", required=True)
+            add("--code-uri", default="store://data/code/ms_relay_standalone.py")
+            add("--input-root", action="append", default=[])
+            for name in ("prep-cmd", "pull-dest", "out"):
+                add("--" + name)
+            add("--output-archive", default="payload.tar")
+            for k in ("push", "pull"):
+                add("--" + k + "-needs", default="CPU")
+            for k, v in (("duration-s", 3600), ("disk-gb", 60), ("ram-gb", 12)):
+                add("--" + k, type=int, default=v)
+            add("--ensure-modelscope", action="store_true")
+    return top
+
+
+def arguments(argv):
+    ns = argparse.Namespace(
+        token_file=None,
+        config=None,
+        endpoint=None,
+        network=None,
+        timeout=60,
+        verbose=False,
+        json=False,
+    )
+    a = parser().parse_args(argv, namespace=ns)
+    require(0 < a.timeout < float("inf"), "Invalid timeout", 2)
+    if getattr(a, "from_receipt", None):
+        require(not a.target, "TARGET conflicts with receipt", 2)
+    if a.cmd == "clean" and a.force_no_manifest:
+        require(
+            a.endpoint in ("cn", "ai") and a.yes, "Explicit endpoint and --yes required"
+        )
+    if a.cmd == "pull" and a.clean:
+        require(
+            a.yes and not a.allow_incomplete, "Clean requires --yes and complete pull"
+        )
+    if a.cmd in ("push", "recipe"):
+        require(a.mode != "raw" or a.compress == "none", "Cannot compress raw mode", 2)
+        parse_size(a.part_size)
+    if a.cmd == "push":
+        a.part_size = parse_size(a.part_size)
+        a.transfer_id = a.transfer_id or new_id()
+    return a
+
+
+@contextmanager
+def redact_logs(redactor):
+    # Existing handlers can retain the original stderr across invocations.
+    original = logging.getLogRecordFactory()
+
+    def factory(*args, **kwargs):
+        record = original(*args, **kwargs)
+        record.msg = redactor.scrub(record.getMessage())
+        record.args = ()
+        if record.exc_info:
+            record.exc_text = redactor.scrub(
+                logging.Formatter().formatException(record.exc_info)
+            )
+        return record
+
+    logging.setLogRecordFactory(factory)
+    try:
+        yield
+    finally:
+        logging.setLogRecordFactory(original)
+
+
+class Diagnostics:
+    def __init__(self, stream, redactor):
+        self.stream, self.redactor = stream, redactor
+
+    def write(self, text):
+        return self.stream.write(self.redactor.scrub(text))
+
+    def flush(self):
+        self.stream.flush()
+
+    def __getattr__(self, key):
+        return getattr(self.stream, key)
+
+
+def main(argv=None, render=None):
+    argv = sys.argv[1:] if argv is None else argv
+    start = time.monotonic()
+    cmd = next((v for v in argv if v in COMMANDS), "")
+    machine = "--json" in argv
+    redactor = SecretRedactor(os.getenv("MODELSCOPE_API_TOKEN", ""))
+    code = 0
+    try:
+        a = arguments(argv)
+        cmd = a.cmd
+        c = Config.load(a)
+        redactor = SecretRedactor(c.token)
+        diag = Diagnostics(sys.stderr, redactor)
+        with redirect_stdout(diag), redirect_stderr(diag), redact_logs(redactor):
+            if cmd == "recipe":
+                data = recipe(a, c, redactor)
+            else:
+                with network_isolation(c.network):
+                    data = run(a, connect(c, a.timeout), c, redactor)
+        payload = make_success_payload(cmd, data, time.monotonic() - start)
+    except Exception as exc:
+        error = classify_error(exc)
+        if "--verbose" in argv or "-v" in argv:
+            print(
+                redactor.scrub("".join(traceback.format_tb(exc.__traceback__))),
+                file=sys.stderr,
+            )
+        payload = make_error_payload(cmd, error)
+        code = error.exit_code
+
+    def safe(obj):
+        if isinstance(obj, str):
+            return redactor.scrub(obj)
+        if isinstance(obj, list):
+            return [safe(v) for v in obj]
+        if isinstance(obj, dict):
+            return {redactor.scrub(k): safe(v) for k, v in obj.items()}
+        return obj
+
+    clean = safe(payload)
+    if machine:
+        print(json.dumps(clean, separators=(",", ":")))
+    elif code:
+        print(clean["error"]["class"], clean["error"]["message"], file=sys.stderr)
+    elif render and cmd != "recipe":
+        render(clean["data"])
+    else:
+        print(json.dumps(clean["data"], indent=2))
+    return int(code)
