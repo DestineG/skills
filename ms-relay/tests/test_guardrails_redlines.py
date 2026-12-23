@@ -6,6 +6,7 @@ from urllib.parse import quote
 
 import pytest
 from conftest import HTTP, REPO, TOKEN
+from modelscope_hub.errors import APIError
 from ms_relay.errors import RelayError
 from ms_relay.guardrails import protect, safe_tree
 from ms_relay.manifest import digest
@@ -66,9 +67,11 @@ def test_foreign(cli, store, pushed, foreign):
         assert "manifest.json" in store.data
 
 
-@pytest.mark.parametrize("err", [HTTP(403), HTTP(400, "code=10020301011")])
-def test_degrade(cli, store, pushed, err):
-    store.api.delete_repo.side_effect = err
+@pytest.mark.parametrize("status", [400, 403])
+def test_degrade(cli, store, pushed, status):
+    store.api.delete_repo.side_effect = APIError(
+        "Delete denied", status_code=status, response_body={"Code": 10020301011}
+    )
     cli("clean", REPO, "--yes", "--strict-delete", rc=3)
     assert len(store.data) == 3
     result = cli("clean", REPO, "--yes")

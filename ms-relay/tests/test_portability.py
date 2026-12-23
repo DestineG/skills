@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 import pytest
 from conftest import HTTP, REPO, TOKEN
+from modelscope_hub.errors import APIError, PermissionDeniedError
 from ms_relay.errors import RelayError, SecretRedactor, classify_error, forbidden
 from ms_relay.guardrails import atomic_output, checked
 from ms_relay.hub import Hub
@@ -269,20 +270,39 @@ def test_quota_requires_structured_code(field):
 
 
 @pytest.mark.parametrize(
-    "msg,reject",
+    "msg,body,reject",
     [
-        ("invalid pageToken", False),
-        ("token count", False),
-        ("InvalidAuthentication", True),
-        ("10010103009", True),
+        ("invalid pageToken", None, False),
+        ("token count", None, False),
+        ("InvalidAuthentication", None, False),
+        ("10010103009", None, False),
+        ("", {"code": "InvalidAuthentication"}, True),
+        ("", {"Code": 10010103009}, True),
     ],
 )
-def test_auth_exact(cli, store, msg, reject):
-    store.api.whoami.side_effect = [HTTP(400, msg), SimpleNamespace(username="bob")]
+def test_auth_exact(cli, store, msg, body, reject):
+    err = APIError(msg, status_code=400, response_body=body)
+    store.api.whoami.side_effect = [err, SimpleNamespace(username="bob")]
     result = cli("doctor", rc=0 if reject else 4)
     assert store.api.whoami.call_count == 1 + reject
     if reject:
         assert result["site"] == "ai"
+
+
+@pytest.mark.parametrize("code", ["10010103009", "InvalidAuthentication"])
+def test_auth_code_in_url(cli, store, code):
+    url = f"https://modelscope.cn/datasets/alice/ms-relay-{code}"
+    store.api.whoami.side_effect = APIError("Bad request", status_code=400, url=url)
+    cli("doctor", rc=4)
+    store.api.whoami.assert_called_once()
+
+
+@pytest.mark.parametrize("status,rc", [(404, 5), (503, 6)])
+def test_status_overrides_permission_code(status, rc):
+    err = PermissionDeniedError(
+        "Request failed", status_code=status, response_body={"Code": 10020301011}
+    )
+    assert not forbidden(err) and classify_error(err).exit_code == rc
 
 
 @pytest.mark.parametrize(

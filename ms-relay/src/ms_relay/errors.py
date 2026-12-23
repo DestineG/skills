@@ -84,18 +84,16 @@ def http_status(exc, *, structured_only=False):
     return int(m[1]) if m else None
 
 
-def details(exc):
-    return " ".join(
-        str(v)
-        for v in (
-            exc,
-            getattr(exc, "response_body", ""),
-            getattr(exc, "error_code", ""),
-            getattr(exc, "code", ""),
-        )
-    )
+def structured_codes(exc):
+    # SDK exception text includes the request URL, which can contain any code.
+    body = getattr(exc, "response_body", None)
+    codes = [getattr(exc, "error_code", None), getattr(exc, "code", None)]
+    if isinstance(body, dict):
+        codes.extend(body.get(k) for k in ("code", "Code", "error_code"))
+    return {str(code) for code in codes if code is not None}
 
 
+AUTH_CODES = {"10010103009", "InvalidAuthentication"}
 QUOTA_CODES = {
     "E3027",
     "QuotaLimitExceed",
@@ -109,12 +107,8 @@ QUOTA_CODES = {
 
 
 def quota_error(exc):
-    body = getattr(exc, "response_body", None)
-    codes = [getattr(exc, "error_code", None), getattr(exc, "code", None)]
-    if isinstance(body, dict):
-        codes.extend(body.get(k) for k in ("code", "Code", "error_code"))
-    return "QuotaExceeded" in type(exc).__name__ or any(
-        isinstance(code, str) and code in QUOTA_CODES for code in codes
+    return "QuotaExceeded" in type(exc).__name__ or bool(
+        QUOTA_CODES & structured_codes(exc)
     )
 
 
@@ -125,15 +119,20 @@ def auth_rejected(exc):
         and not quota_error(exc)
         and (
             type(exc).__name__ in ("AuthenticationError", "InvalidAuthentication")
-            or re.search(r"\b(?:10010103009|InvalidAuthentication)\b", details(exc))
+            or bool(AUTH_CODES & structured_codes(exc))
             or str(exc).strip().casefold() == "token rejected"
         )
     )
 
 
 def forbidden(exc):
+    status = http_status(exc)
+    if status == 404 or (status is not None and status >= 500):
+        return False
     return not quota_error(exc) and (
-        http_status(exc) == 403 or bool(re.search(r"\b10020301011\b", details(exc)))
+        status == 403
+        or type(exc).__name__ == "PermissionDeniedError"
+        or (status in (None, 400) and "10020301011" in structured_codes(exc))
     )
 
 
@@ -146,7 +145,7 @@ def classify_error(exc):
         code = 7
     elif quota_error(exc):
         code = 4
-    elif forbidden(exc) or auth_rejected(exc) or kind == "PermissionDeniedError":
+    elif forbidden(exc) or auth_rejected(exc):
         code = 3
     elif s == 404 or kind == "NotExistError":
         code = 5

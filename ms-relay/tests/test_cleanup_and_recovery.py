@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 from conftest import HTTP, REPO
+from modelscope_hub.errors import NotExistError, ServerError
 from ms_relay.guardrails import Source
 from ms_relay.manifest import digest
 from ms_relay.standalone_entry import main
@@ -135,12 +136,33 @@ def test_quota_repo_degrades(cli, src, store, status, code):
     assert result["degraded"] and result["files_deleted"] and not store.data
 
 
-@pytest.mark.parametrize("status,rc,calls", [(404, 5, 1), (503, 6, 3)])
-def test_quota_repo_retry(cli, src, store, status, rc, calls):
-    store.api.upload_file.side_effect = HTTP(status, QUOTA_URL)
-    cli("push", src, "--transfer-id", "quota", "--retries", 2, rc=rc)
+@pytest.mark.parametrize("tid", ["quota", "quota-10020301011"])
+@pytest.mark.parametrize(
+    "kind,status,rc,calls", [(NotExistError, 404, 5, 1), (ServerError, 503, 6, 3)]
+)
+def test_quota_repo_retry(cli, src, store, tid, kind, status, rc, calls):
+    repo = f"alice/ms-relay-{tid}"
+    store.api.upload_file.side_effect = kind(
+        "Upload failed", status_code=status, url=f"https://modelscope.cn/datasets/{repo}"
+    )
+    cli("push", src, "--transfer-id", tid, "--retries", 2, rc=rc)
     assert store.api.upload_file.call_count == calls
-    assert store.api.upload_file.call_args.kwargs["repo_id"] == QUOTA_REPO
+    assert store.api.upload_file.call_args.kwargs["repo_id"] == repo
+
+
+@pytest.mark.parametrize(
+    "kind,status,rc", [(NotExistError, 404, 5), (ServerError, 503, 6)]
+)
+def test_code_in_repo_never_degrades(cli, src, store, kind, status, rc):
+    cli("push", src, "--transfer-id", "quota-10020301011")
+    before = store.data.copy()
+    store.api.delete_repo.side_effect = kind(
+        "Delete failed", status_code=status, url=QUOTA_URL + "-10020301011"
+    )
+    cli("clean", QUOTA_REPO + "-10020301011", "--yes", rc=rc)
+    store.api.delete_repo.assert_called_once()
+    store.api.delete_files.assert_not_called()
+    assert store.data == before
 
 
 def test_auto_id_and_partial_receipt(cli, store, src, tmp_path, capsys, monkeypatch):
