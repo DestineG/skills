@@ -53,15 +53,23 @@ class SecretRedactor:
     )
 
     def __init__(self, token=""):
-        self.secrets = sorted(
-            {token, quote(token), quote(token, safe=""), quote_plus(token)} - {""},
-            key=len,
-            reverse=True,
+        tokens = (token,) if isinstance(token, str) else token
+        forms = set()
+        for value in tokens:
+            if value:
+                forms.update(
+                    (value, quote(value), quote(value, safe=""), quote_plus(value))
+                )
+        self.secrets = sorted(forms, key=len, reverse=True)
+        self._known = (
+            re.compile("|".join(map(re.escape, self.secrets)), re.IGNORECASE)
+            if self.secrets
+            else None
         )
 
     def scrub(self, text):
-        for item in self.secrets:
-            text = re.sub(re.escape(item), "[REDACTED]", text, flags=re.IGNORECASE)
+        if self._known:
+            text = self._known.sub("[REDACTED]", text)
         return self.pattern.sub("[REDACTED]", text)
 
     def check(self, obj):
@@ -197,16 +205,20 @@ def make_success_payload(cmd, data, duration_s):
     return {"ok": True, "cmd": cmd, "data": data, "duration_s": round(duration_s, 3)}
 
 
+def error_details(error):
+    return {
+        "class": error.error_class.value,
+        "message": str(error),
+        "retryable": error.retryable,
+    }
+
+
 def make_error_payload(cmd, error):
     return dict(
         ok=False,
         cmd=cmd,
         **({"data": error.data} if error.data is not None else {}),
-        error={
-            "class": error.error_class.value,
-            "message": str(error),
-            "retryable": error.retryable,
-        },
+        error=error_details(error),
     )
 
 
@@ -258,93 +270,193 @@ def new_id():
     return datetime.now(UTC).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(4)
 
 
+@dataclass(frozen=True)
+class SiteProfile:
+    token: str = field(repr=False)
+    source: str
+    default_repo: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class ResolvedSite:
+    site: str
+    token: str = field(repr=False)
+    network: str
+    default_repo: str | None = field(default=None, repr=False)
+    source: str = ""
+
+
+def _settings(raw):
+    try:
+        settings = tomllib.loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        raise RelayError(2, "Cannot parse TOML configuration") from None
+    require(
+        settings.keys() <= {"endpoint", "network", "sites"},
+        "Unknown configuration key. Put credentials and default_repo under [sites.cn] or [sites.ai]",
+        2,
+    )
+    require(
+        settings.get("endpoint", "auto") in ("auto", "cn", "ai")
+        and settings.get("network", "direct") in ("direct", "env"),
+        "Invalid configured endpoint or network",
+        2,
+    )
+    sites = settings.get("sites", {})
+    require(
+        isinstance(sites, dict) and sites.keys() <= SITES.keys(),
+        "Expected [sites.cn] or [sites.ai]",
+        2,
+    )
+    for profile in sites.values():
+        require(
+            isinstance(profile, dict)
+            and profile.keys() <= {"token_file", "token", "default_repo"}
+            and all(isinstance(value, str) for value in profile.values()),
+            "Site settings must be strings named token_file, token or default_repo",
+            2,
+        )
+    return settings
+
+
 @dataclass
 class Config:
     endpoint: str
     network: str
-    default_repo: str | None
-    token: str = field(default="", repr=False)
-    source: str = ""
-    credential_paths: list = field(default_factory=list, repr=False)
-    token_hashes: set = field(default_factory=set, repr=False)
+    sites: dict[str, SiteProfile] = field(default_factory=dict, repr=False)
+    credential_paths: set[Path] = field(default_factory=set, repr=False)
+    token_hashes: set[str] = field(default_factory=set, repr=False)
+    secret_values: set[str] = field(default_factory=set, repr=False)
+
+    def resolve(self, site):
+        require(site in SITES, "Choose --endpoint cn or --endpoint ai", 2)
+        profile = self.sites.get(site)
+        require(
+            profile and profile.token and not re.search(r"\s", profile.token),
+            f"Missing or invalid {site} credential. Set MODELSCOPE_API_TOKEN_{site.upper()} or --token-file-{site}",
+            3,
+        )
+        return ResolvedSite(
+            site, profile.token, self.network, profile.default_repo, profile.source
+        )
 
     @classmethod
     def load(cls, a):
         home = Path.home() / ".config" / "ms-relay"
-        path = Path(a.config).expanduser() if a.config else home / "config.toml"
+        default_config = home / "config.toml"
         try:
-            settings = (
-                tomllib.loads(path.read_text("utf-8-sig"))
-                if a.config or path.exists()
-                else {}
-            )
-        except (ValueError, OSError):
+            path = Path(a.config).expanduser() if a.config else default_config
+            raw = path.read_bytes() if a.config or path.exists() else b""
+        except (ValueError, OSError, RuntimeError):
             raise RelayError(2, "Cannot load configuration") from None
-        require(
-            all(isinstance(v, str) for v in settings.values()),
-            "Expected string configuration values",
-            2,
-        )
-        if a.cmd == "ls":
-            require(
-                a.repo or settings.get("default_repo"),
-                "Specify --repo or default_repo",
-                2,
-            )
-        site = (
+        settings = _settings(raw)
+        endpoint = (
             a.endpoint
             or os.getenv("MS_RELAY_ENDPOINT")
             or settings.get("endpoint", "auto")
         )
-        net = (
+        network = (
             a.network
             or os.getenv("MS_RELAY_NETWORK")
             or settings.get("network", "direct")
         )
         require(
-            site in ("auto", "cn", "ai") and net in ("direct", "env"),
+            endpoint in ("auto", "cn", "ai") and network in ("direct", "env"),
             "Invalid site or network",
             2,
         )
-        c = cls(site, net, settings.get("default_repo"))
-        c.credential_paths = [path, home / "token.txt"]
-        env = os.getenv("MODELSCOPE_API_TOKEN")
-        if settings.get("token_file"):
-            configured = Path(settings["token_file"]).expanduser()
-            c.credential_paths.append(
-                configured if configured.is_absolute() else path.parent / configured
+        legacy = os.getenv("MODELSCOPE_API_TOKEN") or None
+        if a.endpoint not in SITES:
+            require(
+                a.token_file is None,
+                "--token-file requires explicit --endpoint cn or --endpoint ai. Use --token-file-cn or --token-file-ai",
+                2,
             )
-        if a.cmd == "recipe":
-            c.token = env or settings.get("token", "")
-            return c
-        if a.token_file:
-            choice, source = a.token_file, "--token-file"
-        elif env:
-            choice, source = None, "MODELSCOPE_API_TOKEN"
-        elif settings.get("token_file"):
-            choice, source = settings["token_file"], "config.token_file"
-        elif settings.get("token"):
-            choice, source = None, "config.token"
-        else:
-            choice, source = home / "token.txt", "token.txt"
-        if choice is not None:
-            p = Path(choice).expanduser()
-            if source == "config.token_file" and not p.is_absolute():
-                p = path.parent / p
-            c.credential_paths.append(p)
+            require(
+                not legacy,
+                "MODELSCOPE_API_TOKEN requires explicit --endpoint cn or --endpoint ai. Use MODELSCOPE_API_TOKEN_CN or MODELSCOPE_API_TOKEN_AI",
+                3,
+            )
+
+        c = cls(endpoint, network)
+        c.credential_paths.update((path, default_config))
+        if raw:
+            c.token_hashes.add(hashlib.sha256(raw).hexdigest())
+
+        def protect_value(value):
+            value = value.strip()
+            if value:
+                c.secret_values.add(value)
+                c.token_hashes.add(hashlib.sha256(value.encode()).hexdigest())
+            return value
+
+        def protect_file(value, *, base=None, optional=False, config=False):
+            if value is None:
+                return None
             try:
-                raw = p.read_bytes()
-                c.token_hashes.add(hashlib.sha256(raw).hexdigest())
-                c.token = raw.decode("utf-8-sig").strip()
-            except (OSError, UnicodeError):
-                raise RelayError(3, "Cannot read token file") from None
-        else:
-            c.token = (env or settings["token"]).strip()
+                p = Path(value).expanduser()
+            except RuntimeError:
+                raise RelayError(2, "Cannot expand token file path") from None
+            if base is not None:
+                p = base / p
+            c.credential_paths.add(p)
+            try:
+                data = p.read_bytes()
+                if data:
+                    c.token_hashes.add(hashlib.sha256(data).hexdigest())
+                if not config:
+                    return data.decode("utf-8-sig")
+            except FileNotFoundError:
+                # An explicitly selected, missing file must not fall through.
+                return None if optional else ""
+            except (OSError, ValueError):
+                require(a.cmd != "push", "Cannot inspect credential file", 3)
+                return ""
+
+        if path != default_config:
+            protect_file(default_config, config=True)
+        # Legacy token.txt is protected as sensitive data but never authenticates.
+        protect_value(protect_file(home / "token.txt"))
+        discovered = {site: set() for site in SITES}
+        for site in SITES:
+            profile = settings.get("sites", {}).get(site, {})
+            env = f"MODELSCOPE_API_TOKEN_{site.upper()}"
+            default = home / f"token_{site}.txt"
+            # Evaluate every candidate before choosing one. A shadowed token
+            # still needs redaction and protection from accidental upload.
+            candidates = [
+                (
+                    f"--token-file-{site}",
+                    protect_file(getattr(a, f"token_file_{site}", None)),
+                ),
+                (
+                    "--token-file",
+                    protect_file(a.token_file) if site == a.endpoint else None,
+                ),
+                (env, os.getenv(env) or None),
+                ("MODELSCOPE_API_TOKEN", legacy if site == a.endpoint else None),
+                (
+                    f"sites.{site}.token_file",
+                    protect_file(profile.get("token_file"), base=path.parent),
+                ),
+                (f"sites.{site}.token", profile.get("token")),
+                (default.name, protect_file(default, optional=True)),
+            ]
+            for source, value in candidates:
+                if value is None:
+                    continue
+                token = protect_value(value)
+                if token:
+                    discovered[site].add(token)
+                if site not in c.sites:
+                    c.sites[site] = SiteProfile(
+                        token, source, profile.get("default_repo")
+                    )
+
         require(
-            c.token and not re.search(r"\s", c.token), "Missing or invalid token", 3
+            discovered["cn"].isdisjoint(discovered["ai"]),
+            "Use different credentials for cn and ai",
         )
-        c.token_hashes.add(hashlib.sha256(c.token.encode()).hexdigest())
-        c.source = source
         return c
 
 
@@ -353,28 +465,26 @@ class Config:
 import urllib.request
 from contextlib import contextmanager
 
+_SDK_TOKENS = {
+    "MODELSCOPE_API_TOKEN",
+    "MODELSCOPE_API_TOKEN_CN",
+    "MODELSCOPE_API_TOKEN_AI",
+}
+
 
 @contextmanager
 def network_isolation(mode):
-    if mode == "env":
-        yield
-        return
-    import requests
+    """Hide all credentials from the SDK, even when honoring system proxies."""
 
-    original_init = requests.sessions.Session.__init__
+    def isolated_keys():
+        return [
+            key
+            for key in os.environ
+            if key in _SDK_TOKENS
+            or (mode == "direct" and key.lower().endswith("_proxy"))
+        ]
 
-    def direct(session, *args, **kwargs):
-        original_init(session, *args, **kwargs)
-        session.trust_env = False
-        session.proxies = {}
-
-    def no_proxies(*args, **kwargs):
-        return {}
-
-    def proxy_keys():
-        return [key for key in os.environ if key.lower().endswith("_proxy")]
-
-    saved_env = {key: os.environ[key] for key in proxy_keys()}
+    saved_env = {key: os.environ[key] for key in isolated_keys()}
     saved_attrs = []
 
     def replace(obj, name, value):
@@ -384,17 +494,30 @@ def network_isolation(mode):
     try:
         for key in saved_env:
             del os.environ[key]
-        os.environ.update(NO_PROXY="*", no_proxy="*")
-        replace(urllib.request, "getproxies", no_proxies)
-        replace(requests.utils, "getproxies", no_proxies)
-        replace(requests.sessions.Session, "__init__", direct)
-        for mod in (requests.utils, requests.sessions):
-            replace(mod, "get_environ_proxies", no_proxies)
+        if mode == "direct":
+            import requests
+
+            original_init = requests.sessions.Session.__init__
+
+            def direct(session, *args, **kwargs):
+                original_init(session, *args, **kwargs)
+                session.trust_env = False
+                session.proxies = {}
+
+            def no_proxies(*args, **kwargs):
+                return {}
+
+            os.environ.update(NO_PROXY="*", no_proxy="*")
+            replace(urllib.request, "getproxies", no_proxies)
+            replace(requests.utils, "getproxies", no_proxies)
+            replace(requests.sessions.Session, "__init__", direct)
+            for mod in (requests.utils, requests.sessions):
+                replace(mod, "get_environ_proxies", no_proxies)
         yield
     finally:
         for obj, name, value in reversed(saved_attrs):
             setattr(obj, name, value)
-        for key in proxy_keys():
+        for key in isolated_keys():
             del os.environ[key]
         os.environ.update(saved_env)
 
@@ -573,11 +696,14 @@ class Source:
         self.path.unlink()
 
 
-def freeze(path, limit, size):
+def freeze(path, limit, size, secrets=()):
     """Bind every raw volume to the exact bytes read during the initial scan."""
     require(size <= limit * 1000000, "Too many slices")
     total = hashlib.sha256()
     slices = {}
+    # Carry a suffix between reads, including reads in different raw slices.
+    overlap = max(map(len, secrets), default=1) - 1
+    suffix = b""
     with path.open("rb") as stream:
         for offset in range(0, max(1, size), limit):
             remaining = min(size - offset, limit)
@@ -585,6 +711,14 @@ def freeze(path, limit, size):
             while remaining:
                 block = stream.read(min(remaining, MIB))
                 require(block, "Source shortened during scan", 7)
+                if secrets:
+                    window = suffix + block.lower()
+                    require(
+                        not any(value in window for value in secrets),
+                        "Credential embedded in source",
+                    )
+                    if overlap:
+                        suffix = window[-overlap:]
                 total.update(block)
                 if size > limit:
                     part.update(block)
@@ -594,8 +728,11 @@ def freeze(path, limit, size):
     return total.hexdigest(), slices
 
 
-def scan(src, consume, credentials, limit, token_hashes=()):
+def scan(src, consume, credentials, limit, token_hashes=(), secret_values=()):
     root = checked(src)
+    redactor = SecretRedactor(secret_values)
+    redactor.check(root.name)
+    secrets = {value.encode().lower() for value in redactor.secrets}
     if consume and root.exists():
         protect(root)
     sources = {}
@@ -622,7 +759,8 @@ def scan(src, consume, credentials, limit, token_hashes=()):
         )
         seen.add(key)
         name = p.name if p == root else p.relative_to(root).as_posix()
-        sha, slices = freeze(p, limit, s.st_size)
+        redactor.check(name)
+        sha, slices = freeze(p, limit, s.st_size, secrets)
         require(sha not in token_hashes, "Credential copy in source")
         source = Source(p, root, identity(s), sha, s.st_mode & 0o777, slices)
         source.verify(consume)
@@ -807,6 +945,55 @@ def receipt(m, sha):
         manifest_path=m["remote_prefix"] + "manifest.json",
         manifest_sha256=sha,
     )
+
+
+def read_locator(path, *, resume=False, legacy=False):
+    """Validate the entire local identity before choosing any credentials."""
+    try:
+        file = checked(path)
+        if not file.exists():
+            raise FileNotFoundError
+        require(file.is_file(), "Expected a receipt file")
+        with file.open("rb") as stream:
+            raw = stream.read(MIB + 1)
+        require(len(raw) <= MIB, "Oversized receipt")
+        obj = parse_json(raw)
+    except FileNotFoundError:
+        raise RelayError(5, "Receipt not found") from None
+    site = obj.get("site")
+    require(isinstance(site, str) and site in SITES, "Unknown receipt site")
+    loc = location(
+        site,
+        obj.get("repo_id"),
+        obj.get("transfer_id"),
+        obj.get("repo_mode") == "shared",
+        legacy=legacy,
+    )
+    check_location(obj, loc)
+    if resume and obj.get("state") == "in_progress":
+        require(obj.keys() == loc.keys() | {"state"}, "Invalid resume locator")
+        return loc, None
+    require(
+        obj.keys() == Receipt.__annotations__.keys()
+        and obj["manifest_path"] == loc["remote_prefix"] + "manifest.json"
+        and valid_sha(obj["manifest_sha256"])
+        and obj["mode"] in ("raw", "pack")
+        and all(
+            type(obj[key]) is int and obj[key] >= minimum
+            for key, minimum in (
+                ("total_files", 1),
+                ("total_parts", 1),
+                ("total_source_bytes", 0),
+            )
+        )
+        and max(obj["total_files"], obj["total_parts"]) <= 1000000,
+        "Invalid v1 receipt",
+    )
+    try:
+        require(timestamp(obj["completed_at"]), "Invalid receipt timestamp")
+    except (ValueError, OverflowError):
+        raise RelayError(8, "Invalid receipt timestamp") from None
+    return loc, obj
 
 
 def auto_mode(kind, files):
@@ -1093,6 +1280,8 @@ def validate(m, loc):
 # ---- hub ----
 """Small dataset-only adapter for modelscope-hub 0.7.3."""
 import time
+from inspect import signature
+from urllib.parse import unquote, urlsplit
 
 
 def retry(fn, count, corrupt=False):
@@ -1106,37 +1295,162 @@ def retry(fn, count, corrupt=False):
             time.sleep(min(2**n, 30))
 
 
-def connect(config, timeout):
+def _https_host(url):
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+    except ValueError:
+        raise RelayError(8, "Invalid SDK request URL") from None
+    require(
+        parsed.scheme == "https"
+        and host
+        and parsed.netloc.lower() in (host, f"{host}:443"),
+        "Unexpected SDK request origin",
+    )
+    return host
+
+
+def _bind_session(session, resolved, *, downloads=False):
+    """Check the prepared request on every hop, including LFS upload URLs."""
+    origin = _https_host(SITES[resolved.site])
+    lfs = f"lfs.modelscope.{resolved.site}"
+    peer = "modelscope.ai" if resolved.site == "cn" else "modelscope.cn"
+    send = session.send
+
+    def redirect(request, response):
+        # Requests may rebuild domainless SDK cookies even after changing hosts.
+        source = getattr(response.request, "_relay_source", response.url)
+        request._relay_source = source
+        if _https_host(request.url) != _https_host(source):
+            request.headers.pop("Authorization", None)
+            request.headers.pop("Cookie", None)
+
+    def guarded_send(request, **kwargs):
+        host = _https_host(request.url)
+        if host not in (origin, lfs):
+            # Dataset downloads can redirect to a signed storage URL. No
+            # authentication, upload body or sibling site is allowed there.
+            source = urlsplit(getattr(request, "_relay_source", ""))
+            require(
+                downloads
+                and source.hostname == origin
+                and source.path.startswith("/api/v1/datasets/")
+                and source.path.endswith("/repo")
+                and request.method in ("GET", "HEAD")
+                and request.body is None
+                and not ("." + host.rstrip(".")).endswith("." + peer)
+                and resolved.token not in unquote(request.url),
+                "Unexpected SDK request host",
+            )
+            require(
+                "Authorization" not in request.headers
+                and "Cookie" not in request.headers,
+                "Credentials on storage redirect",
+            )
+        return send(request, **kwargs)
+
+    # A bounded probe can finish initializing after the isolation scope exits.
+    if resolved.network == "direct":
+        session.trust_env = False
+        session.proxies = {}
+    # Honor env proxies when requested without taking credentials from .netrc.
+    session.auth = lambda request: request
+    session.rebuild_auth = redirect
+    session.send = guarded_send
+
+
+def _bind_sdk(api, resolved):
+    for client in (api.openapi, api.legacy):
+        _bind_session(client._session, resolved)
+        _bind_session(client._read_session, resolved, downloads=client is api.legacy)
+
+    # The optional inter-region HEAD probe uses a separate, non-redirecting
+    # session with a token cookie. Restrict the URL before it creates one.
+    probe = api.downloader._probe_redirect_url
+
+    def pinned_probe(url, *args, **kwargs):
+        require(
+            _https_host(url) == _https_host(SITES[resolved.site]),
+            "Unexpected SDK probe host",
+        )
+        return probe(url, *args, **kwargs)
+
+    api.downloader._probe_redirect_url = pinned_probe
+
+
+def _site_api(resolved):
+    require(
+        isinstance(resolved, ResolvedSite)
+        and resolved.site in SITES
+        and resolved.network in ("direct", "env"),
+        "A resolved site is required",
+    )
+    require(
+        isinstance(resolved.token, str)
+        and resolved.token
+        and not any(c.isspace() for c in resolved.token),
+        "Missing or invalid site credential",
+        3,
+    )
     from modelscope_hub.api import HubApi
 
-    for site in ("cn", "ai") if config.endpoint == "auto" else (config.endpoint,):
-        api = HubApi(token=config.token, endpoint=SITES[site])
-        api.openapi._timeout = api.legacy._timeout = (timeout, timeout)
-        try:
-            user = api.whoami()
-        except Exception as exc:
-            if not auth_rejected(exc):
-                raise
-            if (
-                config.endpoint == "auto"
-                and site == "cn"
-                and http_status(exc, structured_only=True) in (400, 401)
-            ):
-                continue
+    with tempfile.TemporaryDirectory() as folder:
+        options = {}
+        if "config" in signature(HubApi).parameters:
+            # SDK defaults inspect the user's cookie jar even when HubApi is
+            # passed a token. Keep SDK session ID creation local to setup.
+            from modelscope_hub.config import HubConfig
+
+            options["config"] = HubConfig(
+                endpoint=SITES[resolved.site],
+                token=resolved.token,
+                config_dir=Path(folder),
+                cache_dir=Path(folder),
+            )
+        api = HubApi(token=resolved.token, endpoint=SITES[resolved.site], **options)
+        if options:
+            _bind_sdk(api, resolved)
+    # Injected factories can own in-memory state unavailable in a child.
+    return api, type(api) is HubApi
+
+
+def connect(resolved: ResolvedSite, timeout, *, probe=False):
+    hub = Hub(resolved, timeout)
+    client = hub.api.openapi
+    retries = getattr(client, "_max_retries", None)
+    if probe:
+        client._max_retries = 0
+    try:
+        start = time.monotonic()
+        user = hub.api.whoami()
+        hub.rtt_s = time.monotonic() - start
+    except Exception as exc:
+        if auth_rejected(exc):
             raise RelayError(3, "Token rejected") from None
-        require(user.username, "Missing authenticated username", 3)
-        # Only the SDK client can be reconstructed in another interpreter.
-        # An injected client factory may own in-memory state instead.
-        worker = (
-            (config.network, config.token, timeout) if type(api) is HubApi else None
-        )
-        return Hub(api, site, user.username, worker=worker)
+        raise
+    finally:
+        if probe:
+            if retries is None:
+                del client._max_retries
+            else:
+                client._max_retries = retries
+    require(user.username, "Missing authenticated username", 3)
+    hub.user = user.username
+    return hub
 
 
 class Hub:
-    def __init__(self, api, site, user, *, worker=None):
-        self.api, self.site, self.user = api, site, user
-        self.worker = worker
+    def __init__(self, resolved: ResolvedSite, timeout):
+        self.api, self._spawnable = _site_api(resolved)
+        self._resolved = resolved
+        self.site = resolved.site
+        self.user = self.rtt_s = None
+        self.set_timeout(timeout)
+
+    def set_timeout(self, timeout):
+        self.api.openapi._timeout = self.api.legacy._timeout = (timeout, timeout)
+        r = self._resolved
+        self.worker = (r.network, r.site, r.token, timeout) if self._spawnable else None
 
     def verify_repo(self, repo, visibility):
         info = self.api.get_repo(repo_id=repo, repo_type="dataset")
@@ -1240,12 +1554,180 @@ class Hub:
         )
 
 
+# ---- routing ----
+"""Local transfer identity first. Only a new push or doctor may race sites."""
+import queue
+import threading
+
+
+def prepare_routes(a, config, redactor):
+    """Return candidate sites without opening an SDK client."""
+    dual = config.endpoint == "auto" and len(config.sites) > 1
+    path = getattr(a, "from_receipt", None) or getattr(a, "resume_from", None)
+    a.locator = None
+    if path is not None:
+        loc, r = read_locator(path, resume=a.cmd == "push", legacy=a.cmd == "pull")
+        redactor.check(loc)
+        require(
+            a.endpoint not in SITES or a.endpoint == loc["site"],
+            "--endpoint conflicts with receipt site",
+        )
+        require(
+            not a.transfer_id or a.transfer_id == loc["transfer_id"], "Conflicting ID"
+        )
+        if a.cmd == "push":
+            require(a.resume, "--no-resume conflicts with --resume-from", 2)
+            require(
+                not a.repo
+                or (loc["repo_mode"] == "shared" and a.repo == loc["repo_id"]),
+                "Conflicting repository or mode",
+            )
+            require(
+                not a.namespace
+                or (
+                    loc["repo_mode"] == "ephemeral"
+                    and a.namespace == loc["repo_id"].split("/")[0]
+                ),
+                "Conflicting namespace",
+            )
+        a.locator = loc, r
+        a.transfer_id = loc["transfer_id"]
+
+    if a.cmd == "push":
+        if dual:
+            require(
+                a.locator
+                or not a.resume
+                or not (a.transfer_id_explicit or a.strict_resume),
+                "Pin --endpoint cn|ai or use --resume-from to resume a dual-site transfer",
+                2,
+            )
+            require(
+                not a.consume or a.receipt_out,
+                "Dual-site --consume requires --receipt-out outside the source tree",
+                2,
+            )
+        require(
+            not a.strict_resume or a.transfer_id,
+            "--resume requires --transfer-id or --resume-from",
+            2,
+        )
+        a.transfer_id = a.transfer_id or new_id()
+
+    if a.locator:
+        return [a.locator[0]["site"]]
+    all_sites = a.cmd == "ls" and a.all_sites
+    if all_sites:
+        require(a.endpoint not in SITES, "Choose --all-sites or a single --endpoint", 2)
+    if config.endpoint in SITES and not all_sites:
+        return [config.endpoint]
+    require(config.sites, "No site credentials. Configure [sites.cn] or [sites.ai]", 3)
+    if dual and a.cmd not in ("doctor", "push") and not all_sites:
+        option = "--all-sites" if a.cmd == "ls" else "--from-receipt"
+        raise RelayError(2, f"Specify --endpoint cn|ai or use {option}")
+    return [site for site in SITES if site in config.sites]
+
+
+def _recommend(healthy, count):
+    if len(healthy) == 1:
+        reason = "single_site" if count == 1 else "fallback_only_healthy"
+        return next(iter(healthy)), reason
+    if round(abs(healthy["cn"].rtt_s - healthy["ai"].rtt_s), 9) < 0.05:
+        return "cn", "tie_prefer_cn"
+    return min(healthy, key=lambda s: healthy[s].rtt_s), "lowest_latency"
+
+
+def probe_sites(config, candidates, timeout):
+    """One deadline across all whoami calls. Never join a blocked resolver."""
+    budget = min(5.0, timeout)
+    results = queue.Queue()
+    deadline = time.monotonic() + budget
+
+    def probe(profile):
+        try:
+            hub = connect(profile, budget, probe=True)
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - report each SDK failure in the caller
+            results.put((profile.site, None, exc, time.monotonic()))
+        else:
+            results.put((profile.site, hub, None, time.monotonic()))
+
+    pending = set()
+    healthy, failures = {}, {}
+    for site in candidates:
+        try:
+            profile = config.resolve(site)
+        except RelayError as exc:
+            failures[site] = exc
+            continue
+        # A ThreadPoolExecutor unconditionally waits for hung workers at exit.
+        pending.add(site)
+        threading.Thread(
+            target=probe, args=(profile,), daemon=True, name=f"whoami-{site}"
+        ).start()
+    while pending:
+        try:
+            # Short waits also let Windows deliver KeyboardInterrupt promptly.
+            site, hub, exc, finished = results.get(
+                timeout=min(0.1, max(0, deadline - time.monotonic()))
+            )
+        except queue.Empty:
+            if time.monotonic() >= deadline:
+                break
+            continue
+        if isinstance(exc, KeyboardInterrupt):
+            raise exc
+        if finished > deadline:
+            continue
+        pending.remove(site)
+        if exc is None:
+            healthy[site] = hub
+        else:
+            failures[site] = classify_error(exc)
+    for site in pending:
+        failures[site] = RelayError(6, "Probe timed out")
+
+    sites = {}
+    for site in candidates:
+        ok = site in healthy
+        info = sites[site] = {
+            "endpoint": SITES[site],
+            "ok": ok,
+            "authenticated": ok,
+            "token_source": getattr(config.sites.get(site), "source", None),
+            "rtt_ms": None,
+        }
+        if ok:
+            h = healthy[site]
+            info.update(username=h.user, rtt_ms=round(h.rtt_s * 1000, 2))
+        else:
+            info["error"] = error_details(failures[site])
+    if not healthy:
+        # Safety failures take priority. A transient failure on either site
+        # makes a later retry useful even when the other rejected its token.
+        codes = {e.exit_code for e in failures.values()}
+        code = next(
+            (n for n in (8, 6, 4) if n in codes), failures[candidates[0]].exit_code
+        )
+        message = (
+            str(failures[candidates[0]]) if len(candidates) == 1 else "No healthy site"
+        )
+        raise RelayError(
+            code, message, data={"sites": sites, "network": config.network}
+        )
+    site, reason = _recommend(healthy, len(candidates))
+    hub = healthy[site]
+    hub.set_timeout(timeout)
+    return hub, {
+        "selection_reason": "explicit" if config.endpoint in SITES else reason,
+        "sites": sites,
+    }
+
+
 # ---- packer ----
 """Bounded volume creation and streaming two-pass extraction."""
 import gzip
 import subprocess
 import tarfile
-import threading
 from contextlib import contextmanager, suppress
 
 _ZSTD_TIMEOUT = 3600  # Whole process, including streaming up to 50 GiB per volume.
@@ -1594,29 +2076,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 
 def target(a, h, c):
-    if a.from_receipt:
-        require(not a.target, "TARGET and receipt are mutually exclusive", 2)
-        try:
-            r = parse_json(Path(a.from_receipt).read_bytes())
-        except FileNotFoundError:
-            raise RelayError(5, "Receipt not found") from None
-        loc = location(
-            h.site,
-            r.get("repo_id"),
-            r.get("transfer_id"),
-            r.get("repo_mode") == "shared",
-            legacy=a.cmd == "pull",
-        )
-        check_location(r, loc)
-        require(
-            r.get("manifest_path") == loc["remote_prefix"] + "manifest.json"
-            and valid_sha(r.get("manifest_sha256")),
-            "Invalid receipt",
-        )
-        require(
-            not a.transfer_id or a.transfer_id == loc["transfer_id"], "Conflicting ID"
-        )
-        return loc, r
+    if a.locator:
+        return a.locator
     if not a.target and not c.default_repo and a.transfer_id:
         return location(
             h.site,
@@ -1742,18 +2203,48 @@ def write_json(path, data, *, root=None):
         os.fsync(stream.fileno())
 
 
-def preflight(a, c):
+def preflight(a, c, redactor):
     if a.cmd == "push":
         root, sources = scan(
-            a.src, a.consume, c.credential_paths, a.part_size, c.token_hashes
+            a.src,
+            a.consume,
+            c.credential_paths,
+            a.part_size,
+            c.token_hashes,
+            c.secret_values,
         )
         require(
-            sources or (a.resume_without_source and not a.dry_run),
+            sources or (a.strict_resume and not a.dry_run),
             "Source missing or empty",
             7,
         )
-        return root, sources
-    if a.cmd == "pull" and a.require_persistent_dest:
+        dest = None
+        if a.receipt_out:
+            dest = checked(a.receipt_out)
+            require(
+                not dest.is_relative_to(root)
+                and dest not in [p.resolve() for p in c.credential_paths]
+                and (not dest.exists() or dest.is_file() and dest.stat().st_nlink == 1),
+                "Unsafe receipt destination",
+            )
+        if a.note:
+            require(
+                not re.search(r"\\|\b(?:token|password)\s*[:=]", a.note, re.IGNORECASE)
+                and all(a.note != p.name for p in c.credential_paths),
+                "Unsafe note",
+            )
+        if a.repo:
+            repo_name(a.repo)
+        if a.namespace:
+            repo_name(a.namespace + "/relay")
+        redactor.check([a.note, a.transfer_id, a.repo, a.namespace])
+        if a.compress == "zstd":
+            require(zstd_backend(), "Install a zstd backend", 2)
+        return root, sources, dest
+    if a.cmd == "pull":
+        credentials = {p.resolve() for p in c.credential_paths}
+        if not a.require_persistent_dest:
+            return None, credentials
         require(
             Path(a.dest).is_absolute() and ".." not in Path(a.dest).parts,
             "Persistent DEST must be absolute on this host",
@@ -1776,7 +2267,7 @@ def preflight(a, c):
             root != root.parent and not any(root.is_relative_to(p) for p in sandbox),
             "Persistent DEST must be outside the sandbox",
         )
-        return root
+        return root, credentials
 
 
 BOILERPLATE = {".gitattributes", "README.md"}
@@ -1801,29 +2292,21 @@ def boilerplate(h, repo, items, retries):
     return records
 
 
+def push_location(a, site, default_repo, username):
+    if a.locator:
+        return a.locator[0]
+    shared = a.repo or (default_repo if not a.namespace else None)
+    owner = a.namespace or username
+    repo = shared or f"{owner}/ms-relay-{a.transfer_id}"
+    return location(site, repo, a.transfer_id, bool(shared))
+
+
 def push(a, h, c, redactor, source):
-    repo = a.repo or f"{a.namespace or h.user}/ms-relay-{a.transfer_id}"
-    loc = location(h.site, repo, a.transfer_id, bool(a.repo))
-    root, sources = source
-    dest = None
-    if a.receipt_out:
-        dest = checked(a.receipt_out)
-        require(
-            not dest.is_relative_to(root)
-            and dest not in [p.resolve() for p in c.credential_paths],
-            "Unsafe receipt destination",
-        )
-    if a.note:
-        require(
-            not re.search(r"\\|\b(?:token|password)\s*[:=]", a.note, re.IGNORECASE)
-            and all(a.note != p.name for p in c.credential_paths),
-            "Unsafe note",
-        )
-        redactor.check(a.note)
-    redactor.check(list(sources) + [repo, root.name])
-    if a.compress == "zstd":
-        require(zstd_backend(), "Install a zstd backend", 2)
-    if a.dry_run:
+    loc = push_location(a, h.site, c.default_repo, h.user)
+    redactor.check(loc)
+    repo = loc["repo_id"]
+    root, sources, dest = source
+    if a.dry_run and not a.strict_resume:
         m = validate(plan(loc, root, sources, a), loc)
         m.encode(redactor)
         return dict(
@@ -1863,21 +2346,32 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
         == "raw"
     )
     created = False
-    if resume_pack:
+
+    def save_locator():
+        if dest:
+            write_json(dest, dict(loc, state="in_progress"), root=dest.parent)
+
+    if a.strict_resume:
+        retry(lambda: h.verify_repo(repo, a.visibility), a.retries)
+    elif resume_pack:
         try:
             retry(lambda: h.verify_repo(repo, a.visibility), a.retries)
         except Exception as exc:
             if classify_error(exc).exit_code == 5:
                 raise RelayError(2, "Compression requires pack mode") from None
             raise
-    elif sources:
+    else:
         # Check local metadata before permitting a remote mutation.
         candidate = plan(loc, root, sources, a)
         validate(candidate, loc).encode(redactor)
+        save_locator()
         created = h.prepare(repo, a.visibility)
-    else:
-        retry(lambda: h.verify_repo(repo, a.visibility), a.retries)
     tree = _files(h, repo, a.retries)
+    require(
+        not a.strict_resume or control in tree,
+        "Original manifest missing. Cannot resume",
+        5,
+    )
 
     def checkpoint():
         done = all(p["state"] == "uploaded" for p in m["parts"])
@@ -1897,7 +2391,8 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
 
     if control in tree:
         require(a.resume, "Transfer already exists")
-        m, sha = fetch(h, loc, retries=a.retries)
+        m, sha = fetch(h, loc, a.locator[1] if a.locator else None, retries=a.retries)
+        redactor.check(m)
         require(
             m["visibility"] == a.visibility
             and m["source_name"] == root.name
@@ -1928,6 +2423,7 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
                         7,
                     )
         for f in m["files"]:
+            require(valid_sha(f["sha256"]), "Missing resume file hash", 7)
             s = sources.get(f["relpath"])
             if s:
                 require(
@@ -1943,6 +2439,17 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
                     "Missing pending source",
                     7,
                 )
+        if a.dry_run:
+            return dict(
+                summary(m, tree),
+                dry_run=True,
+                would_consume_files=list(sources) if a.consume else [],
+            )
+        if dest and m["state"] == "complete":
+            # Preserve the verified digest even if a subsequent consume fails.
+            write_json(dest, receipt(m, sha), root=dest.parent)
+        elif a.strict_resume or resume_pack:
+            save_locator()
     else:
         require(sources, "Missing source", 7)
         require(
@@ -1951,7 +2458,7 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
         )
         require(not resume_pack, "Compression requires pack mode", 2)
         m = candidate
-        if created and not a.repo:
+        if created and loc["repo_mode"] == "ephemeral":
             baseline = boilerplate(h, repo, tree, a.retries)
             if baseline is not None:
                 m["initial_boilerplate"] = baseline
@@ -1998,10 +2505,9 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
             )
             for f in group:
                 name = f["relpath"]
-                if not consumed and a.receipt_out:
-                    write_json(dest, dict(loc, state="in_progress"), root=dest.parent)
                 sources[name].unlink()
                 consumed.append(name)
+    require(m["state"] == "complete", "Incomplete push", 7)
     result = receipt(m, sha)
     redactor.check(result)
     if a.receipt_out:
@@ -2269,10 +2775,10 @@ def _receive_part(h, repo, name, folder, part, code):
     return path
 
 
-def _download_child(settings, site, repo, name, folder, part):
+def _download_child(settings, repo, name, folder, part):
     # Spawn passes settings over a private pipe, never in argv or a temp file.
     # SDK diagnostics must not bypass the parent's redaction or JSON protocol.
-    network, token, timeout = settings
+    network, site, token, timeout = settings
     with (
         open(os.devnull, "w") as sink,
         contextlib.redirect_stdout(sink),
@@ -2280,12 +2786,11 @@ def _download_child(settings, site, repo, name, folder, part):
     ):
         try:
             with network_isolation(network):
-                from modelscope_hub.api import HubApi
-
-                api = HubApi(token=token, endpoint=SITES[site])
-                api.openapi._timeout = api.legacy._timeout = (timeout, timeout)
+                hub = Hub(
+                    ResolvedSite(site=site, token=token, network=network), timeout
+                )
                 # Include our own hash pass in the bounded verification window.
-                path = _receive_part(Hub(api, site, None), repo, name, folder, part, 7)
+                path = _receive_part(hub, repo, name, folder, part, 7)
                 exclusive_publish(path, folder / "verified")
         except (Exception, KeyboardInterrupt) as exc:
             raise SystemExit(int(classify_error(exc).exit_code)) from exc
@@ -2327,7 +2832,7 @@ def _download_with_stall_watchdog(
         details = {key: part[key] for key in ("size_bytes", "sha256")}
         process = multiprocessing.get_context("spawn").Process(
             target=_download_child,
-            args=(h.worker, h.site, repo_id, remote_path, folder, details),
+            args=(h.worker, repo_id, remote_path, folder, details),
         )
 
         def wait(seconds):
@@ -2409,7 +2914,7 @@ def _check_destination(root, files):
                 )
 
 
-def pull(a, h, loc, r, persistent_root=None):
+def pull(a, h, loc, r, persistent_root, credentials):
     m, sha = fetch(h, loc, r, retries=a.retries)
     require(m["state"] == "complete" or a.allow_incomplete, "Incomplete transfer", 7)
     root = checked(a.dest)
@@ -2418,6 +2923,10 @@ def pull(a, h, loc, r, persistent_root=None):
         "Persistent destination changed",
     )
     require(not root.exists() or root.is_dir(), "Destination must be a directory")
+    require(
+        not any(root / f["relpath"] in credentials for f in m["files"]),
+        "Pull would overwrite a protected credential path",
+    )
     if not a.merge and not a.overwrite:
         _check_destination(root, m["files"])
     base = checked(a.tmp_dir) if a.tmp_dir else checked(root / STAGE, root=root)
@@ -2548,7 +3057,7 @@ def run(a, h, c, redactor, local=None):
             "network": c.network,
             "proxy_bypassed": bypass,
             "token_source": c.source,
-            "token_preview": "ms_***" + (c.token[-4:] if len(c.token) > 8 else ""),
+            "authenticated": True,
             "zstd": bool(zstd_backend()),
         }
     if a.cmd == "push":
@@ -2562,6 +3071,7 @@ def run(a, h, c, redactor, local=None):
             if match:
                 try:
                     shared_loc = location(h.site, repo, match[1], True)
+                    redactor.check(shared_loc)
                     m, _ = fetch(h, shared_loc, retries=a.retries)
                     items.append(summary(m, tree))
                 except RelayError as exc:
@@ -2574,12 +3084,13 @@ def run(a, h, c, redactor, local=None):
                             "error": exc.error_class.value,
                         }
                     )
-        return {"transfers": items}
+        return {"site": h.site, "repo_id": repo, "transfers": items}
     loc, r = target(a, h, c)
+    redactor.check(loc)
     if a.cmd == "clean":
         return clean(a, h, loc, r)
     if a.cmd == "pull":
-        return pull(a, h, loc, r, local)
+        return pull(a, h, loc, r, *local)
     m, _ = fetch(h, loc, r, retries=a.retries)
     return summary(m, _files(h, loc["repo_id"], a.retries))
 
@@ -2627,7 +3138,19 @@ def basename(uri):
 
 
 def recipe(a, c, redactor):
-    token = basename(a.token_uri)
+    require(
+        a.endpoint in ("cn", "ai"),
+        "Offline recipes require --endpoint cn or --endpoint ai. Cannot probe auto",
+        2,
+    )
+    token_uri = getattr(a, f"token_uri_{a.endpoint}") or a.token_uri
+    require(token_uri, f"Provide --token-uri-{a.endpoint} or --token-uri", 2)
+    other = a.token_uri_ai if a.endpoint == "cn" else a.token_uri_cn
+    require(
+        not other or token_uri.casefold() != other.casefold(),
+        "Use different token URIs for cn and ai",
+    )
+    token = basename(token_uri)
     code = basename(a.code_uri)
     roots = [basename(uri) for uri in a.input_root]
     names = [token, RECEIPT, *roots]
@@ -2635,11 +3158,17 @@ def recipe(a, c, redactor):
         len({n.casefold() for n in names}) == len(names),
         "Ambiguous sandbox basenames",
     )
-    for uri in a.input_root:
-        require(
-            not a.token_uri.casefold().startswith(uri.casefold() + "/"),
-            "Token inside data tree",
-        )
+    for credential in (a.token_uri, a.token_uri_cn, a.token_uri_ai):
+        if credential:
+            basename(credential)
+            require(
+                credential.casefold() != a.code_uri.casefold()
+                and not any(
+                    (credential.casefold() + "/").startswith(uri.casefold() + "/")
+                    for uri in a.input_root
+                ),
+                "Credential overlaps code or data tree",
+            )
     if a.repo:
         repo_name(a.repo)
     if a.namespace:
@@ -2714,7 +3243,7 @@ def recipe(a, c, redactor):
         return {
             "command": argv,
             "code": a.code_uri,
-            "inputs": [a.token_uri],
+            "inputs": [token_uri],
             "input_roots": a.input_root if push else [],
             "required_outputs": outputs,
             "env": {},
@@ -2816,12 +3345,17 @@ def recipe(a, c, redactor):
                 [],
             )
             remote.update(
-                deps=["push_colab"], inputs=["@push_colab/" + RECEIPT, a.token_uri]
+                deps=["push_colab"], inputs=["@push_colab/" + RECEIPT, token_uri]
             )
             result = {"push_colab": result, "pull_remote": remote}
     redactor.check(result)
     if a.out:
-        write_json(a.out, result)
+        dest = checked(a.out)
+        require(
+            dest not in {p.resolve() for p in c.credential_paths},
+            "Recipe would overwrite a protected credential path",
+        )
+        write_json(dest, result)
     return result
 
 
@@ -2847,7 +3381,7 @@ def parser():
     common = Parser(add_help=False, argument_default=argparse.SUPPRESS)
     common.add_argument("--json", action="store_true")
     common.add_argument("-v", "--verbose", action="store_true")
-    for name in ("token-file", "config"):
+    for name in ("token-file", "token-file-cn", "token-file-ai", "config"):
         common.add_argument("--" + name)
     common.add_argument("--endpoint", choices=["auto", "cn", "ai"])
     common.add_argument("--network", choices=["direct", "env"])
@@ -2877,6 +3411,12 @@ def parser():
             group.add_argument("--repo")
             if cmd != "ls":
                 group.add_argument("--namespace")
+            else:
+                add(
+                    "--all-sites",
+                    action="store_true",
+                    help="Group listings by configured site",
+                )
         if cmd not in ("ls", "doctor"):
             add(
                 "--transfer-id",
@@ -2934,7 +3474,12 @@ def parser():
             add(
                 "--resume",
                 action=argparse.BooleanOptionalAction,
-                help="Resume by default. Pass explicitly with the original ID if all source files are gone.",
+                help="Require the original manifest. --no-resume requires a new transfer.",
+            )
+            add(
+                "--resume-from",
+                metavar="PATH",
+                help="Pin a v1 receipt or in-progress locator",
             )
             add("--receipt-out")
             add("--note")
@@ -2968,7 +3513,8 @@ def parser():
                     "colab-to-remote",
                 ],
             )
-            add("--token-uri", required=True)
+            for flag in ("token-uri", "token-uri-cn", "token-uri-ai"):
+                add("--" + flag)
             add("--code-uri", default="store://data/code/ms_relay_standalone.py")
             add("--input-root", action="append", default=[])
             for name in ("prep-cmd", "pull-dest", "out"):
@@ -2986,6 +3532,8 @@ def parser():
 def arguments(argv):
     ns = argparse.Namespace(
         token_file=None,
+        token_file_cn=None,
+        token_file_ai=None,
         config=None,
         endpoint=None,
         network=None,
@@ -2994,8 +3542,25 @@ def arguments(argv):
         json=False,
     )
     a = parser().parse_args(argv, namespace=ns)
+    # argparse silently discards earlier values, even across a subcommand.
+    # That could lose a credential path or rebind a generic token.
+    supplied = set()
+    for arg in argv:
+        if arg == "--":
+            break
+        key = arg.partition("=")[0]
+        if key in (
+            "--token-file",
+            "--token-file-cn",
+            "--token-file-ai",
+            "--config",
+            "--endpoint",
+        ):
+            require(key not in supplied, f"Specify {key} only once", 2)
+            supplied.add(key)
     require(0 < a.timeout < float("inf"), "Invalid timeout", 2)
-    if getattr(a, "from_receipt", None):
+    if getattr(a, "from_receipt", None) is not None:
+        require(a.from_receipt, "Empty receipt path", 2)
         require(not a.target, "TARGET conflicts with receipt", 2)
     if a.cmd == "clean" and a.force_no_manifest:
         require(
@@ -3012,9 +3577,10 @@ def arguments(argv):
         parse_size(a.part_size)
     if a.cmd == "push":
         a.part_size = parse_size(a.part_size)
-        a.resume_without_source = bool(a.transfer_id and a.resume)
+        require(a.resume_from != "" and a.receipt_out != "", "Empty receipt path", 2)
+        a.transfer_id_explicit = a.transfer_id is not None
+        a.strict_resume = a.resume is True or bool(a.resume_from)
         a.resume = a.resume is not False
-        a.transfer_id = a.transfer_id or new_id()
     return a
 
 
@@ -3054,30 +3620,104 @@ class Diagnostics:
         return getattr(self.stream, key)
 
 
+def push_recovery(a, c, site, hub):
+    tid = getattr(a, "transfer_id", None) if c else None
+    result = {
+        "transfer_id": tid,
+        "repo_id": None,
+        "site": site,
+        "endpoint": SITES.get(site),
+        "resume_hint": "Check the original site and repository before retrying.",
+    }
+    if not tid or site not in SITES:
+        return result
+    hint = f"--endpoint {site} --resume --transfer-id {tid}"
+    default = getattr(c.sites.get(site), "default_repo", None)
+    if a.locator or a.namespace or a.repo or default or hub:
+        try:
+            loc = push_location(a, site, default, getattr(hub, "user", None))
+        except RelayError:
+            return result
+        result.update(loc)
+        repo = loc["repo_id"]
+        if loc["repo_mode"] == "shared":
+            hint += f" --repo {repo}"
+        else:
+            hint += f" --namespace {repo.split('/')[0]}"
+    target = result["repo_id"] or "the original repository"
+    result["resume_hint"] = (
+        f"Check {target} for the original manifest. If present, repeat push "
+        f"with the same source and options plus {hint}"
+    )
+    return result
+
+
+def list_sites(a, c, sites, redactor):
+    profiles = [c.resolve(site) for site in sites]
+    for profile in profiles:
+        repo = a.repo or profile.default_repo
+        require(repo, f"Specify --repo or sites.{profile.site}.default_repo", 2)
+        redactor.check(repo_name(repo))
+    groups = {}
+    failure = None
+    for profile in profiles:
+        try:
+            h = connect(profile, a.timeout)
+            groups[profile.site] = run(a, h, profile, redactor)
+        except Exception as exc:
+            if not a.all_sites:
+                raise
+            error = classify_error(exc)
+            failure = failure or error
+            groups[profile.site] = {"site": profile.site, "error": error_details(error)}
+    if failure:
+        raise RelayError(
+            failure.exit_code, "Some sites could not be listed", data={"sites": groups}
+        )
+    return {"sites": groups} if a.all_sites else groups[sites[0]]
+
+
 def main(argv=None, render=None):
     argv = sys.argv[1:] if argv is None else argv
     start = time.monotonic()
     cmd = next((v for v in argv if v in COMMANDS), "")
     machine = "--json" in argv
     verbose = "--verbose" in argv or "-v" in argv
-    a = c = h = None
-    redactor = SecretRedactor(os.getenv("MODELSCOPE_API_TOKEN", ""))
+    a = c = h = site = None
+    diagnostics = {}
+    redactor = SecretRedactor(
+        os.getenv("MODELSCOPE_API_TOKEN" + suffix, "").strip()
+        for suffix in ("", "_CN", "_AI")
+    )
     code = 0
     try:
         a = arguments(argv)
         machine, verbose = a.json, a.verbose
         cmd = a.cmd
         c = Config.load(a)
-        redactor = SecretRedactor(c.token)
+        redactor = SecretRedactor(c.secret_values)
         diag = Diagnostics(sys.stderr, redactor)
         with redirect_stdout(diag), redirect_stderr(diag), redact_logs(redactor):
             if cmd == "recipe":
                 data = recipe(a, c, redactor)
             else:
-                local = preflight(a, c)
+                candidates = prepare_routes(a, c, redactor)
+                if len(candidates) == 1:
+                    site = candidates[0]
                 with network_isolation(c.network):
-                    h = connect(c, a.timeout)
-                    data = run(a, h, c, redactor, local)
+                    local = preflight(a, c, redactor)
+                    if cmd == "ls":
+                        data = list_sites(a, c, candidates, redactor)
+                    else:
+                        if cmd == "doctor" or len(candidates) > 1:
+                            h, diagnostics = probe_sites(c, candidates, a.timeout)
+                            site = h.site
+                            profile = c.resolve(site)
+                        else:
+                            profile = c.resolve(site)
+                            h = connect(profile, a.timeout)
+                        data = run(a, h, profile, redactor, local)
+                        data.update(diagnostics)
         payload = make_success_payload(cmd, data, time.monotonic() - start)
     except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - always emit recovery data
         error = classify_error(exc)
@@ -3088,27 +3728,9 @@ def main(argv=None, render=None):
             )
         payload = make_error_payload(cmd, error)
         if cmd == "push":
-            tid = getattr(a, "transfer_id", None)
-            site = (
-                h.site
-                if h
-                else getattr(c, "endpoint", None) or getattr(a, "endpoint", None)
-            )
-            owner = getattr(a, "namespace", None) or getattr(h, "user", None)
-            repo = getattr(a, "repo", None) or (
-                f"{owner}/ms-relay-{tid}" if owner and tid else None
-            )
-            payload["data"] = {
-                "transfer_id": tid,
-                "repo_id": repo,
-                "site": site,
-                "endpoint": SITES.get(site),
-                "resume_hint": (
-                    f"Repeat push with --resume --transfer-id {tid} and the same source, site, repository and options."
-                    if tid
-                    else "Correct arguments before starting push."
-                ),
-            }
+            extra = payload.setdefault("data", {})
+            extra.update(diagnostics)
+            extra.update(push_recovery(a, c, site, h))
         code = error.exit_code
 
     def safe(obj):

@@ -161,7 +161,9 @@ def test_concurrent_push(cli, store, tmp_path, src, other, rc):
     child = """
 import sys
 from unittest.mock import patch
-from conftest import Store, main
+from conftest import Store, main, TOKEN
+import os
+os.environ["MODELSCOPE_API_TOKEN_CN"] = TOKEN
 store = Store()
 with patch('modelscope_hub.api.HubApi', return_value=store.api):
     code = main(sys.argv[1:])
@@ -174,7 +176,7 @@ sys.exit(code)
     base = tmp_path / "shared"
     second = tmp_path / "second"
     second.write_bytes(b"other")
-    args = ["--transfer-id", "demo", "--tmp-dir", str(base), "--resume"]
+    args = ["--transfer-id", "demo", "--tmp-dir", str(base)]
     results = []
 
     def upload(**kw):
@@ -539,7 +541,9 @@ def test_concurrent_pull(cli, store, pushed, tmp_path, same):
     child = """
 import json, sys
 from unittest.mock import patch
-from conftest import Store, main
+from conftest import Store, main, TOKEN
+import os
+os.environ["MODELSCOPE_API_TOKEN_CN"] = TOKEN
 store = Store()
 store.data = {k: bytes.fromhex(v) for k, v in json.load(sys.stdin).items()}
 with patch("modelscope_hub.api.HubApi", return_value=store.api):

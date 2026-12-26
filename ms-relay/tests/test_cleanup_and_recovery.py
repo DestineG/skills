@@ -211,7 +211,7 @@ def test_stale_push_files_only_in_current_plan(cli, store, tmp_path, src, monkey
         assert not any(p.exists() for p in stale)
 
     monkeypatch.setattr("ms_relay.packer.disk_check", space)
-    cli("push", src, "--tmp-dir", base, "--transfer-id", "demo", "--resume")
+    cli("push", src, "--tmp-dir", base, "--transfer-id", "demo")
     assert len(checks) == 2
     for p in untouched:
         assert p.read_bytes() == b"old"

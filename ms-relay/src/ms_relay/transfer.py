@@ -14,7 +14,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .config import SITES
+from .config import SITES, ResolvedSite
 from .errors import RelayError, classify_error, forbidden, require
 from .guardrails import (
     STAGE,
@@ -31,7 +31,6 @@ from .hub import Hub, retry
 from .manifest import (
     Manifest,
     auto_mode,
-    check_location,
     digest,
     location,
     now,
@@ -47,29 +46,8 @@ from .packer import push_lock, restore, volume, zstd_backend
 
 
 def target(a, h, c):
-    if a.from_receipt:
-        require(not a.target, "TARGET and receipt are mutually exclusive", 2)
-        try:
-            r = parse_json(Path(a.from_receipt).read_bytes())
-        except FileNotFoundError:
-            raise RelayError(5, "Receipt not found") from None
-        loc = location(
-            h.site,
-            r.get("repo_id"),
-            r.get("transfer_id"),
-            r.get("repo_mode") == "shared",
-            legacy=a.cmd == "pull",
-        )
-        check_location(r, loc)
-        require(
-            r.get("manifest_path") == loc["remote_prefix"] + "manifest.json"
-            and valid_sha(r.get("manifest_sha256")),
-            "Invalid receipt",
-        )
-        require(
-            not a.transfer_id or a.transfer_id == loc["transfer_id"], "Conflicting ID"
-        )
-        return loc, r
+    if a.locator:
+        return a.locator
     if not a.target and not c.default_repo and a.transfer_id:
         return location(
             h.site,
@@ -195,18 +173,48 @@ def write_json(path, data, *, root=None):
         os.fsync(stream.fileno())
 
 
-def preflight(a, c):
+def preflight(a, c, redactor):
     if a.cmd == "push":
         root, sources = scan(
-            a.src, a.consume, c.credential_paths, a.part_size, c.token_hashes
+            a.src,
+            a.consume,
+            c.credential_paths,
+            a.part_size,
+            c.token_hashes,
+            c.secret_values,
         )
         require(
-            sources or (a.resume_without_source and not a.dry_run),
+            sources or (a.strict_resume and not a.dry_run),
             "Source missing or empty",
             7,
         )
-        return root, sources
-    if a.cmd == "pull" and a.require_persistent_dest:
+        dest = None
+        if a.receipt_out:
+            dest = checked(a.receipt_out)
+            require(
+                not dest.is_relative_to(root)
+                and dest not in [p.resolve() for p in c.credential_paths]
+                and (not dest.exists() or dest.is_file() and dest.stat().st_nlink == 1),
+                "Unsafe receipt destination",
+            )
+        if a.note:
+            require(
+                not re.search(r"\\|\b(?:token|password)\s*[:=]", a.note, re.IGNORECASE)
+                and all(a.note != p.name for p in c.credential_paths),
+                "Unsafe note",
+            )
+        if a.repo:
+            repo_name(a.repo)
+        if a.namespace:
+            repo_name(a.namespace + "/relay")
+        redactor.check([a.note, a.transfer_id, a.repo, a.namespace])
+        if a.compress == "zstd":
+            require(zstd_backend(), "Install a zstd backend", 2)
+        return root, sources, dest
+    if a.cmd == "pull":
+        credentials = {p.resolve() for p in c.credential_paths}
+        if not a.require_persistent_dest:
+            return None, credentials
         require(
             Path(a.dest).is_absolute() and ".." not in Path(a.dest).parts,
             "Persistent DEST must be absolute on this host",
@@ -229,7 +237,7 @@ def preflight(a, c):
             root != root.parent and not any(root.is_relative_to(p) for p in sandbox),
             "Persistent DEST must be outside the sandbox",
         )
-        return root
+        return root, credentials
 
 
 BOILERPLATE = {".gitattributes", "README.md"}
@@ -254,29 +262,21 @@ def boilerplate(h, repo, items, retries):
     return records
 
 
+def push_location(a, site, default_repo, username):
+    if a.locator:
+        return a.locator[0]
+    shared = a.repo or (default_repo if not a.namespace else None)
+    owner = a.namespace or username
+    repo = shared or f"{owner}/ms-relay-{a.transfer_id}"
+    return location(site, repo, a.transfer_id, bool(shared))
+
+
 def push(a, h, c, redactor, source):
-    repo = a.repo or f"{a.namespace or h.user}/ms-relay-{a.transfer_id}"
-    loc = location(h.site, repo, a.transfer_id, bool(a.repo))
-    root, sources = source
-    dest = None
-    if a.receipt_out:
-        dest = checked(a.receipt_out)
-        require(
-            not dest.is_relative_to(root)
-            and dest not in [p.resolve() for p in c.credential_paths],
-            "Unsafe receipt destination",
-        )
-    if a.note:
-        require(
-            not re.search(r"\\|\b(?:token|password)\s*[:=]", a.note, re.IGNORECASE)
-            and all(a.note != p.name for p in c.credential_paths),
-            "Unsafe note",
-        )
-        redactor.check(a.note)
-    redactor.check(list(sources) + [repo, root.name])
-    if a.compress == "zstd":
-        require(zstd_backend(), "Install a zstd backend", 2)
-    if a.dry_run:
+    loc = push_location(a, h.site, c.default_repo, h.user)
+    redactor.check(loc)
+    repo = loc["repo_id"]
+    root, sources, dest = source
+    if a.dry_run and not a.strict_resume:
         m = validate(plan(loc, root, sources, a), loc)
         m.encode(redactor)
         return dict(
@@ -316,21 +316,32 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
         == "raw"
     )
     created = False
-    if resume_pack:
+
+    def save_locator():
+        if dest:
+            write_json(dest, dict(loc, state="in_progress"), root=dest.parent)
+
+    if a.strict_resume:
+        retry(lambda: h.verify_repo(repo, a.visibility), a.retries)
+    elif resume_pack:
         try:
             retry(lambda: h.verify_repo(repo, a.visibility), a.retries)
         except Exception as exc:
             if classify_error(exc).exit_code == 5:
                 raise RelayError(2, "Compression requires pack mode") from None
             raise
-    elif sources:
+    else:
         # Check local metadata before permitting a remote mutation.
         candidate = plan(loc, root, sources, a)
         validate(candidate, loc).encode(redactor)
+        save_locator()
         created = h.prepare(repo, a.visibility)
-    else:
-        retry(lambda: h.verify_repo(repo, a.visibility), a.retries)
     tree = _files(h, repo, a.retries)
+    require(
+        not a.strict_resume or control in tree,
+        "Original manifest missing. Cannot resume",
+        5,
+    )
 
     def checkpoint():
         done = all(p["state"] == "uploaded" for p in m["parts"])
@@ -350,7 +361,8 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
 
     if control in tree:
         require(a.resume, "Transfer already exists")
-        m, sha = fetch(h, loc, retries=a.retries)
+        m, sha = fetch(h, loc, a.locator[1] if a.locator else None, retries=a.retries)
+        redactor.check(m)
         require(
             m["visibility"] == a.visibility
             and m["source_name"] == root.name
@@ -381,6 +393,7 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
                         7,
                     )
         for f in m["files"]:
+            require(valid_sha(f["sha256"]), "Missing resume file hash", 7)
             s = sources.get(f["relpath"])
             if s:
                 require(
@@ -396,6 +409,17 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
                     "Missing pending source",
                     7,
                 )
+        if a.dry_run:
+            return dict(
+                summary(m, tree),
+                dry_run=True,
+                would_consume_files=list(sources) if a.consume else [],
+            )
+        if dest and m["state"] == "complete":
+            # Preserve the verified digest even if a subsequent consume fails.
+            write_json(dest, receipt(m, sha), root=dest.parent)
+        elif a.strict_resume or resume_pack:
+            save_locator()
     else:
         require(sources, "Missing source", 7)
         require(
@@ -404,7 +428,7 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
         )
         require(not resume_pack, "Compression requires pack mode", 2)
         m = candidate
-        if created and not a.repo:
+        if created and loc["repo_mode"] == "ephemeral":
             baseline = boilerplate(h, repo, tree, a.retries)
             if baseline is not None:
                 m["initial_boilerplate"] = baseline
@@ -451,10 +475,9 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
             )
             for f in group:
                 name = f["relpath"]
-                if not consumed and a.receipt_out:
-                    write_json(dest, dict(loc, state="in_progress"), root=dest.parent)
                 sources[name].unlink()
                 consumed.append(name)
+    require(m["state"] == "complete", "Incomplete push", 7)
     result = receipt(m, sha)
     redactor.check(result)
     if a.receipt_out:
@@ -722,10 +745,10 @@ def _receive_part(h, repo, name, folder, part, code):
     return path
 
 
-def _download_child(settings, site, repo, name, folder, part):
+def _download_child(settings, repo, name, folder, part):
     # Spawn passes settings over a private pipe, never in argv or a temp file.
     # SDK diagnostics must not bypass the parent's redaction or JSON protocol.
-    network, token, timeout = settings
+    network, site, token, timeout = settings
     with (
         open(os.devnull, "w") as sink,
         contextlib.redirect_stdout(sink),
@@ -733,12 +756,11 @@ def _download_child(settings, site, repo, name, folder, part):
     ):
         try:
             with network_isolation(network):
-                from modelscope_hub.api import HubApi
-
-                api = HubApi(token=token, endpoint=SITES[site])
-                api.openapi._timeout = api.legacy._timeout = (timeout, timeout)
+                hub = Hub(
+                    ResolvedSite(site=site, token=token, network=network), timeout
+                )
                 # Include our own hash pass in the bounded verification window.
-                path = _receive_part(Hub(api, site, None), repo, name, folder, part, 7)
+                path = _receive_part(hub, repo, name, folder, part, 7)
                 exclusive_publish(path, folder / "verified")
         except (Exception, KeyboardInterrupt) as exc:
             raise SystemExit(int(classify_error(exc).exit_code)) from exc
@@ -780,7 +802,7 @@ def _download_with_stall_watchdog(
         details = {key: part[key] for key in ("size_bytes", "sha256")}
         process = multiprocessing.get_context("spawn").Process(
             target=_download_child,
-            args=(h.worker, h.site, repo_id, remote_path, folder, details),
+            args=(h.worker, repo_id, remote_path, folder, details),
         )
 
         def wait(seconds):
@@ -862,7 +884,7 @@ def _check_destination(root, files):
                 )
 
 
-def pull(a, h, loc, r, persistent_root=None):
+def pull(a, h, loc, r, persistent_root, credentials):
     m, sha = fetch(h, loc, r, retries=a.retries)
     require(m["state"] == "complete" or a.allow_incomplete, "Incomplete transfer", 7)
     root = checked(a.dest)
@@ -871,6 +893,10 @@ def pull(a, h, loc, r, persistent_root=None):
         "Persistent destination changed",
     )
     require(not root.exists() or root.is_dir(), "Destination must be a directory")
+    require(
+        not any(root / f["relpath"] in credentials for f in m["files"]),
+        "Pull would overwrite a protected credential path",
+    )
     if not a.merge and not a.overwrite:
         _check_destination(root, m["files"])
     base = checked(a.tmp_dir) if a.tmp_dir else checked(root / STAGE, root=root)
@@ -1001,7 +1027,7 @@ def run(a, h, c, redactor, local=None):
             "network": c.network,
             "proxy_bypassed": bypass,
             "token_source": c.source,
-            "token_preview": "ms_***" + (c.token[-4:] if len(c.token) > 8 else ""),
+            "authenticated": True,
             "zstd": bool(zstd_backend()),
         }
     if a.cmd == "push":
@@ -1015,6 +1041,7 @@ def run(a, h, c, redactor, local=None):
             if match:
                 try:
                     shared_loc = location(h.site, repo, match[1], True)
+                    redactor.check(shared_loc)
                     m, _ = fetch(h, shared_loc, retries=a.retries)
                     items.append(summary(m, tree))
                 except RelayError as exc:
@@ -1027,11 +1054,12 @@ def run(a, h, c, redactor, local=None):
                             "error": exc.error_class.value,
                         }
                     )
-        return {"transfers": items}
+        return {"site": h.site, "repo_id": repo, "transfers": items}
     loc, r = target(a, h, c)
+    redactor.check(loc)
     if a.cmd == "clean":
         return clean(a, h, loc, r)
     if a.cmd == "pull":
-        return pull(a, h, loc, r, local)
+        return pull(a, h, loc, r, *local)
     m, _ = fetch(h, loc, r, retries=a.retries)
     return summary(m, _files(h, loc["repo_id"], a.retries))

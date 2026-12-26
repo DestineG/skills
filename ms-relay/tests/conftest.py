@@ -4,9 +4,11 @@ import json
 import socket
 import tempfile
 import threading
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import create_autospec
+from urllib.parse import quote
 
 import pytest
 from modelscope_hub.api import HubApi
@@ -16,6 +18,8 @@ from ms_relay.manifest import digest
 from ms_relay.standalone_entry import main
 
 TOKEN = "ms_TEST-secret+abc/123"
+TOKEN_AI = "ms_OTHER-secret+xyz/456"
+TOKENS = {"cn": TOKEN, "ai": TOKEN_AI}
 REPO = "alice/ms-relay-demo"
 
 
@@ -27,36 +31,72 @@ class HTTP(Exception):
 
 class Store:
     def __init__(self):
-        self.data = {}
-        self.events = []
+        self.repos = {}
+        self.calls = []
+        self.site_events = {site: [] for site in SITES}
         self.dirs = []
         self.fail = None
         self.lock = threading.Lock()
-        self.api = create_autospec(HubApi, instance=True, spec_set=True)
-        self.api.whoami.return_value = SimpleNamespace(username="alice")
-        self.api.get_repo.side_effect = lambda repo_id, repo_type: SimpleNamespace(
+        self.apis = {
+            "cn": self._api("cn", "alice"),
+            "ai": self._api("ai", "bob"),
+        }
+        self.api = self.apis["cn"]
+        self.events = self.site_events["cn"]
+
+    def _api(self, site, username):
+        api = create_autospec(HubApi, instance=True, spec_set=True)
+        api.whoami.return_value = SimpleNamespace(username=username)
+        api.get_repo.side_effect = lambda repo_id, repo_type: SimpleNamespace(
             repo_id=repo_id, visibility="private"
         )
-        self.api.uploader._create_repo_fn = object()
-        self.api.upload_file.side_effect = self.upload
-        self.api.download_file.side_effect = self.download
-        self.api.list_repo_files.side_effect = self.files
-        self.api.delete_files.side_effect = self.delete
-        self.api.delete_repo.side_effect = self.drop
+        api.uploader._create_repo_fn = object()
+        api.upload_file.side_effect = partial(self.upload, site=site)
+        api.download_file.side_effect = partial(self.download, site=site)
+        api.list_repo_files.side_effect = partial(self.files, site=site)
+        api.delete_files.side_effect = partial(self.delete, site=site)
+        api.delete_repo.side_effect = partial(self.drop, site=site)
+        return api
+
+    def factory(self, *, token, endpoint):
+        site = {url: name for name, url in SITES.items()}[endpoint]
+        self.calls.append((site, token))
+        assert token == TOKENS[site]
+        return self.apis[site]
+
+    @property
+    def data(self):
+        """Convenience view for tests using a single CN repository."""
+        cn = [key for key in self.repos if key[0] == "cn"]
+        assert len(cn) <= 1, "Use store.repos[site, repo_id] for multi-repo tests"
+        return self.repos.setdefault(cn[0] if cn else ("cn", REPO), {})
+
+    @data.setter
+    def data(self, value):
+        self.repos["cn", REPO] = value
 
     def upload(
-        self, *, repo_id, repo_type, path_or_fileobj, path_in_repo, disable_tqdm
+        self,
+        *,
+        repo_id,
+        repo_type,
+        path_or_fileobj,
+        path_in_repo,
+        disable_tqdm,
+        site="cn",
     ):
-        assert repo_type == "dataset" and self.api.uploader._create_repo_fn is None
-        if self.fail == path_in_repo:
+        assert (
+            repo_type == "dataset" and self.apis[site].uploader._create_repo_fn is None
+        )
+        if site == "cn" and self.fail == path_in_repo:
             raise HTTP(403)
         raw = (
             path_or_fileobj
             if isinstance(path_or_fileobj, bytes)
             else path_or_fileobj.read_bytes()
         )
-        self.events.append(("upload", path_in_repo))
-        self.data[path_in_repo] = raw
+        self.site_events[site].append(("upload", path_in_repo))
+        self.repos.setdefault((site, repo_id), {})[path_in_repo] = raw
 
     def download(
         self,
@@ -69,33 +109,35 @@ class Store:
         force,
         expected_sha256=None,
         file_size=None,
+        site="cn",
     ):
         assert repo_type == "dataset" and force
         assert Path(cache_dir).parent == Path(local_dir)
-        if file_path not in self.data:
+        data = self.repos.get((site, repo_id), {})
+        if file_path not in data:
             raise HTTP(404)
         with self.lock:
             self.dirs.append(str(local_dir))
-            self.events.append(("download", file_path))
+            self.site_events[site].append(("download", file_path))
         path = Path(local_dir) / "payload"
-        path.write_bytes(self.data[file_path])
+        path.write_bytes(data[file_path])
         return path
 
-    def files(self, *, repo_id, repo_type, recursive):
+    def files(self, *, repo_id, repo_type, recursive, site="cn"):
         assert repo_type == "dataset" and recursive
         return [
             SimpleNamespace(path=n, size=len(v), sha256=digest(v), type="blob")
-            for n, v in self.data.items()
+            for n, v in self.repos.get((site, repo_id), {}).items()
         ]
 
-    def drop(self, *, repo_id, repo_type):
-        assert repo_type == "dataset" and repo_id == REPO
-        self.data.clear()
+    def drop(self, *, repo_id, repo_type, site="cn"):
+        assert repo_type == "dataset" and (site, repo_id) in self.repos
+        del self.repos[site, repo_id]
 
-    def delete(self, *, repo_id, repo_type, file_paths):
+    def delete(self, *, repo_id, repo_type, file_paths, site="cn"):
         assert repo_type == "dataset" and 0 < len(file_paths) <= 100
         for name in file_paths:
-            del self.data[name]
+            del self.repos[site, repo_id][name]
         return {"failed_files": []}
 
     @property
@@ -112,12 +154,21 @@ def isolated(monkeypatch, tmp_path):
         raise AssertionError("Network forbidden")
 
     monkeypatch.setattr(socket.socket, "connect", offline)
+    monkeypatch.setattr(socket, "getaddrinfo", offline)
     # Concurrent interpreter runs reuse demo IDs but have independent mock hubs.
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setenv("MODELSCOPE_API_TOKEN", TOKEN)
+    monkeypatch.setenv("MODELSCOPE_API_TOKEN_CN", TOKEN)
+    monkeypatch.setenv("MODELSCOPE_HOME", str(tmp_path / "modelscope"))
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr("modelscope_hub.config._default_config", None)
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
     for key in (
+        "MODELSCOPE_API_TOKEN",
+        "MODELSCOPE_API_TOKEN_AI",
+        "MODELSCOPE_ENDPOINT",
+        "MODELSCOPE_DOMAIN",
+        "MODELSCOPE_PREFER_AI_SITE",
         "MS_RELAY_ENDPOINT",
         "MS_RELAY_NETWORK",
         "ML_INPUT_DIR",
@@ -135,13 +186,23 @@ def isolated(monkeypatch, tmp_path):
 @pytest.fixture
 def store(monkeypatch):
     s = Store()
-
-    def factory(*, token, endpoint):
-        assert token == TOKEN and endpoint in SITES.values()
-        return s.api
-
-    monkeypatch.setattr("modelscope_hub.api.HubApi", factory)
+    monkeypatch.setattr("modelscope_hub.api.HubApi", s.factory)
     return s
+
+
+@pytest.fixture
+def dual_store(store, monkeypatch):
+    monkeypatch.setenv("MODELSCOPE_API_TOKEN_AI", TOKEN_AI)
+    return store
+
+
+def assert_no_tokens(text):
+    for token in TOKENS.values():
+        assert (
+            token not in text
+            and quote(token) not in text
+            and quote(token, safe="") not in text
+        )
 
 
 @pytest.fixture
@@ -149,7 +210,7 @@ def cli(store, capsys):
     def invoke(*args, rc=0):
         code = main([str(v) for v in args] + ["--json"])
         out, err = capsys.readouterr()
-        assert TOKEN not in out + err
+        assert_no_tokens(out + err)
         assert len(out.splitlines()) == 1, (out, err)
         payload = json.loads(out)
         assert code == rc, (code, payload, err)

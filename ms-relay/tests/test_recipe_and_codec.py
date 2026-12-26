@@ -5,7 +5,7 @@ import sys
 
 import pytest
 import zstandard
-from conftest import REPO, TOKEN
+from conftest import REPO, TOKEN, TOKEN_AI
 from test_recipes import BASE
 
 from ms_relay.manifest import digest
@@ -170,12 +170,17 @@ def test_readonly_multi_consume(cli, store, tmp_path, monkeypatch):
     assert (inputs / "images/sub/f").read_bytes() == b"data"
 
 
-@pytest.mark.parametrize("backend", ["module", "cli"])
+@pytest.mark.parametrize(
+    "backend,network", [("module", "direct"), ("cli", "direct"), ("cli", "env")]
+)
 def test_zstd_real_frame_and_damaged_archive(
-    cli, store, tmp_path, src, monkeypatch, backend
+    cli, store, tmp_path, src, monkeypatch, backend, network
 ):
     from ms_relay import packer
 
+    monkeypatch.setenv("MODELSCOPE_API_TOKEN", TOKEN)
+    monkeypatch.setenv("MODELSCOPE_API_TOKEN_AI", TOKEN_AI)
+    common = ["--endpoint", "cn", "--network", network]
     if backend == "module":
         monkeypatch.setattr(packer, "zstd_backend", lambda: zstandard)
     else:
@@ -188,22 +193,42 @@ def test_zstd_real_frame_and_damaged_archive(
                 if argv[2] == "-c"
                 else "ZstdDecompressor().decompress"
             )
-            program = f"import sys,zstandard as z;sys.stdout.buffer.write(z.{operation}(sys.stdin.buffer.read()))"
+            program = (
+                "import sys,os,zstandard as z\n"
+                "assert not any(k.startswith('MODELSCOPE_API_TOKEN') for k in os.environ)\n"
+                f"sys.stdout.buffer.write(z.{operation}(sys.stdin.buffer.read()))"
+            )
             return popen([sys.executable, "-c", program], **kwargs)
 
         monkeypatch.setattr(packer, "zstd_backend", lambda: "zstd")
         monkeypatch.setattr(subprocess, "Popen", simulate)
-    cli("push", src, "--transfer-id", "demo", "--mode", "pack", "--compress", "zstd")
+    cli(
+        "push",
+        src,
+        "--transfer-id",
+        "demo",
+        "--mode",
+        "pack",
+        "--compress",
+        "zstd",
+        *common,
+    )
     m = store.manifest
     part = m["parts"][0]
     path = part["remote_path"]
     raw = store.data[path]
     assert raw.startswith(bytes.fromhex("28b52ffd")) and digest(raw) == part["sha256"]
-    cli("pull", REPO, tmp_path / "good")
+    cli("pull", REPO, tmp_path / "good", *common)
     assert (tmp_path / "good/a").read_bytes() == b"alpha"
     damaged = b"\0" * 4 + raw[4:]
     store.data[path] = damaged
     part["sha256"] = digest(damaged)
     store.alter(m)
-    cli("pull", REPO, tmp_path / "bad", rc=7)
+    cli("pull", REPO, tmp_path / "bad", *common, rc=7)
+    assert os.environ["MODELSCOPE_API_TOKEN_AI"] == TOKEN_AI
+    assert (
+        os.environ["MODELSCOPE_API_TOKEN"]
+        == os.environ["MODELSCOPE_API_TOKEN_CN"]
+        == TOKEN
+    )
     assert not (tmp_path / "bad/a").exists()

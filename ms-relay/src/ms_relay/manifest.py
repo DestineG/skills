@@ -9,7 +9,7 @@ from typing import TypedDict
 from . import __version__
 from .config import MIB, SITES, validate_transfer_id
 from .errors import RelayError, require
-from .guardrails import safe_name, safe_tree
+from .guardrails import checked, safe_name, safe_tree
 
 
 class FileRecord(TypedDict):
@@ -117,6 +117,55 @@ def receipt(m, sha):
         manifest_path=m["remote_prefix"] + "manifest.json",
         manifest_sha256=sha,
     )
+
+
+def read_locator(path, *, resume=False, legacy=False):
+    """Validate the entire local identity before choosing any credentials."""
+    try:
+        file = checked(path)
+        if not file.exists():
+            raise FileNotFoundError
+        require(file.is_file(), "Expected a receipt file")
+        with file.open("rb") as stream:
+            raw = stream.read(MIB + 1)
+        require(len(raw) <= MIB, "Oversized receipt")
+        obj = parse_json(raw)
+    except FileNotFoundError:
+        raise RelayError(5, "Receipt not found") from None
+    site = obj.get("site")
+    require(isinstance(site, str) and site in SITES, "Unknown receipt site")
+    loc = location(
+        site,
+        obj.get("repo_id"),
+        obj.get("transfer_id"),
+        obj.get("repo_mode") == "shared",
+        legacy=legacy,
+    )
+    check_location(obj, loc)
+    if resume and obj.get("state") == "in_progress":
+        require(obj.keys() == loc.keys() | {"state"}, "Invalid resume locator")
+        return loc, None
+    require(
+        obj.keys() == Receipt.__annotations__.keys()
+        and obj["manifest_path"] == loc["remote_prefix"] + "manifest.json"
+        and valid_sha(obj["manifest_sha256"])
+        and obj["mode"] in ("raw", "pack")
+        and all(
+            type(obj[key]) is int and obj[key] >= minimum
+            for key, minimum in (
+                ("total_files", 1),
+                ("total_parts", 1),
+                ("total_source_bytes", 0),
+            )
+        )
+        and max(obj["total_files"], obj["total_parts"]) <= 1000000,
+        "Invalid v1 receipt",
+    )
+    try:
+        require(timestamp(obj["completed_at"]), "Invalid receipt timestamp")
+    except (ValueError, OverflowError):
+        raise RelayError(8, "Invalid receipt timestamp") from None
+    return loc, obj
 
 
 def auto_mode(kind, files):

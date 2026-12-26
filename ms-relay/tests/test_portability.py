@@ -9,6 +9,7 @@ import pytest
 from conftest import HTTP, REPO, TOKEN
 from modelscope_hub.errors import APIError, PermissionDeniedError
 
+from ms_relay.config import ResolvedSite
 from ms_relay.errors import RelayError, SecretRedactor, classify_error, forbidden
 from ms_relay.guardrails import atomic_output, checked
 from ms_relay.hub import Hub
@@ -41,6 +42,7 @@ def test_bad_push_id(cli, store, src, tid):
 def test_pull_legacy(cli, store, pushed, tmp_path, tid):
     repo = "alice/ms-relay-" + tid
     store.alter(dict(store.manifest, transfer_id=tid, repo_id=repo))
+    store.repos["cn", repo] = store.repos.pop(("cn", REPO))
     target = tmp_path / "out"
     cli("pull", repo, target, "--keep-staging")
     assert (target / "a").read_bytes() == b"alpha"
@@ -114,7 +116,7 @@ def test_sdk_temp_under_linked_ancestor(store, tmp_path):
     alias = tmp_path / "alias"
     link_dir(alias, target)
     store.data["manifest.json"] = b"{}"
-    h = Hub(store.api, "cn", "alice")
+    h = Hub(ResolvedSite("cn", TOKEN, "direct"), 60)
     file = h.download(REPO, "manifest.json", alias / "tmp")
     assert file == target / "tmp/payload" and file.read_bytes() == b"{}"
 
@@ -226,7 +228,7 @@ def test_credential_copy(cli, src, tmp_path, store, raw):
     key = tmp_path / "key"
     key.write_bytes(b"\xef\xbb\xbf " + TOKEN.encode() + b"\r\n")
     (src / "image").write_bytes(key.read_bytes() if raw else TOKEN.encode())
-    cli("push", src, "--token-file", key, "--consume", rc=8)
+    cli("push", src, "--token-file", key, "--endpoint", "cn", "--consume", rc=8)
     store.api.whoami.assert_not_called()
     assert (src / "image").exists()
 
@@ -282,11 +284,10 @@ def test_quota_requires_structured_code(field):
 )
 def test_auth_exact(cli, store, msg, body, reject):
     err = APIError(msg, status_code=400, response_body=body)
-    store.api.whoami.side_effect = [err, SimpleNamespace(username="bob")]
-    result = cli("doctor", rc=0 if reject else 4)
-    assert store.api.whoami.call_count == 1 + reject
-    if reject:
-        assert result["site"] == "ai"
+    store.api.whoami.side_effect = err
+    cli("doctor", rc=3 if reject else 4)
+    store.api.whoami.assert_called_once()
+    assert store.calls == [("cn", TOKEN)]
 
 
 @pytest.mark.parametrize("code", ["10010103009", "InvalidAuthentication"])

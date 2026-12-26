@@ -6,7 +6,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 
 from .config import new_id, parse_size
 from .errors import require
-from .guardrails import safe_name
+from .guardrails import checked, safe_name
 from .manifest import repo_name
 from .transfer import write_json
 
@@ -48,7 +48,19 @@ def basename(uri):
 
 
 def recipe(a, c, redactor):
-    token = basename(a.token_uri)
+    require(
+        a.endpoint in ("cn", "ai"),
+        "Offline recipes require --endpoint cn or --endpoint ai. Cannot probe auto",
+        2,
+    )
+    token_uri = getattr(a, f"token_uri_{a.endpoint}") or a.token_uri
+    require(token_uri, f"Provide --token-uri-{a.endpoint} or --token-uri", 2)
+    other = a.token_uri_ai if a.endpoint == "cn" else a.token_uri_cn
+    require(
+        not other or token_uri.casefold() != other.casefold(),
+        "Use different token URIs for cn and ai",
+    )
+    token = basename(token_uri)
     code = basename(a.code_uri)
     roots = [basename(uri) for uri in a.input_root]
     names = [token, RECEIPT, *roots]
@@ -56,11 +68,17 @@ def recipe(a, c, redactor):
         len({n.casefold() for n in names}) == len(names),
         "Ambiguous sandbox basenames",
     )
-    for uri in a.input_root:
-        require(
-            not a.token_uri.casefold().startswith(uri.casefold() + "/"),
-            "Token inside data tree",
-        )
+    for credential in (a.token_uri, a.token_uri_cn, a.token_uri_ai):
+        if credential:
+            basename(credential)
+            require(
+                credential.casefold() != a.code_uri.casefold()
+                and not any(
+                    (credential.casefold() + "/").startswith(uri.casefold() + "/")
+                    for uri in a.input_root
+                ),
+                "Credential overlaps code or data tree",
+            )
     if a.repo:
         repo_name(a.repo)
     if a.namespace:
@@ -135,7 +153,7 @@ def recipe(a, c, redactor):
         return {
             "command": argv,
             "code": a.code_uri,
-            "inputs": [a.token_uri],
+            "inputs": [token_uri],
             "input_roots": a.input_root if push else [],
             "required_outputs": outputs,
             "env": {},
@@ -237,10 +255,15 @@ def recipe(a, c, redactor):
                 [],
             )
             remote.update(
-                deps=["push_colab"], inputs=["@push_colab/" + RECEIPT, a.token_uri]
+                deps=["push_colab"], inputs=["@push_colab/" + RECEIPT, token_uri]
             )
             result = {"push_colab": result, "pull_remote": remote}
     redactor.check(result)
     if a.out:
-        write_json(a.out, result)
+        dest = checked(a.out)
+        require(
+            dest not in {p.resolve() for p in c.credential_paths},
+            "Recipe would overwrite a protected credential path",
+        )
+        write_json(dest, result)
     return result

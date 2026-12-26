@@ -47,15 +47,23 @@ class SecretRedactor:
     )
 
     def __init__(self, token=""):
-        self.secrets = sorted(
-            {token, quote(token), quote(token, safe=""), quote_plus(token)} - {""},
-            key=len,
-            reverse=True,
+        tokens = (token,) if isinstance(token, str) else token
+        forms = set()
+        for value in tokens:
+            if value:
+                forms.update(
+                    (value, quote(value), quote(value, safe=""), quote_plus(value))
+                )
+        self.secrets = sorted(forms, key=len, reverse=True)
+        self._known = (
+            re.compile("|".join(map(re.escape, self.secrets)), re.IGNORECASE)
+            if self.secrets
+            else None
         )
 
     def scrub(self, text):
-        for item in self.secrets:
-            text = re.sub(re.escape(item), "[REDACTED]", text, flags=re.IGNORECASE)
+        if self._known:
+            text = self._known.sub("[REDACTED]", text)
         return self.pattern.sub("[REDACTED]", text)
 
     def check(self, obj):
@@ -191,14 +199,18 @@ def make_success_payload(cmd, data, duration_s):
     return {"ok": True, "cmd": cmd, "data": data, "duration_s": round(duration_s, 3)}
 
 
+def error_details(error):
+    return {
+        "class": error.error_class.value,
+        "message": str(error),
+        "retryable": error.retryable,
+    }
+
+
 def make_error_payload(cmd, error):
     return dict(
         ok=False,
         cmd=cmd,
         **({"data": error.data} if error.data is not None else {}),
-        error={
-            "class": error.error_class.value,
-            "message": str(error),
-            "retryable": error.retryable,
-        },
+        error=error_details(error),
     )

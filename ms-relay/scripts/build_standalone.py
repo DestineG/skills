@@ -14,6 +14,7 @@ MODULES = [
     "guardrails",
     "manifest",
     "hub",
+    "routing",
     "packer",
     "transfer",
     "recipes",

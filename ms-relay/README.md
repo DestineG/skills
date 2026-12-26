@@ -8,15 +8,15 @@
 
 ```powershell
 uv sync --project ms-relay --dev
-uv run --project ms-relay ms-relay doctor --json
-uv run --project ms-relay ms-relay push .\images --transfer-id demo1234 --dry-run --json
-uv run --project ms-relay ms-relay push .\images --transfer-id demo1234 --receipt-out .\relay_receipt.json --json
+uv run --project ms-relay ms-relay doctor --endpoint auto --json
+uv run --project ms-relay ms-relay push .\images --endpoint cn --transfer-id demo1234 --dry-run --json
+uv run --project ms-relay ms-relay push .\images --endpoint cn --transfer-id demo1234 --receipt-out .\relay_receipt.json --json
 uv run --project ms-relay ms-relay status --from-receipt .\relay_receipt.json --json
 uv run --project ms-relay ms-relay pull .\restored --from-receipt .\relay_receipt.json --workers 4 --json
 uv run --project ms-relay ms-relay clean --from-receipt .\relay_receipt.json --json
 ```
 
-最后一条只列计划。检查站点、仓名、ID、路径和其他接收方需求后才加 `--yes`。默认临时私有仓为 `<username>/ms-relay-demo1234`。指定 `--repo alice/transfer` 则使用共享仓的 `relays/demo1234/`，后续以 `alice/transfer:demo1234` 寻址。共享仓可用 `ls --repo alice/transfer` 枚举。TARGET 与 `--from-receipt` 互斥。
+最后一条只列计划。检查站点、仓名、ID、路径和其他接收方需求后才加 `--yes`。没有配置站点默认仓时，临时私有仓为 `<username>/ms-relay-demo1234`。指定 `--repo alice/transfer` 则使用共享仓的 `relays/demo1234/`，后续以 `alice/transfer:demo1234` 寻址。TARGET 与 `--from-receipt` 互斥。
 
 ### 单文件双向示例
 
@@ -31,18 +31,43 @@ uv run --project ms-relay ms-relay clean --from-receipt .\relay_receipt.json --j
 
 ## 配置与网络
 
-凭据从高到低依次为 `--token-file`、`MODELSCOPE_API_TOKEN`、`~/.config/ms-relay/config.toml` 中的 `token_file` 或 `token`、`~/.config/ms-relay/token.txt`。配置中的相对凭据路径按配置目录解析。禁止把明文放在命令行、注释、数据树、提交记录或任务配置。可用 `--config` 指定 TOML 文件。
+在 `~/.config/ms-relay/config.toml` 中为每个站点配置独立凭据。只用一站时，省略另一站的表和凭据即可。可用 `--config` 另选 TOML 文件。表内相对路径从该文件所在目录解析。
 
 ```toml
-token_file = "token.txt"
 endpoint = "auto"
 network = "direct"
-default_repo = "alice/transfer"
+
+[sites.cn]
+token_file = "token_cn.txt"
+default_repo = "alice_cn/transfer"
+
+[sites.ai]
+token_file = "token_ai.txt"
+default_repo = "alice_global/transfer"
 ```
 
-- `--endpoint` 覆盖 `MS_RELAY_ENDPOINT` 和配置。auto 用只读 whoami 探测 cn，只有明确拒绝 Token 的 400/401 才试 ai。超时、5xx、429 不切站。回执和远端清单都必须匹配站点。多站同名任务建议固定 `--endpoint cn` 或 `--endpoint ai`。
-- `--network` 覆盖 `MS_RELAY_NETWORK` 和配置。默认 direct 屏蔽环境、WinINET 代理和 requests 会话继承。env 保留系统策略。隔离为进程级，建议每个命令单独进程。API 超时默认 60 秒。SDK 可能另有内部重试。
-- `doctor` 报告版本、凭据来源、脱敏预览、用户名和代理状态。用 `-v` 将诊断栈写到 stderr。
+| 站点 | 凭据优先级，从左到右 |
+|---|---|
+| cn | `--token-file-cn` → `MODELSCOPE_API_TOKEN_CN` → `sites.cn.token_file` → `sites.cn.token` → `~/.config/ms-relay/token_cn.txt` |
+| ai | `--token-file-ai` → `MODELSCOPE_API_TOKEN_AI` → `sites.ai.token_file` → `sites.ai.token` → `~/.config/ms-relay/token_ai.txt` |
+
+从旧配置迁移时，把顶层的 `token_file`、`token`、`default_repo` 移入相应站点表。旧的 `token.txt` 仍受上传保护，不能用于自动认证。通用 `--token-file` 或 `MODELSCOPE_API_TOKEN` 仅在命令行显式指定 `--endpoint cn` 或 `--endpoint ai` 时绑定到该站。同一层内站点专用值优先，命令行优先于环境变量。两站令牌相同会退出 8。凭据文件应置于源树之外，禁止把明文放在参数、注释、提交记录或任务配置中。
+
+### 选站与查询
+
+```powershell
+ms-relay doctor --endpoint auto --json
+ms-relay push .\images --endpoint auto --receipt-out .\images.json
+ms-relay ls --endpoint cn --repo alice_cn/transfer
+ms-relay ls --all-sites --json
+ms-relay status --from-receipt .\images.json
+```
+
+- `--endpoint` 覆盖 `MS_RELAY_ENDPOINT` 和配置。新推送在 auto 下只有一个凭据时直连该站。两站均配置时并行执行只读 `whoami()`，不重试，合计最多等待 `min(5 秒, --timeout)`。两站可用时选往返耗时较低的一站，差距小于 50 ms 时选 cn。仅一站可用时选该站，查看 `sites` 中另一站的诊断。上传一旦选站，后续错误均在原站处理。每次推送只写一站，不做跨站镜像。
+- `doctor --endpoint auto` 报告各站认证结果、凭据来源、用户名、耗时、SDK 版本与代理状态，不显示令牌尾号。推荐站点见 `site`、`endpoint`，原因见 `selection_reason`。可固定站点单独诊断。
+- 共享仓由 `--repo` 或该站的 `default_repo` 指定，`--namespace` 可显式选择临时仓。双站 auto 下 `ls` 须指定站点或 `--all-sites`。后者按 `sites.cn.transfers` 和 `sites.ai.transfers` 分组，使用各自的默认仓，或对两站使用同一个 `--repo` 名称。
+- 双站 auto 下，`pull`、`status`、`clean` 用完整回执定位，直接提供 TARGET 时须固定站点。回执优先于默认站点和默认仓库。显式站点与回执冲突时在联网前退出 8，缺少该站凭据时退出 3。两站同名仓库彼此独立。
+- `--network` 覆盖 `MS_RELAY_NETWORK` 和配置。默认 direct 屏蔽环境、WinINET 代理和 requests 会话继承。env 保留系统代理。两种模式均在启动探测线程、压缩进程和下载进程前移除三个令牌环境变量，退出后恢复。隔离为进程级，建议每个命令单独进程。API 超时默认 60 秒。用 `-v` 将诊断栈写到 stderr。
 
 ## 传输与恢复
 
@@ -50,9 +75,10 @@ default_repo = "alice/transfer"
 
 - `push` 扫描并冻结文件身份和摘要。auto 对单文件、至多 20 个文件且嵌套不超过 3 层、低于 1 MiB 的文件至多 10 个的目录使用 raw。其他目录采用 PAX tar。仅传普通文件，空目录不保留。单个文件超过卷上限时分成数字切片，即使在 pack 中也用原始切片。业务文件与控制清单物理隔离。
 - `--part-size` 默认 2GiB，范围 1MiB 到 50GiB，按未压缩字节规划。仅 pack 可用 `--compress gzip` 或 `zstd`。zstd 依次探测 compression.zstd、zstandard、zstd 命令。临时目录一次保留一卷，预留头部、10% 和 64 MiB。每卷确认后发布清单，末卷直接进入 complete。
-- 相同源、ID、站点、可见性和分卷参数重新执行即可续传。`--no-resume` 拒绝复用清单。缺少未提交卷的源文件会中止。已提交卷在远端缺失或大小、已提供的 SHA 异常时停止，避免覆盖异常状态。
+- 自动生成 ID 可用于双站 auto 的新推送。手工给出 `--transfer-id` 时请固定 `--endpoint cn` 或 `--endpoint ai`，或用 `--resume-from` 锁定原任务。确认只新建时可以加 `--no-resume`，它拒绝复用已有清单。缺少未提交卷的源文件会中止。已提交卷在远端缺失或大小、已提供的 SHA 异常时停止。
 - 推送临时目录按站点、仓库、远端前缀和 ID 隔离。共用同一临时目录时，同一传输的并发写入会以 8 退出。结束后释放系统锁并保留空的 `.active.lock`，请勿在推送期间删除它。不同机器或不同临时目录之间仍需自行保证单写。
-- 使用 `--consume` 时请指定源树之外的 `--receipt-out`。首次删源前会原子写入 `state=in_progress` 的定位信息，成功后替换为可供 `--from-receipt` 使用的完整回执。中断后从临时回执或失败 JSON 的 `data.transfer_id` 找回原 ID，先用 `status owner/ms-relay-ID` 核对，再用原命令加 `--resume --transfer-id 原ID` 重跑。即使源已全部消费，也要保留原路径参数并显式传这两个选项。勿换新 ID。重跑只清除当前 ID 的计划残卷，保留其他任务的临时文件。
+- 建议每次推送都指定源树外的 `--receipt-out`，双站 auto 加 `--consume` 时必填。首次远端写入前原子保存 `state=in_progress` 定位文件，成功后替换为完整 v1 回执。只有完整回执可用于 `--from-receipt`。
+- 中断后可执行 `ms-relay push .\images --resume-from .\images.json --receipt-out .\images.json`，沿用原源路径、可见性、分卷和消费选项。定位文件或完整回执锁定站点、仓库、模式、ID 和前缀。也可以按失败 JSON 中的 `resume_hint` 指定原站、仓库和 `--resume --transfer-id 原ID`。这两种显式续传都要求原清单存在，原站不可达时停止。若在首个检查点前失败，先在原站核对仓库和清单，再决定是否按原站和 ID 启动新推送。源已全部消费时仍保留原路径参数。
 - **不可逆**的 `--consume` 只用于已获授权的可写临时源。先用 `--consume --dry-run` 检查清单。每个文件所有卷上传并确认清单后再校验身份与内容，逐文件 unlink。失败前已消费的文件不会回滚。根目录、工作目录及祖先、家目录、Drive、只读沙箱、链接和重复身份均受保护。远端副本仍需独立备份。
 - `--consume` 在删源前核验每卷 SHA-256。列表缺少哈希时会回读，需额外流量和单卷临时空间。无法验证时保留尚未消费的源文件。
 - `pull` 默认并发下载 4 卷，可选 1 到 16。每卷独立运行，`--stall-timeout` 默认 180 秒。只有载荷字节数超过历史最高值才重置计时，收齐后合并与校验另有一次两倍时长的宽限期。超时先终止并回收子进程，再清理和重试。瞬时错误及下载损坏默认重试 3 次。清单读取和列表查询同样遵循 `--retries`。
@@ -73,11 +99,13 @@ default_repo = "alice/transfer"
 
 配方默认用 `python3`。Windows 节点仅有 `python.exe` 时，在生成配方的命令中加 `--python python`。此选项作用于配方的所有节点。`--prep-cmd` 和 `--ensure-modelscope` 需要 POSIX `sh`，原生 Windows 可预装依赖并使用直接执行的配方。
 
+离线配方必须显式指定 `--endpoint cn` 或 `--endpoint ai`。提供 `--token-uri-cn`、`--token-uri-ai` 时只挂载所选站点的凭据，缺少对应参数时可用 `--token-uri` 指定该站凭据。Colab → AutoDL 跨境中转建议两端固定 `--endpoint cn`，确认两端均能访问同一私有仓并获准传输数据。自动探测只反映发起端的链路。
+
 ```powershell
-uv run --project ms-relay ms-relay recipe drive-to-ms --input-root store://data/images --token-uri store://private/auth.txt --transfer-id demo1234 --out push.json
-uv run --project ms-relay ms-relay recipe preprocess-to-ms --input-root store://data/images --token-uri store://private/auth.txt --prep-cmd 'mkdir -p payload && cp -r ../inputs/images payload/ && chmod -R u+w payload' --out prep.json
-uv run --project ms-relay ms-relay recipe ms-to-drive --token-uri store://private/auth.txt --namespace alice --transfer-id demo1234 --out pull.json
-uv run --project ms-relay ms-relay recipe colab-to-remote --input-root store://data/images --token-uri store://private/auth.txt --push-needs T4 --pull-needs A100 --disk-gb 120 --pull-dest /home/alice/work/datasets/demo1234 --out workflow.json
+uv run --project ms-relay ms-relay recipe drive-to-ms --endpoint cn --input-root store://data/images --token-uri-cn store://private/auth-cn.txt --transfer-id demo1234 --out push.json
+uv run --project ms-relay ms-relay recipe preprocess-to-ms --endpoint ai --input-root store://data/images --token-uri-ai store://private/auth-ai.txt --prep-cmd 'mkdir -p payload && cp -r ../inputs/images payload/ && chmod -R u+w payload' --out prep.json
+uv run --project ms-relay ms-relay recipe ms-to-drive --endpoint cn --token-uri store://private/auth-cn.txt --namespace alice --transfer-id demo1234 --out pull.json
+uv run --project ms-relay ms-relay recipe colab-to-remote --endpoint cn --input-root store://data/images --token-uri-cn store://private/auth-cn.txt --push-needs T4 --pull-needs A100 --disk-gb 120 --pull-dest /home/alice/work/datasets/demo1234 --out workflow.json
 ml-orch-v2 --json plan GRANT '@push.json'
 ml-orch-v2 --json wf plan GRANT '@workflow.json'
 ```
@@ -86,7 +114,7 @@ ml-orch-v2 --json wf plan GRANT '@workflow.json'
 
 ms-to-drive 和 colab-to-remote 支持将 `--workers`、`--stall-timeout`、`--merge` 传给拉取步骤。生成的包装脚本透传子命令退出码。ms-to-drive 在拉取成功后归档，排除暂存目录。
 
-示例假设 Grant 含 Colab T4 和远端 A100。替换 GRANT、硬件名和路径，接收偏好 `--pull-needs` 必填。硬件偏好不能唯一指定机器时，请先核对可选设备和各自的挂载点。`wf plan` 检查模板、依赖和输入树，具体任务另用 `plan` 核验存储可达性、预算和磁盘。跨机配方自动带 `--require-persistent-dest`，接收端按本机语义拒绝相对路径、工作目录和 ML 沙箱路径。请确认该目录在任务结束后仍挂载。多根复制只调整副本权限。预处理命令需要可信，凭据副本检测只覆盖原文件和去空白后令牌的完整字节匹配。
+示例假设 Grant 含 Colab T4 和远端 A100。替换 GRANT、硬件名和路径，接收偏好 `--pull-needs` 必填。硬件偏好不能唯一指定机器时，请先核对可选设备和各自的挂载点。`wf plan` 检查模板、依赖和输入树，具体任务另用 `plan` 核验存储可达性、预算和磁盘。跨机配方自动带 `--require-persistent-dest`，接收端按本机语义拒绝相对路径、工作目录和 ML 沙箱路径。请确认该目录在任务结束后仍挂载。多根复制只调整副本权限。预处理命令需要可信。推送会检查两站已知凭据的路径、硬链接、完整副本，并流式检查载荷中的明文和 URL 编码形式。请勿依赖扫描来识别压缩包内或经其他编码处理的密钥。
 
 ## 自动化与开发
 

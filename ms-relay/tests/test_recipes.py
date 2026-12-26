@@ -19,11 +19,64 @@ BASE = [
     "store://data/images",
     "--transfer-id",
     "demo",
+    "--endpoint",
+    "cn",
 ]
 ORCH = Path(
     os.getenv("ML_ORCH_V2_SRC")
     or Path(__file__).resolve().parents[3] / "ml-orchestrator-v2" / "src"
 )
+
+
+@pytest.mark.parametrize("site,other", [("cn", "ai"), ("ai", "cn")])
+def test_only_matching_uri_is_mounted(cli, dual_store, site, other, tmp_path):
+    out = tmp_path / "task.json"
+    dag = cli(
+        "recipe",
+        "colab-to-remote",
+        "--endpoint",
+        site,
+        "--token-uri-cn",
+        "store://private/cn-only",
+        "--token-uri-ai",
+        "store://private/ai-only",
+        "--token-uri",
+        "store://private/fallback",
+        "--input-root",
+        "store://data/images",
+        "--pull-needs",
+        "A100",
+        "--pull-dest",
+        "/mnt/datasets/demo",
+        "--out",
+        out,
+    )
+    assert not dual_store.calls
+    assert dag == json.loads(out.read_bytes())
+    assert other + "-only" not in json.dumps(dag) and "fallback" not in json.dumps(dag)
+    for node in dag.values():
+        command = node["command"]
+        assert command[command.index("--endpoint") + 1] == site
+        assert command[command.index("--token-file") + 1] == f"../inputs/{site}-only"
+        assert [k for k in node["inputs"] if k.startswith("store://")] == [
+            f"store://private/{site}-only"
+        ]
+
+
+def test_recipe_must_be_pinned_and_credential_outside_data(cli, dual_store):
+    base = [
+        "recipe",
+        "drive-to-ms",
+        "--input-root",
+        "store://data/images",
+        "--token-uri-cn",
+        "store://private/cn-only",
+    ]
+    for args in ([], ["--endpoint", "auto"], ["--endpoint", "ai"]):
+        assert "--" in cli(*base, *args, rc=2)["message"]
+    for uri in ("store://data/images/other-key", "store://private/cn-only"):
+        cli(*base, "--endpoint", "cn", "--token-uri-ai", uri, rc=8)
+    assert not dual_store.calls
 
 
 def make(cli, kind, *extra, rc=0):
@@ -37,6 +90,8 @@ def make(cli, kind, *extra, rc=0):
             "alice",
             "--transfer-id",
             "demo",
+            "--endpoint",
+            "cn",
             *extra,
             rc=rc,
         )
@@ -218,6 +273,8 @@ def test_guards(cli):
     cli(
         "recipe",
         "ms-to-drive",
+        "--endpoint",
+        "cn",
         "--token-uri",
         BASE[3],
         "--repo",

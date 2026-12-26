@@ -193,11 +193,12 @@ def test_unlink_revalidation(cli, src, store):
 def test_no_unverified_unlink(cli, store, src, failure):
     def upload(**kw):
         name = kw["path_in_repo"]
-        if name == "manifest.json" and name in store.data and failure == "checkpoint":
+        data = store.repos.setdefault(("cn", kw["repo_id"]), {})
+        if name == "manifest.json" and name in data and failure == "checkpoint":
             raise HTTP(403)
         store.upload(**kw)
         if name.endswith(".part") and failure != "checkpoint":
-            store.data[name] = b"other" if failure == "sha" else b""
+            data[name] = b"other" if failure == "sha" else b""
 
     store.api.upload_file.side_effect = upload
     cli(
@@ -296,5 +297,5 @@ def test_secrets(cli, store, src, tmp_path):
     cli("push", src, "--token", TOKEN, rc=2)
     key = src / "key"
     key.write_text(TOKEN)
-    cli("push", src, "--token-file", key, rc=8)
+    cli("push", src, "--token-file", key, "--endpoint", "cn", rc=8)
     store.api.create_repo.assert_not_called()

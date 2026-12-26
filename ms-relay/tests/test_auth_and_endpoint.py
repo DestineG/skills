@@ -1,72 +1,150 @@
 from types import SimpleNamespace
 
 import pytest
-from conftest import HTTP, REPO, TOKEN
-from modelscope_hub.api import HubApi
+from conftest import HTTP, REPO, TOKEN, TOKEN_AI, TOKENS, assert_no_tokens
 from modelscope_hub.errors import AuthenticationError
 
-from ms_relay.config import SITES, Config
+from ms_relay.config import SITES, Config, ResolvedSite
 from ms_relay.hub import Hub
 from ms_relay.standalone_entry import arguments
 
 
-def test_priority(monkeypatch, tmp_path):
+@pytest.mark.parametrize("site", ["cn", "ai"])
+def test_priority(monkeypatch, tmp_path, site):
     home = tmp_path / ".config" / "ms-relay"
     home.mkdir(parents=True)
     cfg = home / "config.toml"
-    file = home / "token.txt"
-    file.write_text("fallback")
+    file = tmp_path / "explicit"
+    file.write_text("selected")
     (home / "alt").write_text("alternate")
-    cfg.write_text('token_file="alt"\ntoken="inline"\nnetwork="env"')
+    cfg.write_text(
+        f'network="env"\n[sites.{site}]\ntoken_file="alt"\ntoken="inline"\n'
+        f'default_repo="alice/{site}"'
+    )
+    env = f"MODELSCOPE_API_TOKEN_{site.upper()}"
+    monkeypatch.setenv(env, TOKENS[site])
 
     def load(*args):
-        return Config.load(arguments(["doctor", *map(str, args)]))
+        return Config.load(arguments(["doctor", *map(str, args)])).resolve(site)
 
-    assert load("--token-file", file).token == "fallback"
-    assert load().token == TOKEN
-    monkeypatch.delenv("MODELSCOPE_API_TOKEN")
+    assert load("--token-file-" + site, file).token == "selected"
+    assert load("--endpoint", site, "--token-file", file).token == "selected"
+    assert load().token == TOKENS[site] and load().source == env
+    assert load().default_repo == "alice/" + site
+    monkeypatch.delenv(env)
     assert load().token == "alternate" and load().network == "env"
-    cfg.write_text('token="inline"')
+    cfg.write_text(f'[sites.{site}]\ntoken="inline"')
     assert load().token == "inline"
-    cfg.unlink()
-    assert load().token == "fallback"
+
+
+@pytest.mark.parametrize("site", ["cn", "ai"])
+def test_only_bound_site(cli, store, monkeypatch, site):
+    monkeypatch.delenv("MODELSCOPE_API_TOKEN_CN")
+    source = "MODELSCOPE_API_TOKEN_" + site.upper()
+    monkeypatch.setenv(source, TOKENS[site])
+    result = cli("doctor", "--endpoint", "auto")
+    assert result["site"] == site and result["endpoint"] == SITES[site]
+    assert result["selection_reason"] == "single_site"
+    assert result["network"] == "direct" and result["proxy_bypassed"]
+    assert set(result["sites"]) == {site}
+    details = result["sites"][site]
+    assert details["ok"] and details["authenticated"]
+    assert details["username"] == ("alice" if site == "cn" else "bob")
+    assert details["token_source"] == source
+    assert "token_preview" not in details and "token_preview" not in result
+    assert store.calls == [(site, TOKENS[site])]
+    store.apis[site].login.assert_not_called()
+
+
+@pytest.mark.parametrize("site", ["cn", "ai"])
+def test_explicit_only_uses_selected_token(cli, dual_store, site):
+    result = cli("doctor", "--endpoint", site)
+    assert result["site"] == site and result["selection_reason"] == "explicit"
+    assert dual_store.calls == [(site, TOKENS[site])]
+    dual_store.apis[site].whoami.side_effect = HTTP(401)
+    cli("doctor", "--endpoint", site, rc=3)
+    assert dual_store.calls == [(site, TOKENS[site])] * 2
+
+
+@pytest.mark.parametrize("source,rc", [("env", 3), ("file", 2)])
+def test_unbound_credential_requires_cli_endpoint(
+    cli, store, monkeypatch, tmp_path, source, rc
+):
+    monkeypatch.delenv("MODELSCOPE_API_TOKEN_CN")
+    monkeypatch.setenv("MS_RELAY_ENDPOINT", "ai")
+    args = ["doctor"]
+    if source == "env":
+        monkeypatch.setenv("MODELSCOPE_API_TOKEN", TOKEN_AI)
+    else:
+        key = tmp_path / "generic-key"
+        key.write_text(TOKEN_AI)
+        args.extend(["--token-file", key])
+    cli(*args, rc=rc)
+    cli(*args, "--endpoint", "auto", rc=rc)
+    assert not store.calls
+    result = cli(*args, "--endpoint", "ai")
+    assert result["site"] == "ai" and store.calls == [("ai", TOKEN_AI)]
+
+
+def test_missing_site_does_not_borrow_other_credential(cli, store):
+    cli("doctor", "--endpoint", "ai", rc=3)
+    assert not store.calls
 
 
 @pytest.mark.parametrize(
-    "err,rc,count",
+    "err,rc",
     [
-        (HTTP(400, "Token rejected"), 0, 2),
-        (HTTP(401), 0, 2),
-        (HTTP(403), 3, 1),
-        (HTTP(400, "quota"), 4, 1),
-        (HTTP(503), 6, 1),
-        (TimeoutError(), 6, 1),
-        (HTTP(429), 6, 1),
-        (AuthenticationError("Token rejected"), 3, 1),
-        (AuthenticationError("HTTP 401 in text only"), 3, 1),
+        (HTTP(400, "Token rejected"), 3),
+        (HTTP(401), 3),
+        (HTTP(403), 3),
+        (HTTP(400, "quota"), 4),
+        (HTTP(503), 6),
+        (TimeoutError(), 6),
+        (HTTP(429), 6),
+        (AuthenticationError("Token rejected"), 3),
+        (AuthenticationError("HTTP 401 in text only"), 3),
     ],
 )
-def test_site(cli, store, monkeypatch, err, rc, count):
-    calls = []
-
-    def factory(*, token, endpoint):
-        assert token == TOKEN
-        calls.append(endpoint)
-        return store.api
-
-    monkeypatch.setattr("modelscope_hub.api.HubApi", factory)
-    store.api.whoami.side_effect = [err, SimpleNamespace(username="me")]
-    data = cli("doctor", rc=rc)
-    assert calls == list(SITES.values())[:count]
-    if not rc:
-        assert data["site"] == "ai" and data["proxy_bypassed"]
+def test_single_credential_never_tried_on_other_site(cli, store, err, rc):
+    store.api.whoami.side_effect = err
+    cli("doctor", rc=rc)
+    assert store.calls == [("cn", TOKEN)]
+    store.api.whoami.assert_called_once()
+    store.apis["ai"].whoami.assert_not_called()
     store.api.login.assert_not_called()
 
 
-def test_rejected(cli, store):
-    store.api.whoami.side_effect = HTTP(401)
-    cli("doctor", rc=3)
-    assert store.api.whoami.call_count == 2
+@pytest.mark.parametrize("failed,healthy", [("cn", "ai"), ("ai", "cn")])
+@pytest.mark.parametrize("err", [HTTP(401), TimeoutError()])
+def test_fallback_only_with_independent_credentials(
+    cli, dual_store, failed, healthy, err
+):
+    dual_store.apis[failed].whoami.side_effect = err
+    data = cli("doctor", "--endpoint", "auto")
+    assert data["site"] == healthy and data["endpoint"] == SITES[healthy]
+    assert data["selection_reason"] == "fallback_only_healthy"
+    assert set(data["sites"]) == {"cn", "ai"}
+    bad = data["sites"][failed]
+    good = data["sites"][healthy]
+    assert not bad["ok"] and not bad["authenticated"] and bad["error"]
+    assert good["ok"] and good["authenticated"] and good["rtt_ms"] >= 0
+    assert good["username"] == ("alice" if healthy == "cn" else "bob")
+    assert sorted(dual_store.calls) == sorted(TOKENS.items())
+    for site, api in dual_store.apis.items():
+        assert (
+            data["sites"][site]["token_source"]
+            == "MODELSCOPE_API_TOKEN_" + site.upper()
+        )
+        api.whoami.assert_called_once()
+        api.login.assert_not_called()
+
+
+@pytest.mark.parametrize("err,rc", [(HTTP(401), 3), (TimeoutError(), 6)])
+def test_neither_site_available(cli, dual_store, err, rc):
+    for api in dual_store.apis.values():
+        api.whoami.side_effect = err
+    cli("doctor", rc=rc)
+    assert sorted(dual_store.calls) == sorted(TOKENS.items())
 
 
 @pytest.mark.parametrize(
@@ -84,8 +162,8 @@ def test_visibility(cli, store, src, repo, vis):
 
 
 def test_real_sdk_never_recreates(monkeypatch):
-    api = HubApi(endpoint=SITES["cn"], token=TOKEN)
-    h = Hub(api, "cn", "alice")
+    h = Hub(ResolvedSite("cn", TOKEN, "direct"), 60)
+    api = h.api
     monkeypatch.setattr(
         api,
         "get_repo",
@@ -105,7 +183,8 @@ def test_real_sdk_never_recreates(monkeypatch):
 
 
 def test_real_pagination(monkeypatch):
-    api = HubApi(endpoint=SITES["ai"], token=TOKEN)
+    h = Hub(ResolvedSite("ai", TOKEN_AI, "direct"), 60)
+    api = h.api
     pages = []
 
     def page(url, params, **kw):
@@ -117,18 +196,26 @@ def test_real_pagination(monkeypatch):
 
     monkeypatch.setattr(api.legacy, "_request_repo_tree", page)
     monkeypatch.setattr(api.legacy, "_json_data", lambda x: x)
-    assert len(Hub(api, "ai", "alice").files(REPO)) == 201
+    assert len(h.files(REPO)) == 201
     assert pages == [1, 2]
 
 
-def test_cross_site(cli, store, pushed, tmp_path):
+def test_cross_site(cli, store, pushed, tmp_path, monkeypatch):
+    # A valid CN manifest copied to the same repo name on AI must not be trusted.
+    monkeypatch.setenv("MODELSCOPE_API_TOKEN_AI", TOKEN_AI)
+    store.repos["ai", REPO] = store.data.copy()
+    store.calls.clear()
     for cmd in ("clean", "status", "pull"):
         cli(cmd, REPO, *([tmp_path] if cmd == "pull" else []), "--endpoint", "ai", rc=8)
-    store.api.delete_repo.assert_not_called()
+    assert store.calls == [("ai", TOKEN_AI)] * 3
+    for api in store.apis.values():
+        api.delete_repo.assert_not_called()
+        api.delete_files.assert_not_called()
 
 
 def test_real_creation_and_visibility(monkeypatch):
-    api = HubApi(endpoint=SITES["cn"], token=TOKEN)
+    h = Hub(ResolvedSite("cn", TOKEN, "direct"), 60)
+    api = h.api
     requests = []
 
     def create(repo_type, body):
@@ -141,22 +228,24 @@ def test_real_creation_and_visibility(monkeypatch):
         "get_dataset",
         lambda *a: {"id": REPO, "private": True, "visibility": "private"},
     )
-    Hub(api, "cn", "alice").prepare(REPO, "private")
+    h.prepare(REPO, "private")
     assert requests[0][0] == "dataset"
     assert requests[0][1]["Visibility"] == 1
 
 
-def test_logging_redaction(cli, store, caplog):
+def test_logging_redaction(cli, dual_store, caplog):
     import logging
     from urllib.parse import quote
 
     def whoami():
-        logging.getLogger(__name__).warning("%s %s", TOKEN, quote(TOKEN, safe=""))
-        raise HTTP(401, TOKEN)
+        for token in TOKENS.values():
+            logging.getLogger(__name__).warning("%s %s", token, quote(token, safe=""))
+        raise HTTP(401, TOKEN_AI)
 
-    store.api.whoami.side_effect = whoami
-    cli("doctor", "-v", rc=3)
-    assert TOKEN not in caplog.text and quote(TOKEN, safe="") not in caplog.text
+    dual_store.api.whoami.side_effect = whoami
+    cli("doctor", "--endpoint", "cn", "-v", rc=3)
+    assert "[REDACTED]" in caplog.text
+    assert_no_tokens(caplog.text)
 
 
 def test_config_env_priority(tmp_path, monkeypatch):

@@ -6,6 +6,8 @@ import requests
 
 from ms_relay.network import network_isolation
 
+TOKENS = ("MODELSCOPE_API_TOKEN", "MODELSCOPE_API_TOKEN_CN", "MODELSCOPE_API_TOKEN_AI")
+
 
 def proxy_functions():
     return (
@@ -23,9 +25,12 @@ def test_wininet(monkeypatch, mode):
     monkeypatch.setattr(urllib.request, "getproxies", fake)
     monkeypatch.setenv("HtTp_PrOxY", "http://vpn")
     monkeypatch.setenv("all_proxy", "http://vpn")
+    for key in TOKENS:
+        monkeypatch.setenv(key, "value-" + key)
     before = dict(os.environ)
     original = proxy_functions()
     with pytest.raises(RuntimeError), network_isolation(mode):
+        assert all(key not in os.environ for key in TOKENS)
         if mode == "direct":
             assert (
                 not urllib.request.getproxies()
@@ -44,7 +49,7 @@ def test_wininet(monkeypatch, mode):
                 assert not session.trust_env and session.proxies == {}
         else:
             assert (
-                dict(os.environ) == before
+                dict(os.environ) == {k: v for k, v in before.items() if k not in TOKENS}
                 and urllib.request.getproxies() == fake()
                 and requests.Session().trust_env
             )
@@ -54,6 +59,23 @@ def test_wininet(monkeypatch, mode):
         and urllib.request.getproxies is fake
         and proxy_functions() == original
     )
+
+
+@pytest.mark.parametrize("mode", ["env", "direct"])
+def test_nested_tokens_restored_exactly(monkeypatch, mode):
+    monkeypatch.delenv(TOKENS[0], raising=False)
+    monkeypatch.setenv(TOKENS[1], "cn-marker")
+    monkeypatch.setenv(TOKENS[2], "")
+    with network_isolation(mode):
+        assert all(key not in os.environ for key in TOKENS)
+        os.environ[TOKENS[0]] = "temporary"
+        with pytest.raises(KeyboardInterrupt), network_isolation(mode):
+            assert all(key not in os.environ for key in TOKENS)
+            os.environ[TOKENS[2]] = "unexpected"
+            raise KeyboardInterrupt
+        assert os.environ[TOKENS[0]] == "temporary"
+        assert TOKENS[2] not in os.environ
+    assert [os.getenv(key) for key in TOKENS] == [None, "cn-marker", ""]
 
 
 def test_nested_direct_restores_only_proxy_state(monkeypatch):

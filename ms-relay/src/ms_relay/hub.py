@@ -2,9 +2,11 @@
 
 import tempfile
 import time
+from inspect import signature
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
-from .config import SITES
+from .config import SITES, ResolvedSite
 from .errors import RelayError, auth_rejected, classify_error, http_status, require
 from .guardrails import checked
 
@@ -20,37 +22,162 @@ def retry(fn, count, corrupt=False):
             time.sleep(min(2**n, 30))
 
 
-def connect(config, timeout):
+def _https_host(url):
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+    except ValueError:
+        raise RelayError(8, "Invalid SDK request URL") from None
+    require(
+        parsed.scheme == "https"
+        and host
+        and parsed.netloc.lower() in (host, f"{host}:443"),
+        "Unexpected SDK request origin",
+    )
+    return host
+
+
+def _bind_session(session, resolved, *, downloads=False):
+    """Check the prepared request on every hop, including LFS upload URLs."""
+    origin = _https_host(SITES[resolved.site])
+    lfs = f"lfs.modelscope.{resolved.site}"
+    peer = "modelscope.ai" if resolved.site == "cn" else "modelscope.cn"
+    send = session.send
+
+    def redirect(request, response):
+        # Requests may rebuild domainless SDK cookies even after changing hosts.
+        source = getattr(response.request, "_relay_source", response.url)
+        request._relay_source = source
+        if _https_host(request.url) != _https_host(source):
+            request.headers.pop("Authorization", None)
+            request.headers.pop("Cookie", None)
+
+    def guarded_send(request, **kwargs):
+        host = _https_host(request.url)
+        if host not in (origin, lfs):
+            # Dataset downloads can redirect to a signed storage URL. No
+            # authentication, upload body or sibling site is allowed there.
+            source = urlsplit(getattr(request, "_relay_source", ""))
+            require(
+                downloads
+                and source.hostname == origin
+                and source.path.startswith("/api/v1/datasets/")
+                and source.path.endswith("/repo")
+                and request.method in ("GET", "HEAD")
+                and request.body is None
+                and not ("." + host.rstrip(".")).endswith("." + peer)
+                and resolved.token not in unquote(request.url),
+                "Unexpected SDK request host",
+            )
+            require(
+                "Authorization" not in request.headers
+                and "Cookie" not in request.headers,
+                "Credentials on storage redirect",
+            )
+        return send(request, **kwargs)
+
+    # A bounded probe can finish initializing after the isolation scope exits.
+    if resolved.network == "direct":
+        session.trust_env = False
+        session.proxies = {}
+    # Honor env proxies when requested without taking credentials from .netrc.
+    session.auth = lambda request: request
+    session.rebuild_auth = redirect
+    session.send = guarded_send
+
+
+def _bind_sdk(api, resolved):
+    for client in (api.openapi, api.legacy):
+        _bind_session(client._session, resolved)
+        _bind_session(client._read_session, resolved, downloads=client is api.legacy)
+
+    # The optional inter-region HEAD probe uses a separate, non-redirecting
+    # session with a token cookie. Restrict the URL before it creates one.
+    probe = api.downloader._probe_redirect_url
+
+    def pinned_probe(url, *args, **kwargs):
+        require(
+            _https_host(url) == _https_host(SITES[resolved.site]),
+            "Unexpected SDK probe host",
+        )
+        return probe(url, *args, **kwargs)
+
+    api.downloader._probe_redirect_url = pinned_probe
+
+
+def _site_api(resolved):
+    require(
+        isinstance(resolved, ResolvedSite)
+        and resolved.site in SITES
+        and resolved.network in ("direct", "env"),
+        "A resolved site is required",
+    )
+    require(
+        isinstance(resolved.token, str)
+        and resolved.token
+        and not any(c.isspace() for c in resolved.token),
+        "Missing or invalid site credential",
+        3,
+    )
     from modelscope_hub.api import HubApi
 
-    for site in ("cn", "ai") if config.endpoint == "auto" else (config.endpoint,):
-        api = HubApi(token=config.token, endpoint=SITES[site])
-        api.openapi._timeout = api.legacy._timeout = (timeout, timeout)
-        try:
-            user = api.whoami()
-        except Exception as exc:
-            if not auth_rejected(exc):
-                raise
-            if (
-                config.endpoint == "auto"
-                and site == "cn"
-                and http_status(exc, structured_only=True) in (400, 401)
-            ):
-                continue
+    with tempfile.TemporaryDirectory() as folder:
+        options = {}
+        if "config" in signature(HubApi).parameters:
+            # SDK defaults inspect the user's cookie jar even when HubApi is
+            # passed a token. Keep SDK session ID creation local to setup.
+            from modelscope_hub.config import HubConfig
+
+            options["config"] = HubConfig(
+                endpoint=SITES[resolved.site],
+                token=resolved.token,
+                config_dir=Path(folder),
+                cache_dir=Path(folder),
+            )
+        api = HubApi(token=resolved.token, endpoint=SITES[resolved.site], **options)
+        if options:
+            _bind_sdk(api, resolved)
+    # Injected factories can own in-memory state unavailable in a child.
+    return api, type(api) is HubApi
+
+
+def connect(resolved: ResolvedSite, timeout, *, probe=False):
+    hub = Hub(resolved, timeout)
+    client = hub.api.openapi
+    retries = getattr(client, "_max_retries", None)
+    if probe:
+        client._max_retries = 0
+    try:
+        start = time.monotonic()
+        user = hub.api.whoami()
+        hub.rtt_s = time.monotonic() - start
+    except Exception as exc:
+        if auth_rejected(exc):
             raise RelayError(3, "Token rejected") from None
-        require(user.username, "Missing authenticated username", 3)
-        # Only the SDK client can be reconstructed in another interpreter.
-        # An injected client factory may own in-memory state instead.
-        worker = (
-            (config.network, config.token, timeout) if type(api) is HubApi else None
-        )
-        return Hub(api, site, user.username, worker=worker)
+        raise
+    finally:
+        if probe:
+            if retries is None:
+                del client._max_retries
+            else:
+                client._max_retries = retries
+    require(user.username, "Missing authenticated username", 3)
+    hub.user = user.username
+    return hub
 
 
 class Hub:
-    def __init__(self, api, site, user, *, worker=None):
-        self.api, self.site, self.user = api, site, user
-        self.worker = worker
+    def __init__(self, resolved: ResolvedSite, timeout):
+        self.api, self._spawnable = _site_api(resolved)
+        self._resolved = resolved
+        self.site = resolved.site
+        self.user = self.rtt_s = None
+        self.set_timeout(timeout)
+
+    def set_timeout(self, timeout):
+        self.api.openapi._timeout = self.api.legacy._timeout = (timeout, timeout)
+        r = self._resolved
+        self.worker = (r.network, r.site, r.token, timeout) if self._spawnable else None
 
     def verify_repo(self, repo, visibility):
         info = self.api.get_repo(repo_id=repo, repo_type="dataset")

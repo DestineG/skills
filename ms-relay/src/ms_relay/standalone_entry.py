@@ -9,19 +9,22 @@ import time
 import traceback
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 
-from .config import SITES, Config, new_id, parse_size, validate_transfer_id
+from .config import SITES, Config, parse_size, validate_transfer_id
 from .errors import (
     RelayError,
     SecretRedactor,
     classify_error,
+    error_details,
     make_error_payload,
     make_success_payload,
     require,
 )
 from .hub import connect
+from .manifest import repo_name
 from .network import network_isolation
 from .recipes import recipe
-from .transfer import preflight, run
+from .routing import prepare_routes, probe_sites
+from .transfer import preflight, push_location, run
 
 COMMANDS = ("doctor", "push", "pull", "status", "ls", "clean", "recipe")
 
@@ -38,7 +41,7 @@ def parser():
     common = Parser(add_help=False, argument_default=argparse.SUPPRESS)
     common.add_argument("--json", action="store_true")
     common.add_argument("-v", "--verbose", action="store_true")
-    for name in ("token-file", "config"):
+    for name in ("token-file", "token-file-cn", "token-file-ai", "config"):
         common.add_argument("--" + name)
     common.add_argument("--endpoint", choices=["auto", "cn", "ai"])
     common.add_argument("--network", choices=["direct", "env"])
@@ -68,6 +71,12 @@ def parser():
             group.add_argument("--repo")
             if cmd != "ls":
                 group.add_argument("--namespace")
+            else:
+                add(
+                    "--all-sites",
+                    action="store_true",
+                    help="Group listings by configured site",
+                )
         if cmd not in ("ls", "doctor"):
             add(
                 "--transfer-id",
@@ -125,7 +134,12 @@ def parser():
             add(
                 "--resume",
                 action=argparse.BooleanOptionalAction,
-                help="Resume by default. Pass explicitly with the original ID if all source files are gone.",
+                help="Require the original manifest. --no-resume requires a new transfer.",
+            )
+            add(
+                "--resume-from",
+                metavar="PATH",
+                help="Pin a v1 receipt or in-progress locator",
             )
             add("--receipt-out")
             add("--note")
@@ -159,7 +173,8 @@ def parser():
                     "colab-to-remote",
                 ],
             )
-            add("--token-uri", required=True)
+            for flag in ("token-uri", "token-uri-cn", "token-uri-ai"):
+                add("--" + flag)
             add("--code-uri", default="store://data/code/ms_relay_standalone.py")
             add("--input-root", action="append", default=[])
             for name in ("prep-cmd", "pull-dest", "out"):
@@ -177,6 +192,8 @@ def parser():
 def arguments(argv):
     ns = argparse.Namespace(
         token_file=None,
+        token_file_cn=None,
+        token_file_ai=None,
         config=None,
         endpoint=None,
         network=None,
@@ -185,8 +202,25 @@ def arguments(argv):
         json=False,
     )
     a = parser().parse_args(argv, namespace=ns)
+    # argparse silently discards earlier values, even across a subcommand.
+    # That could lose a credential path or rebind a generic token.
+    supplied = set()
+    for arg in argv:
+        if arg == "--":
+            break
+        key = arg.partition("=")[0]
+        if key in (
+            "--token-file",
+            "--token-file-cn",
+            "--token-file-ai",
+            "--config",
+            "--endpoint",
+        ):
+            require(key not in supplied, f"Specify {key} only once", 2)
+            supplied.add(key)
     require(0 < a.timeout < float("inf"), "Invalid timeout", 2)
-    if getattr(a, "from_receipt", None):
+    if getattr(a, "from_receipt", None) is not None:
+        require(a.from_receipt, "Empty receipt path", 2)
         require(not a.target, "TARGET conflicts with receipt", 2)
     if a.cmd == "clean" and a.force_no_manifest:
         require(
@@ -203,9 +237,10 @@ def arguments(argv):
         parse_size(a.part_size)
     if a.cmd == "push":
         a.part_size = parse_size(a.part_size)
-        a.resume_without_source = bool(a.transfer_id and a.resume)
+        require(a.resume_from != "" and a.receipt_out != "", "Empty receipt path", 2)
+        a.transfer_id_explicit = a.transfer_id is not None
+        a.strict_resume = a.resume is True or bool(a.resume_from)
         a.resume = a.resume is not False
-        a.transfer_id = a.transfer_id or new_id()
     return a
 
 
@@ -245,30 +280,104 @@ class Diagnostics:
         return getattr(self.stream, key)
 
 
+def push_recovery(a, c, site, hub):
+    tid = getattr(a, "transfer_id", None) if c else None
+    result = {
+        "transfer_id": tid,
+        "repo_id": None,
+        "site": site,
+        "endpoint": SITES.get(site),
+        "resume_hint": "Check the original site and repository before retrying.",
+    }
+    if not tid or site not in SITES:
+        return result
+    hint = f"--endpoint {site} --resume --transfer-id {tid}"
+    default = getattr(c.sites.get(site), "default_repo", None)
+    if a.locator or a.namespace or a.repo or default or hub:
+        try:
+            loc = push_location(a, site, default, getattr(hub, "user", None))
+        except RelayError:
+            return result
+        result.update(loc)
+        repo = loc["repo_id"]
+        if loc["repo_mode"] == "shared":
+            hint += f" --repo {repo}"
+        else:
+            hint += f" --namespace {repo.split('/')[0]}"
+    target = result["repo_id"] or "the original repository"
+    result["resume_hint"] = (
+        f"Check {target} for the original manifest. If present, repeat push "
+        f"with the same source and options plus {hint}"
+    )
+    return result
+
+
+def list_sites(a, c, sites, redactor):
+    profiles = [c.resolve(site) for site in sites]
+    for profile in profiles:
+        repo = a.repo or profile.default_repo
+        require(repo, f"Specify --repo or sites.{profile.site}.default_repo", 2)
+        redactor.check(repo_name(repo))
+    groups = {}
+    failure = None
+    for profile in profiles:
+        try:
+            h = connect(profile, a.timeout)
+            groups[profile.site] = run(a, h, profile, redactor)
+        except Exception as exc:
+            if not a.all_sites:
+                raise
+            error = classify_error(exc)
+            failure = failure or error
+            groups[profile.site] = {"site": profile.site, "error": error_details(error)}
+    if failure:
+        raise RelayError(
+            failure.exit_code, "Some sites could not be listed", data={"sites": groups}
+        )
+    return {"sites": groups} if a.all_sites else groups[sites[0]]
+
+
 def main(argv=None, render=None):
     argv = sys.argv[1:] if argv is None else argv
     start = time.monotonic()
     cmd = next((v for v in argv if v in COMMANDS), "")
     machine = "--json" in argv
     verbose = "--verbose" in argv or "-v" in argv
-    a = c = h = None
-    redactor = SecretRedactor(os.getenv("MODELSCOPE_API_TOKEN", ""))
+    a = c = h = site = None
+    diagnostics = {}
+    redactor = SecretRedactor(
+        os.getenv("MODELSCOPE_API_TOKEN" + suffix, "").strip()
+        for suffix in ("", "_CN", "_AI")
+    )
     code = 0
     try:
         a = arguments(argv)
         machine, verbose = a.json, a.verbose
         cmd = a.cmd
         c = Config.load(a)
-        redactor = SecretRedactor(c.token)
+        redactor = SecretRedactor(c.secret_values)
         diag = Diagnostics(sys.stderr, redactor)
         with redirect_stdout(diag), redirect_stderr(diag), redact_logs(redactor):
             if cmd == "recipe":
                 data = recipe(a, c, redactor)
             else:
-                local = preflight(a, c)
+                candidates = prepare_routes(a, c, redactor)
+                if len(candidates) == 1:
+                    site = candidates[0]
                 with network_isolation(c.network):
-                    h = connect(c, a.timeout)
-                    data = run(a, h, c, redactor, local)
+                    local = preflight(a, c, redactor)
+                    if cmd == "ls":
+                        data = list_sites(a, c, candidates, redactor)
+                    else:
+                        if cmd == "doctor" or len(candidates) > 1:
+                            h, diagnostics = probe_sites(c, candidates, a.timeout)
+                            site = h.site
+                            profile = c.resolve(site)
+                        else:
+                            profile = c.resolve(site)
+                            h = connect(profile, a.timeout)
+                        data = run(a, h, profile, redactor, local)
+                        data.update(diagnostics)
         payload = make_success_payload(cmd, data, time.monotonic() - start)
     except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - always emit recovery data
         error = classify_error(exc)
@@ -279,27 +388,9 @@ def main(argv=None, render=None):
             )
         payload = make_error_payload(cmd, error)
         if cmd == "push":
-            tid = getattr(a, "transfer_id", None)
-            site = (
-                h.site
-                if h
-                else getattr(c, "endpoint", None) or getattr(a, "endpoint", None)
-            )
-            owner = getattr(a, "namespace", None) or getattr(h, "user", None)
-            repo = getattr(a, "repo", None) or (
-                f"{owner}/ms-relay-{tid}" if owner and tid else None
-            )
-            payload["data"] = {
-                "transfer_id": tid,
-                "repo_id": repo,
-                "site": site,
-                "endpoint": SITES.get(site),
-                "resume_hint": (
-                    f"Repeat push with --resume --transfer-id {tid} and the same source, site, repository and options."
-                    if tid
-                    else "Correct arguments before starting push."
-                ),
-            }
+            extra = payload.setdefault("data", {})
+            extra.update(diagnostics)
+            extra.update(push_recovery(a, c, site, h))
         code = error.exit_code
 
     def safe(obj):

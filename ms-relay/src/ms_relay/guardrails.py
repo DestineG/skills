@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import MIB, portable_component
-from .errors import RelayError, require
+from .errors import RelayError, SecretRedactor, require
 
 STAGE = ".ms-relay-staging"
 
@@ -180,11 +180,14 @@ class Source:
         self.path.unlink()
 
 
-def freeze(path, limit, size):
+def freeze(path, limit, size, secrets=()):
     """Bind every raw volume to the exact bytes read during the initial scan."""
     require(size <= limit * 1000000, "Too many slices")
     total = hashlib.sha256()
     slices = {}
+    # Carry a suffix between reads, including reads in different raw slices.
+    overlap = max(map(len, secrets), default=1) - 1
+    suffix = b""
     with path.open("rb") as stream:
         for offset in range(0, max(1, size), limit):
             remaining = min(size - offset, limit)
@@ -192,6 +195,14 @@ def freeze(path, limit, size):
             while remaining:
                 block = stream.read(min(remaining, MIB))
                 require(block, "Source shortened during scan", 7)
+                if secrets:
+                    window = suffix + block.lower()
+                    require(
+                        not any(value in window for value in secrets),
+                        "Credential embedded in source",
+                    )
+                    if overlap:
+                        suffix = window[-overlap:]
                 total.update(block)
                 if size > limit:
                     part.update(block)
@@ -201,8 +212,11 @@ def freeze(path, limit, size):
     return total.hexdigest(), slices
 
 
-def scan(src, consume, credentials, limit, token_hashes=()):
+def scan(src, consume, credentials, limit, token_hashes=(), secret_values=()):
     root = checked(src)
+    redactor = SecretRedactor(secret_values)
+    redactor.check(root.name)
+    secrets = {value.encode().lower() for value in redactor.secrets}
     if consume and root.exists():
         protect(root)
     sources = {}
@@ -229,7 +243,8 @@ def scan(src, consume, credentials, limit, token_hashes=()):
         )
         seen.add(key)
         name = p.name if p == root else p.relative_to(root).as_posix()
-        sha, slices = freeze(p, limit, s.st_size)
+        redactor.check(name)
+        sha, slices = freeze(p, limit, s.st_size, secrets)
         require(sha not in token_hashes, "Credential copy in source")
         source = Source(p, root, identity(s), sha, s.st_mode & 0o777, slices)
         source.verify(consume)
