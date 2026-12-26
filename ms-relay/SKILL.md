@@ -1,70 +1,79 @@
 ---
 name: ms-relay
-description: Use for verified, resumable ModelScope dataset transfers between local machines, Colab and remote training nodes, safe cleanup, or generation of ml-orch-v2 task and workflow JSON.
+description: Use for verified, resumable dual-site ModelScope (.cn/.ai) dataset transfers across local machines, Colab, AutoDL, and remote Linux/Windows nodes—including `doctor` site probing, cross-border routing, `--resume-from` recovery, `ls --all-sites`, safe cleanup, and `ml-orch-v2` recipe generation.
 ---
 
-# ModelScope 数据中转
+# ModelScope 双站数据中转
 
-## 调用
-
-使用 Python 3.11+ 和 uv。PowerShell 5.1 逐条执行并检查 `$LASTEXITCODE`，不要用 `&&` 串联命令。命令支持 `--json`，stdout 单行结果，诊断走 stderr。
+需要 Python 3.11+ 与 `uv`。PowerShell 5.1 逐条执行并检查 `$LASTEXITCODE`，禁止 `&&`。所有命令支持 `--json`（stdout 单行结果，诊断走 stderr）。完整参数与容量估算见 [README](README.md)。
 
 ```powershell
 uv run --project "<SKILL_DIR>" ms-relay doctor --json
-uv run --project "<SKILL_DIR>" ms-relay push "<SRC>" --transfer-id "<ID>" --dry-run --json
-uv run --project "<SKILL_DIR>" ms-relay push "<SRC>" --transfer-id "<ID>" --receipt-out "<RECEIPT>" --json
+uv run --project "<SKILL_DIR>" ms-relay push "<SRC>" --endpoint cn --receipt-out "<RECEIPT>" --dry-run --json
+uv run --project "<SKILL_DIR>" ms-relay push "<SRC>" --endpoint cn --receipt-out "<RECEIPT>" --json
 uv run --project "<SKILL_DIR>" ms-relay status --from-receipt "<RECEIPT>" --json
 uv run --project "<SKILL_DIR>" ms-relay pull "<DEST>" --from-receipt "<RECEIPT>" --json
 uv run --project "<SKILL_DIR>" ms-relay clean --from-receipt "<RECEIPT>" --json
 ```
 
-1. 确认源、目标、站点、仓库、数据可见性和授权。先 doctor。凭据优先级为 `--token-file`、`MODELSCOPE_API_TOKEN`、`~/.config/ms-relay/config.toml` 中的 token_file 或 token、同目录 token.txt。严禁将明文放入参数、日志、任务配置或数据树。
-2. 默认 `--endpoint auto` 先 cn，仅明确凭据拒绝才试 ai。可固定站点。默认 `--network direct` 绕过系统代理，需沿用代理时选 env。环境变量为 MS_RELAY_ENDPOINT、MS_RELAY_NETWORK。
-3. 默认临时私有仓 `owner/ms-relay-ID`。共享仓用 `--repo owner/name`，通过 `ls --repo owner/name` 枚举，以 `owner/name:ID` 或回执定位。优先使用回执，禁止与 TARGET 同传。一个 ID 只允许一个写入者。公开发布需明确授权。
-4. 预演后按相同 ID 和参数上传或续传。默认 2 GiB 分卷，压缩应指定 `--mode pack`。确认 status 的 state 为 complete 且 missing_parts 为空。pull 默认保留远端。预留分卷和最终数据空间。
-5. 仅在已获明确授权时使用 `--consume`、`--overwrite` 或执行删除。消费前加 `--dry-run` 检查 would_consume_files。只消费可写临时数据。每个源文件的所有卷都须有匹配的远端 SHA-256。列表缺哈希时，程序会回读分卷并计算 SHA-256，需额外下载流量和单卷临时空间。仅大小相同、回读失败或清单变化均不能授权删源。已消费的其他文件无法回滚。
-6. clean 默认预演，核对 paths 后才用 `--yes`。有清单时，预演与实删均先核验整个计划，包括各卷内容和当前传输 data/ 下的额外文件。发现替换或外来载荷即停止，`--files-only` 也不例外。失败时检查 deleted_count（已确认删除的路径数）、partial_deletion 和 deletion_unconfirmed。无法确认时先重查远端。无清单残骸仅可用显式站点和 `--force-no-manifest --yes` 清理白名单数字卷。多机分发期间禁止提前清理。自动清理需要 `pull --clean --yes`，禁止联用 `--allow-incomplete`。
+## 站点路由决策
 
-## 拉取与重试
+| 传输拓扑 | 推荐 `--endpoint` | 原因与约束 |
+|---|---|---|
+| 国内 ↔ 国内（本机 / AutoDL / 国内训练机） | `auto`（通常选 `cn`）或固定 `cn` | 均直连国内 `.cn` 最快且最稳 |
+| 海外 ↔ 海外（Colab ↔ Colab / 海外节点） | `auto`（通常选 `ai`）或固定 `ai` | 均走 `.ai` 避免跨境绕行 |
+| **跨境（`Colab → AutoDL` / `国内节点 → Colab`）** | **强制固定瓶颈接收端 `cn` 或 `ai`** | **`auto` 只测发送端 `whoami()` RTT！** 例如 `Colab → AutoDL` 必须固定 `--endpoint cn`（确保 AutoDL 国内直连拉取），严禁用 `auto` |
 
-- DEST 含清单以外的文件或目录（包括空目录）时，默认退出 8。使用 `--merge` 保留它们、补齐缺失文件并跳过内容相同的文件。同名内容不同仍退出 8，只有 `--overwrite` 允许覆盖。仅有本清单文件、其父目录和根部 `.ms-relay-staging` 时，可直接重复拉取。
-- `--workers` 默认 4，范围 1 到 16。每卷下载使用独立子进程。`--stall-timeout` 默认 180 秒，仅当有效载荷字节数超过历史最高值才重置计时。达到预期大小后，SDK 合并与校验最多再用两倍超时时间。超时先终止并回收进程，再清理本次临时目录并重试。耗尽重试返回 6。无法回收则保留现场并退出 8。
-- `--tmp-dir` 可由不同目标共用。传输 ID、清单摘要和目标绝对路径共同确定暂存目录。同一目录被占用时退出 8。空的 `.active.lock` 会保留，请勿删除。需要将 DEST 再次作为推送源时，拉取时请把 `--tmp-dir` 放在 DEST 之外。
-- push、pull、status、ls 和 clean 的清单读取、列表查询遇瞬时错误时按 `--retries` 重试，默认 3 次，范围 0 到 10。删除请求不会因确认失败而盲目重发。
+- `auto` 机制（仅新 `push` 和 `doctor`）：双站均配置时并发探测 `whoami()`（总预算 ≤5s），取 RTT 更低者（差值 `<50ms` 确定性选 `cn`）；单站故障则降级到健康站并在输出中报告每站诊断；仅配单站时跳过跨站探测。**选站后全程锁定，中途错误绝不切站。**
+- 网络默认 `--network direct`（屏蔽环境/WinINET 代理），需沿用代理时传 `--network env`；环境变量支持 `MS_RELAY_ENDPOINT`、`MS_RELAY_NETWORK`。
 
-## 单文件往返与中断
+## 配置与凭据
 
-假设同一账号 alice 在 cn 站传输，本地使用已安装的 ms-relay，训练机使用独立脚本。按两端次序执行。
+`~/.config/ms-relay/config.toml`（或 `--config PATH`）**仅允许**顶层 `endpoint`、`network` 及 `[sites.cn]` / `[sites.ai]`（相对 `token_file` 按配置目录解析）：
 
-```text
-本地    ms-relay push train.zip --endpoint cn --transfer-id train2026
-训练机  python3 ms_relay_standalone.py pull alice/ms-relay-train2026 /mnt/data --endpoint cn
-训练机  python3 ms_relay_standalone.py push /mnt/runs/best.pt --endpoint cn --transfer-id best2026
-本地    ms-relay pull alice/ms-relay-best2026 ./models --endpoint cn
+```toml
+endpoint = "auto"   # "auto" | "cn" | "ai"
+network = "direct"  # "direct" | "env"
+[sites.cn]
+token_file = "token_cn.txt"
+default_repo = "alice_cn/transfer"
+[sites.ai]
+token_file = "token_ai.txt"
+default_repo = "alice_global/transfer"
 ```
 
-- `--consume` 时指定源树外的 `--receipt-out`。首次删源前写入 `in_progress`，仅供找回定位信息。中断后从该文件或失败 JSON 的 data 读原 ID、仓库和站点，核对 status，原路径和参数加 `--resume --transfer-id 原ID` 继续。源已空也沿用原路径。完整回执才可用于 `--from-receipt`。
-- 估算容量时推送额外留最大卷的 1.1 倍、tar 头和 64 MiB，多根工作副本再留一份源大小。接收留所有卷加还原数据及缓存余量，归档另留一份。40 GiB 未压缩数据的接收端约需 80 GiB 加余量。
-- 新建临时仓的 `.gitattributes`、`README.md` 按 `initial_boilerplate` 的路径、SHA-256、字节数核对。缺基线、文件改动或额外文件均跳过整删，检查 `skip_reason`。实测删仓权限 403 可降级，配额 403 返回 4。严格整删资格不符返回 8，权限拒绝返回 3，均保留载荷。显式 `--files-only` 优先。
+- **分站优先级**：`--token-file-{cn,ai}` > `MODELSCOPE_API_TOKEN_{CN,AI}` > `sites.{cn,ai}.token_file` > `sites.{cn,ai}.token` > `~/.config/ms-relay/token_{cn,ai}.txt`。
+- **禁用旧式无绑定凭据**：`--token-file`（退出 2）和 `MODELSCOPE_API_TOKEN`（退出 3）**仅在命令行显式指定 `--endpoint cn|ai` 时允许**，严禁与 `--endpoint auto` 混用；旧顶层 `token`/`token_file`/`default_repo` 退出 2；旧 `token.txt` 仅受防泄密保护、永不认证；`cn`/`ai` 复用同一 Token 退出 8。
+- 先跑 `doctor --json`：在 `auto` 下并行检测所有已配站点，返回 `sites.{cn,ai}`、推荐 `site`、`selection_reason` 与 `token_source`（无 Token 尾码预览）。
 
-## ml-orch-v2
+## 回执优先、续传锁站与列举
 
-使用 `recipe KIND --token-uri store://private/auth.txt --out task.json` 离线生成，具体参数见 [README](README.md)。单文件 `standalone/ms_relay_standalone.py` 对应默认 `store://data/code/ms_relay_standalone.py`，需要 modelscope ≥1.40.3 和 modelscope-hub ≥0.7.3。凭据置于 inputs，数据置于 input_roots，input_cache 固定 off，env 无密钥。
+- **回执优先（`--from-receipt`）**：`status`/`pull`/`clean` 优先用回执（与 `TARGET` 互斥）。本地先校验并自动锁定 `site`、`repo_id`（覆盖 `default_repo`）和对应站点凭据；CLI `--endpoint` 冲突直接退出 8（零网络请求）；缺少目标站点 Token 退出 3（绝不借用另一站凭据）。
+- **双站 `auto` 显式寻址**：未传 `--from-receipt` 时，`status`/`pull`/`clean` 必须显式 `--endpoint cn|ai`（退出 2）；`ls` 必须传 `--endpoint cn|ai` 或 `--all-sites`（二者互斥；`--all-sites` 按 `sites.{cn,ai}` 分组列举，每站需 `--repo` 或 `sites.<site>.default_repo`）。
+- **续传锁站（`--resume-from`）**：`push --receipt-out` 在首次远端写入前原子落盘 `state=in_progress` 定位文件，完成后替换为完整 v1 回执。中断后用 `push "<SRC>" --resume-from "<RECEIPT>" --receipt-out "<RECEIPT>"`（或失败 JSON `resume_hint` 中的 `--endpoint cn|ai --resume --transfer-id <ID>`）续传；**严禁续传中途切站（尤其 `--consume` 时）**。
+- **防分叉门禁**：双站 `auto` 下显式传 `--transfer-id` 或 `--resume` 必须配 `--endpoint cn|ai` 或 `--resume-from`（否则退出 2，防止跨站裂脑）；`--resume`/`--resume-from` 原清单缺失直接退出 5，绝不静默切站重建；双站 `auto` + `--consume` 强制要求源树外 `--receipt-out`（退出 2）。
 
-节点默认用 `python3`。Windows 节点仅有 `python.exe` 时，生成配方时加 `--python python`，确保所有节点都能运行该命令。`--prep-cmd` 和 `--ensure-modelscope` 需要 POSIX `sh`。ms-to-drive 和 colab-to-remote 可将 `--workers`、`--stall-timeout`、`--merge` 传给拉取步骤。纯上传配方传这些参数会退出 2。多根复制和归档包装脚本透传子进程退出码，拉取失败时不打包。
+## 远程配方（ml-orch-v2）与独立脚本
 
-- drive-to-ms 选 `--input-root` 的数据子树，禁止推整个 inputs。
-- preprocess-to-ms 的可信 `--prep-cmd` 生成 `../work/payload`，只对可写工作副本使用 consume。
-- ms-to-drive 指定仓库或 namespace 和 transfer ID，输出单文件 `../out/payload.tar`。
-- colab-to-remote 通过 `@push_colab/relay_receipt.json` 传递回执，必须设置 `--pull-needs` 和接收机持久绝对路径 `--pull-dest`。自动启用 `--require-persistent-dest`，拒绝接收机的相对路径和沙箱目录。确认挂载在任务结束后仍保留。
-
-假设已授权 Colab T4 推送和远端 A100 接收，替换硬件名和 GRANT 后先预演。硬件偏好可能命中多台设备，核对实际候选节点。`wf plan` 校验工作流与依赖，单任务用 `ml-orch-v2 --json plan GRANT '@task.json'` 另查预算、存储与磁盘。
+- **显式站点 + 最小凭据挂载**：`recipe` 离线生成**必须显式 `--endpoint cn|ai`（严禁 `auto`，退出 2）**。传 `--token-uri-cn` / `--token-uri-ai`（或单站 `--token-uri`），配方**仅挂载目标站单份凭据**到 `inputs`（`input_cache: "off"`、`env: {}`，绝不同时挂载双站 Token；双 URI 相同退出 8）。
+- 独立脚本 `standalone/ms_relay_standalone.py`（默认 `store://data/code/ms_relay_standalone.py`）需 `modelscope>=1.40.3` 与 `modelscope-hub>=0.7.3`。Windows 节点加 `--python python`；`--prep-cmd`/`--ensure-modelscope` 需 POSIX `sh`；`--workers`/`--stall-timeout`/`--merge` 仅用于 `ms-to-drive` 与 `colab-to-remote`。
+- `colab-to-remote` 经 `@push_colab/relay_receipt.json` 传递回执，必填 `--pull-needs` 与持久绝对路径 `--pull-dest`（自动开启 `--require-persistent-dest` 拒绝沙箱/相对路径）；提交前先跑 `ml-orch-v2 --json wf plan` / `plan`。
 
 ```powershell
-ms-relay recipe colab-to-remote --input-root store://data/images --token-uri store://private/auth.txt --push-needs T4 --pull-needs A100 --disk-gb 120 --pull-dest /home/alice/work/datasets/demo --out workflow.json
+ms-relay recipe colab-to-remote --endpoint cn --input-root store://data/images --token-uri-cn store://private/ms_cn.txt --push-needs T4 --pull-needs Pro6000 --disk-gb 120 --pull-dest /autodl-fs/data/demo --out workflow.json
 ml-orch-v2 --json wf plan GRANT '@workflow.json'
 ```
 
-## 结果
+## 安全红线与拉取/清理约束
 
-成功读 ok、cmd、data、duration_s。失败读 error.class、message、retryable。退出码 0 OK，1 UNKNOWN，2 USAGE，3 AUTH，4 UNAVAILABLE，5 NOT_FOUND，6 TRANSIENT，7 INTEGRITY，8 GUARDRAIL，9 BUDGET，10 WAIT_TIMEOUT。遇到 7 或 8 停止写删，保留现场并核查原因。
+- **零跨站发 Token & 子进程隔离**：严格按选定站构建 `HubApi` 并拦截异常重定向带权；`direct` 与 `env` 模式下均先剥离环境中的 `MODELSCOPE_API_TOKEN*` 再起线程/`zstd`/下载子进程。
+- **双站凭据全量防泄密**：即使未选中某站点，其凭据路径/哈希/原文及旧 `token.txt` 同样禁止被打包，并在 stdout/stderr/JSON/日志/回执/配方中全量脱敏；严禁将明文放入参数、注释或任务配置。
+- **不可逆 `--consume` 强校验**：仅获明确授权且用于可写临时源；先跑 `--dry-run` 核对 `would_consume_files`；每源文件全卷均须通过远端 SHA-256 正向核验（列表缺哈希时自动回读分卷，需额外流量与单卷空间）；已删文件无法回滚。
+- **写入与空间**：默认临时私有仓 `owner/ms-relay-ID`（公开需明确授权 `--visibility public`），共享仓用 `--repo owner/name`（单 ID 仅单写入者）；默认 2 GiB 分卷，压缩需 `--mode pack`；接收端至少预留分卷+还原双份空间。
+- **拉取防覆盖与假死熔断**：DEST 含无关文件或空目录默认退出 8，用 `--merge` 保留它们并跳过同内容文件（冲突仍退出 8，覆盖须授权 `--overwrite`）。`--workers` 默认 4（1–16），每卷独立可强杀子进程；`--stall-timeout` 默认 180s（仅有效载荷增长重置，合并校验享 2× 宽限，超时先终止回收再清理重试，耗尽退出 6，无法回收留现场退出 8）；`--tmp-dir` 跨目标隔离并保留空 `.active.lock`，需再推送 DEST 时将 `--tmp-dir` 置于 DEST 外。
+- **清理预检**：`clean` 默认预演，核对 `paths` 后才 `--yes`；有清单时全量预检各卷与 `data/` 外来文件（遇替换/外来载荷即停，`--files-only` 亦然）；失败查 `deleted_count`、`partial_deletion`、`deletion_unconfirmed`；无清单残骸仅限显式 `--endpoint cn|ai --force-no-manifest --yes`（白名单数字卷）；多机分发期间禁止提前清理；`pull --clean --yes` 禁联用 `--allow-incomplete`。
+
+## 退出码与结果
+
+成功读 `ok, cmd, data, duration_s`；失败读 `error.{class,message,retryable}`（`push` 失败另含 `data` 定位与 `resume_hint`）。
+退出码：`0 OK | 1 UNKNOWN | 2 USAGE | 3 AUTH | 4 UNAVAILABLE | 5 NOT_FOUND | 6 TRANSIENT | 7 INTEGRITY | 8 GUARDRAIL | 9 BUDGET | 10 WAIT_TIMEOUT`（4/6/10 可重试；**遇 7 或 8 立即停止写删并保留现场核查**）。
