@@ -86,7 +86,31 @@ def parser():
             )
         if cmd in ("push", "pull"):
             add("--tmp-dir")
+        if cmd in ("push", "pull", "status", "ls", "clean"):
             add("--retries", type=int, default=3, choices=range(11))
+        if cmd in ("pull", "recipe"):
+            add(
+                "--workers",
+                type=int,
+                choices=range(1, 17),
+                default=4 if cmd == "pull" else None,
+                help="Concurrent shard downloads for pull (default 4)",
+            )
+            add(
+                "--stall-timeout",
+                type=float,
+                default=180.0 if cmd == "pull" else None,
+                help="Retry a shard after N seconds without growth in payload bytes "
+                "(default 180). Verification time is also bounded.",
+            )
+            add(
+                "--merge",
+                action="store_true",
+                help="Allow unrelated files in the pull destination. "
+                "Conflicting files still require --overwrite."
+                if cmd == "pull"
+                else "Allow unrelated files in the pull destination and reject conflicts.",
+            )
         if cmd in ("push", "clean"):
             add("--dry-run", action="store_true")
         if cmd in ("pull", "status", "clean"):
@@ -112,8 +136,12 @@ def parser():
                 action="store_true",
                 help="Require a host-native absolute DEST outside the task sandbox",
             )
-            add("--workers", type=int, choices=range(1, 17), default=4)
-            for flag in ("overwrite", "keep-staging", "allow-incomplete", "clean"):
+            for flag in (
+                "overwrite",
+                "keep-staging",
+                "allow-incomplete",
+                "clean",
+            ):
                 add("--" + flag, action="store_true")
         elif cmd == "clean":
             add(
@@ -164,6 +192,8 @@ def arguments(argv):
         require(
             a.endpoint in ("cn", "ai") and a.yes, "Explicit endpoint and --yes required"
         )
+    if getattr(a, "stall_timeout", None) is not None:
+        require(0 < a.stall_timeout < float("inf"), "Invalid stall timeout", 2)
     if a.cmd == "pull" and a.clean:
         require(
             a.yes and not a.allow_incomplete, "Clean requires --yes and complete pull"
@@ -240,7 +270,7 @@ def main(argv=None, render=None):
                     h = connect(c, a.timeout)
                     data = run(a, h, c, redactor, local)
         payload = make_success_payload(cmd, data, time.monotonic() - start)
-    except (Exception, KeyboardInterrupt) as exc:
+    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - always emit recovery data
         error = classify_error(exc)
         if verbose:
             print(
@@ -259,17 +289,17 @@ def main(argv=None, render=None):
             repo = getattr(a, "repo", None) or (
                 f"{owner}/ms-relay-{tid}" if owner and tid else None
             )
-            payload["data"] = dict(
-                transfer_id=tid,
-                repo_id=repo,
-                site=site,
-                endpoint=SITES.get(site),
-                resume_hint=(
+            payload["data"] = {
+                "transfer_id": tid,
+                "repo_id": repo,
+                "site": site,
+                "endpoint": SITES.get(site),
+                "resume_hint": (
                     f"Repeat push with --resume --transfer-id {tid} and the same source, site, repository and options."
                     if tid
                     else "Correct arguments before starting push."
                 ),
-            )
+            }
         code = error.exit_code
 
     def safe(obj):

@@ -10,6 +10,7 @@ from unittest.mock import create_autospec
 
 import pytest
 from modelscope_hub.api import HubApi
+
 from ms_relay.config import SITES
 from ms_relay.manifest import digest
 from ms_relay.standalone_entry import main

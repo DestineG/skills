@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import HTTP, REPO
+
 from ms_relay.config import MIB
 from ms_relay.manifest import auto_mode, digest
 
@@ -17,7 +18,7 @@ from ms_relay.manifest import auto_mode, digest
 )
 def test_auto(count, small, depth, expected):
     files = [
-        dict(relpath="d/" * depth + str(i), size_bytes=MIB - (i < small))
+        {"relpath": "d/" * depth + str(i), "size_bytes": MIB - (i < small)}
         for i in range(count)
     ]
     assert auto_mode("directory", files) == expected
@@ -52,7 +53,9 @@ def test_roundtrip(cli, src, store, tmp_path, mode, compression):
     dest = tmp_path / "out"
     cli("pull", dest, "--from-receipt", receipt)
     assert cli("pull", REPO, dest)["skipped"] == 4
-    assert not (dest / ".ms-relay-staging").exists()
+    staged = [p for p in (dest / ".ms-relay-staging").rglob("*") if p.is_file()]
+    assert len(staged) == 1 and staged[0].name == ".active.lock"
+    assert staged[0].stat().st_size == 0
     for file in src.rglob("*"):
         if file.is_file():
             assert (dest / file.relative_to(src)).read_bytes() == file.read_bytes()
@@ -323,18 +326,15 @@ def test_incompatible_manifest(cli, store, pushed, tmp_path):
 def test_staging_version(cli, store, pushed, tmp_path):
     target = tmp_path / "dest"
     cli("pull", REPO, target, "--keep-staging")
-    stage = (
-        target
-        / ".ms-relay-staging"
-        / ("staging-" + digest(b"demo")[:16])
-        / pushed["manifest_sha256"][:12]
-    )
-    assert len(list(stage.iterdir())) == 2
+    base = target / ".ms-relay-staging" / ("staging-" + digest(b"demo")[:16])
+    stage = next(base.rglob("000000")).parent
+    assert {p.name for p in stage.iterdir()} == {"000000", "000001", ".active.lock"}
     store.alter(dict(store.manifest, note="next version"))
     (target / "a").unlink()
     cli("pull", REPO, target)
     assert (
-        stage.is_dir()
+        (stage / "000000").exists()
+        and len(list(base.rglob(".active.lock"))) == 2
         and store.events.count(("download", "data/parts/000000.part")) == 2
     )
 
@@ -370,3 +370,237 @@ def test_large_pack_raw_fallback(cli, src, store, tmp_path):
         "tar_volume",
     ]
     assert cli("pull", REPO, tmp_path / "out")["restored"] == 3
+
+
+@pytest.mark.parametrize("hook", ["cancel", "close"])
+def test_pull_stall_watchdog_retries_and_succeeds(
+    cli, store, pushed, tmp_path, monkeypatch, hook
+):
+    from ms_relay import transfer
+    from ms_relay.hub import Hub
+
+    stopped = threading.Event()
+    log = []
+    before = set(threading.enumerate())
+    old_rmtree = transfer.shutil.rmtree
+    first = []
+
+    def cleanup(folder, *args, **kwargs):
+        if first and Path(folder) == first[0]:
+            log.append("cleanup")
+        return old_rmtree(folder, *args, **kwargs)
+
+    def cancel(self):
+        log.append("cancel")
+        stopped.set()
+
+    monkeypatch.setattr(Hub, hook, cancel, raising=False)
+    monkeypatch.setattr(transfer.shutil, "rmtree", cleanup)
+
+    def download(**kw):
+        if kw["file_path"] == "data/parts/000000.part":
+            if not first:
+                first.append(Path(kw["local_dir"]))
+                assert stopped.wait(3)
+                log.append("exit")
+                raise ConnectionError("closed")
+            log.append("retry")
+        return store.download(**kw)
+
+    store.api.download_file.side_effect = download
+    out = tmp_path / "out"
+    res = cli(
+        "pull", REPO, out, "--workers", 1, "--retries", 1, "--stall-timeout", 0.15
+    )
+    assert res["restored"] == 2
+    assert log == ["cancel", "exit", "cleanup", "retry"]
+    assert not set(threading.enumerate()) - before
+    assert (out / "a").read_bytes() == b"alpha"
+
+
+def test_pull_stall_watchdog_exhausted_returns_transient(
+    cli, store, pushed, tmp_path, monkeypatch
+):
+    from ms_relay.hub import Hub
+
+    attempts = []
+    monkeypatch.setattr(Hub, "cancel", lambda self: attempts[-1].set(), raising=False)
+
+    def download(**kw):
+        if kw["file_path"] == "data/parts/000000.part":
+            stopped = threading.Event()
+            attempts.append(stopped)
+            assert stopped.wait(3)
+            raise OSError("cancelled")
+        return store.download(**kw)
+
+    store.api.download_file.side_effect = download
+    cli(
+        "pull",
+        REPO,
+        tmp_path / "out",
+        "--workers",
+        1,
+        "--retries",
+        1,
+        "--stall-timeout",
+        0.15,
+        rc=6,
+    )
+    assert len(attempts) == 2 and all(e.is_set() for e in attempts)
+
+
+def test_pull_stall_watchdog_resets_on_byte_progress(
+    cli, store, pushed, tmp_path, monkeypatch
+):
+    from ms_relay.hub import Hub
+
+    cancelled = threading.Event()
+    monkeypatch.setattr(Hub, "cancel", lambda self: cancelled.set(), raising=False)
+
+    def download(**kw):
+        if kw["file_path"] == "data/parts/000000.part":
+            partial = Path(kw["local_dir"]) / (kw["file_path"] + ".incomplete")
+            partial.parent.mkdir(parents=True)
+            for _ in range(5):
+                with partial.open("ab") as fh:
+                    fh.write(b"x")
+                assert not cancelled.wait(0.07)
+        return store.download(**kw)
+
+    store.api.download_file.side_effect = download
+    out = tmp_path / "out"
+    res = cli(
+        "pull",
+        REPO,
+        out,
+        "--workers",
+        "1",
+        "--retries",
+        "0",
+        "--stall-timeout",
+        "0.25",
+    )
+    assert res["restored"] == 2
+    assert (out / "a").read_bytes() == b"alpha"
+
+
+def test_pull_merge_new_files_and_conflict_guard(cli, store, pushed, tmp_path):
+    out = tmp_path / "merged"
+    out.mkdir()
+    (out / "batch1_existing.h5").write_bytes(b"year-2000")
+    assert "--merge" in cli("pull", REPO, out, rc=8)["message"]
+    assert not (out / "a").exists()
+    (out / "manifest.json").write_bytes(b"user payload")
+
+    # Merging non-conflicting files into an existing non-empty directory succeeds.
+    res = cli("pull", REPO, out, "--merge")
+    assert res["restored"] == res["skipped"] == 1
+    assert (out / "batch1_existing.h5").read_bytes() == b"year-2000"
+    assert (out / "a").read_bytes() == b"alpha"
+    assert "--merge" in cli("pull", REPO, out, rc=8)["message"]
+
+    # Conflict on existing file with different content is rejected under --merge without --overwrite.
+    (out / "a").write_bytes(b"conflicting")
+    cli("pull", REPO, out, "--merge", rc=8)
+    assert (out / "a").read_bytes() == b"conflicting"
+    assert (out / "batch1_existing.h5").read_bytes() == b"year-2000"
+
+    # Explicit --overwrite resolves the conflict while preserving unrelated existing files.
+    res2 = cli("pull", REPO, out, "--merge", "--overwrite")
+    assert res2["restored"] == 1
+    assert res2["skipped"] == 1
+    assert (out / "a").read_bytes() == b"alpha"
+    assert (out / "batch1_existing.h5").read_bytes() == b"year-2000"
+
+
+def test_nested_merge_and_idempotent_repull(cli, store, tmp_path, src):
+    (src / "batch").mkdir()
+    (src / "batch" / "image").write_bytes(b"image")
+    cli("push", src, "--transfer-id", "demo")
+    dest = tmp_path / "dest"
+    extra = dest / "batch" / "unrelated"
+    extra.mkdir(parents=True)
+    assert "--merge" in cli("pull", REPO, dest, rc=8)["message"]
+    assert not any(
+        name.endswith(".part") for op, name in store.events if op == "download"
+    )
+    assert cli("pull", REPO, dest, "--merge")["restored"] == 3
+    (extra / "other").touch()
+    assert "--merge" in cli("pull", REPO, dest, rc=8)["message"]
+    (extra / "other").unlink()
+    extra.rmdir()
+    assert cli("pull", REPO, dest)["skipped"] == 3
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_concurrent_pull(cli, store, pushed, tmp_path, same):
+    # Run a second interpreter against the same manifest while a part is live.
+    child = """
+import json, sys
+from unittest.mock import patch
+from conftest import Store, main
+store = Store()
+store.data = {k: bytes.fromhex(v) for k, v in json.load(sys.stdin).items()}
+with patch("modelscope_hub.api.HubApi", return_value=store.api):
+    sys.exit(main(sys.argv[1:]))
+"""
+    base = tmp_path / "shared"
+    dest = tmp_path / "first"
+    second = dest if same else tmp_path / "second"
+    options = ["--tmp-dir", str(base), "--workers", "1"]
+    procs = []
+
+    def download(**kw):
+        path = store.download(**kw)
+        if kw["file_path"].endswith("000000.part"):
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    child,
+                    "pull",
+                    REPO,
+                    str(second),
+                    *options,
+                    "--json",
+                ],
+                cwd=Path(__file__).parent,
+                input=json.dumps({k: v.hex() for k, v in store.data.items()}),
+                text=True,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            procs.append(result)
+            assert path.read_bytes() == b"alpha"
+        return path
+
+    store.api.download_file.side_effect = download
+    cli("pull", REPO, dest, *options)
+    assert len(procs) == 1
+    assert procs[0].returncode == (8 if same else 0), procs[0].stderr
+    if same:
+        assert "lock" in json.loads(procs[0].stdout)["error"]["message"]
+    assert (second / "a").read_bytes() == (dest / "a").read_bytes() == b"alpha"
+    assert len(list(base.rglob(".active.lock"))) == (1 if same else 2)
+
+
+def test_pull_staging_replacement_is_preserved(
+    cli, store, pushed, tmp_path, monkeypatch
+):
+    from ms_relay import transfer
+
+    restore = transfer.restore
+    replaced = []
+
+    def swap(root, parts, records, paths, *args):
+        restore(root, parts, records, paths, *args)
+        foreign = tmp_path / "foreign"
+        foreign.write_bytes(b"other")
+        foreign.replace(paths[0])
+        replaced.append(paths[0])
+
+    monkeypatch.setattr(transfer, "restore", swap)
+    cli("pull", REPO, tmp_path / "out", rc=8)
+    assert replaced[0].read_bytes() == b"other"

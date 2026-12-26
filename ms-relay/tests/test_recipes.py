@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -6,6 +7,8 @@ from pathlib import Path
 
 import pytest
 from conftest import TOKEN
+
+from ms_relay.standalone_entry import arguments
 
 BASE = [
     "recipe",
@@ -17,10 +20,13 @@ BASE = [
     "--transfer-id",
     "demo",
 ]
-ORCH = Path("D:/Projects/tools/ml-orchestrator-v2/src")
+ORCH = Path(
+    os.getenv("ML_ORCH_V2_SRC")
+    or Path(__file__).resolve().parents[3] / "ml-orchestrator-v2" / "src"
+)
 
 
-def make(cli, kind, *extra):
+def make(cli, kind, *extra, rc=0):
     if kind == "ms-to-drive":
         return cli(
             "recipe",
@@ -32,6 +38,7 @@ def make(cli, kind, *extra):
             "--transfer-id",
             "demo",
             *extra,
+            rc=rc,
         )
     return cli(
         "recipe",
@@ -45,6 +52,7 @@ def make(cli, kind, *extra):
             if kind == "colab-to-remote"
             else []
         ),
+        rc=rc,
     )
 
 
@@ -63,7 +71,7 @@ def test_contract(cli, kind, monkeypatch, interpreter):
         else:
             assert node["command"][0] == (interpreter or "python3")
         expected = "A100" if dag and node is doc["pull_remote"] else "CPU"
-        assert node["needs"] == dict(preferences=[expected], ram_gb=12, disk_gb=60)
+        assert node["needs"] == {"preferences": [expected], "ram_gb": 12, "disk_gb": 60}
         assert (
             node["env"] == {}
             and node["input_cache"] == "off"
@@ -125,12 +133,67 @@ def test_sandbox(cli, store, tmp_path, monkeypatch):
     )
     with tarfile.open(tmp_path / "out/payload.tar") as tar:
         assert tar.extractfile("./a").read() == b"image"
+        assert not any(".ms-relay-staging" in name for name in tar.getnames())
 
 
 def test_multi_root(cli):
     spec = cli(*BASE, "--input-root", "store://data/labels", "--ensure-modelscope")
     assert "images" in spec["command"][-1] and "labels" in spec["command"][-1]
     assert spec["input_roots"] == ["store://data/images", "store://data/labels"]
+
+
+@pytest.mark.parametrize("kind", ["drive-to-ms", "ms-to-drive"])
+@pytest.mark.parametrize("code", [6, 8])
+def test_wrapper_propagates_child_exit(cli, tmp_path, kind, code):
+    for name in ("work", "out", "code", "inputs/images", "inputs/labels"):
+        (tmp_path / name).mkdir(parents=True)
+    (tmp_path / "code/ms_relay_standalone.py").write_text(
+        f"raise SystemExit({code})", encoding="utf8"
+    )
+    extra = ["--input-root", "store://data/labels"] if kind == "drive-to-ms" else []
+    command = make(cli, kind, "--python", sys.executable, *extra)["command"]
+    proc = subprocess.run(
+        command, check=False, cwd=tmp_path / "work", capture_output=True
+    )
+    assert proc.returncode == code, proc.stderr
+    assert b"Traceback" not in proc.stderr
+    assert not (tmp_path / "out/payload.tar").exists()
+
+
+@pytest.mark.parametrize("kind", ["ms-to-drive", "colab-to-remote"])
+def test_recipe_pull_options(cli, kind):
+    flags = {"--workers", "--stall-timeout", "--merge"}
+    doc = make(cli, kind, "--workers", "7", "--stall-timeout", "1.25", "--merge")
+    if kind == "colab-to-remote":
+        assert flags.isdisjoint(doc["push_colab"]["command"])
+        doc = doc["pull_remote"]
+    command = doc["command"]
+    pull = arguments(command[command.index("pull") :])
+    assert (pull.workers, pull.stall_timeout, pull.merge) == (7, 1.25, True)
+    defaults = make(cli, kind)
+    command = defaults.get("pull_remote", defaults)["command"]
+    assert flags.isdisjoint(command)
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("--workers", 0),
+        ("--workers", 17),
+        ("--stall-timeout", 0),
+        ("--stall-timeout", "nan"),
+        ("--stall-timeout", "inf"),
+    ],
+)
+def test_bad_recipe_pull_options(cli, flag, value):
+    make(cli, "ms-to-drive", flag, value, rc=2)
+
+
+@pytest.mark.parametrize("kind", ["drive-to-ms", "preprocess-to-ms"])
+def test_push_only_recipe_rejects_pull_options(cli, kind):
+    make(cli, kind, "--merge", rc=2)
+    make(cli, kind, "--workers", 4, rc=2)
+    make(cli, kind, "--stall-timeout", 180, rc=2)
 
 
 @pytest.mark.parametrize(

@@ -8,6 +8,7 @@ from urllib.parse import quote
 import pytest
 from conftest import HTTP, REPO, TOKEN
 from modelscope_hub.errors import APIError, PermissionDeniedError
+
 from ms_relay.errors import RelayError, SecretRedactor, classify_error, forbidden
 from ms_relay.guardrails import atomic_output, checked
 from ms_relay.hub import Hub
@@ -162,7 +163,7 @@ def test_readonly_hardlink_overwrite(tmp_path, cli, pushed):
 
 
 def test_final_hash_before_unreadable_mode(cli, store, pushed, tmp_path, monkeypatch):
-    from ms_relay import packer, transfer
+    from ms_relay import transfer
 
     m = store.manifest
     m["files"][0]["mode"] = 0o200
@@ -176,14 +177,13 @@ def test_final_hash_before_unreadable_mode(cli, store, pushed, tmp_path, monkeyp
         return original(p, f)
 
     monkeypatch.setattr(transfer, "matches", matches)
-    for module in (packer, transfer):
-        monkeypatch.setattr(
-            module, "os", SimpleNamespace(name="posix", replace=os.replace)
-        )
-    cli("pull", REPO, tmp_path)
+    # Emulate POSIX mode publication without replacing the native lock backend.
+    monkeypatch.setattr(transfer, "os", SimpleNamespace(name="posix", path=os.path))
+    # Windows already makes files owner-readable, so the native packer is sufficient.
+    cli("pull", REPO, tmp_path / "out")
     assert checked_mode == [stat.S_IRUSR]
     if os.name != "nt":
-        assert stat.S_IMODE((tmp_path / "a").stat().st_mode) == 0o200
+        assert stat.S_IMODE((tmp_path / "out/a").stat().st_mode) == 0o200
 
 
 @pytest.mark.parametrize(

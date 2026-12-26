@@ -7,12 +7,17 @@ import shutil
 import stat
 import subprocess
 import tarfile
-from contextlib import contextmanager
+import threading
+import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from .config import MIB
 from .errors import RelayError, require
 from .guardrails import atomic_output, checked, disk_check, output_path, safe_name
+
+_ZSTD_TIMEOUT = 3600  # Whole process, including streaming up to 50 GiB per volume.
+_ZSTD_REAP_TIMEOUT = 5
 
 
 def zstd_backend():
@@ -57,6 +62,59 @@ class HashWriter:
 
 
 @contextmanager
+def _external_zstd(z, stream, write):
+    # Popen.__exit__ waits indefinitely. Own the pipe and the child separately.
+    proc = subprocess.Popen(
+        [z, "-q", "-c" if write else "-dc"],
+        stdin=subprocess.PIPE if write else stream,
+        stdout=stream.stream if write else subprocess.PIPE,
+    )
+    pipe = proc.stdin if write else proc.stdout
+    expired = threading.Event()
+
+    def stop():
+        # Attempt both operations even if the child raced us or cleanup fails.
+        with suppress(Exception):
+            proc.kill()
+        with suppress(Exception):
+            proc.wait(timeout=_ZSTD_REAP_TIMEOUT)
+
+    def expire():
+        if proc.poll() is None:
+            expired.set()
+            stop()
+
+    # A stalled child can block read, write or close before we reach wait().
+    deadline = time.monotonic() + _ZSTD_TIMEOUT
+    timer = threading.Timer(_ZSTD_TIMEOUT, expire)
+    timer.daemon = True
+    try:
+        timer.start()
+        try:
+            yield pipe
+            pipe.close()
+        except (OSError, EOFError, tarfile.TarError) as exc:
+            if expired.is_set():
+                raise RelayError(6, "zstd timed out") from exc
+            raise
+        finally:
+            timer.cancel()
+            timer.join(timeout=_ZSTD_REAP_TIMEOUT)
+        require(not expired.is_set(), "zstd timed out", 6)
+        try:
+            status = proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired as exc:
+            raise RelayError(6, "zstd timed out") from exc
+    except BaseException:
+        if proc.returncode is None:
+            stop()
+        with suppress(Exception):
+            pipe.close()
+        raise
+    require(status == 0, "zstd failed", 7)
+
+
+@contextmanager
 def codec(stream, compression, write):
     mode = "wb" if write else "rb"
     if compression == "none":
@@ -68,14 +126,8 @@ def codec(stream, compression, write):
         z = zstd_backend()
         require(z, "Install a zstd backend", 2)
         if isinstance(z, str):
-            with subprocess.Popen(
-                [z, "-q", "-c" if write else "-dc"],
-                stdin=subprocess.PIPE if write else stream,
-                stdout=subprocess.PIPE if not write else stream.stream,
-            ) as proc:
-                with proc.stdin if write else proc.stdout as pipe:
-                    yield pipe
-                require(proc.wait() == 0, "zstd failed", 7)
+            with _external_zstd(z, stream, write) as pipe:
+                yield pipe
         elif hasattr(z, "ZstdFile"):
             with z.ZstdFile(stream, mode) as f:
                 yield f
@@ -98,18 +150,18 @@ def copy_exact(src, dst, size):
 
 
 @contextmanager
-def push_lock(folder):
+def push_lock(folder, *, operation="push"):
     # Keep the empty lock file between runs. Unlinking it could let another
     # process lock a new inode while a contender still has the old one open.
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = checked(folder / ".active.lock", root=folder)
-    require(not path.exists() or path.is_file(), "Unsafe push lock")
+    require(not path.exists() or path.is_file(), f"Unsafe {operation} lock")
     with path.open("a+b") as lock:
         fd = lock.fileno()
         info = os.fstat(fd)
         require(
             stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0,
-            "Unsafe push lock",
+            f"Unsafe {operation} lock",
         )
         try:
             if os.name == "nt":
@@ -121,7 +173,7 @@ def push_lock(folder):
 
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise RelayError(8, "Cannot acquire exclusive push lock") from None
+            raise RelayError(8, f"Cannot acquire exclusive {operation} lock") from None
         try:
             yield
         finally:
@@ -146,6 +198,13 @@ def volume(folder, p, sources, compression, consume):
     except FileExistsError:
         raise RelayError(8, "Push staging file exists") from None
     created = os.fstat(out.fileno())
+
+    def cleanup():
+        checked(path, root=folder)
+        if path.exists():
+            require(os.path.samestat(created, path.stat()), "Push staging file changed")
+            path.unlink()
+
     try:
         with out:
             writer = HashWriter(out)
@@ -188,11 +247,12 @@ def volume(folder, p, sources, compression, consume):
             with path.open("rb") as file:
                 writer.hash = hashlib.file_digest(file, "sha256")
         yield path, writer.hash.hexdigest()
-    finally:
-        checked(path, root=folder)
-        if path.exists():
-            require(os.path.samestat(created, path.stat()), "Push staging file changed")
-            path.unlink()
+    except BaseException:
+        with suppress(Exception):
+            cleanup()
+        raise
+    else:
+        cleanup()
 
 
 class BoundedTar(tarfile.TarInfo):

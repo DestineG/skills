@@ -39,12 +39,18 @@ def connect(config, timeout):
                 continue
             raise RelayError(3, "Token rejected") from None
         require(user.username, "Missing authenticated username", 3)
-        return Hub(api, site, user.username)
+        # Only the SDK client can be reconstructed in another interpreter.
+        # An injected client factory may own in-memory state instead.
+        worker = (
+            (config.network, config.token, timeout) if type(api) is HubApi else None
+        )
+        return Hub(api, site, user.username, worker=worker)
 
 
 class Hub:
-    def __init__(self, api, site, user):
+    def __init__(self, api, site, user, *, worker=None):
         self.api, self.site, self.user = api, site, user
+        self.worker = worker
 
     def verify_repo(self, repo, visibility):
         info = self.api.get_repo(repo_id=repo, repo_type="dataset")
@@ -115,7 +121,7 @@ class Hub:
         kwargs = (
             {}
             if part is None
-            else dict(expected_sha256=part["sha256"], file_size=part["size_bytes"])
+            else {"expected_sha256": part["sha256"], "file_size": part["size_bytes"]}
         )
         p = checked(
             self.api.download_file(

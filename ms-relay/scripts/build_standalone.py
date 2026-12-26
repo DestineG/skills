@@ -6,7 +6,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "standalone/ms_relay_standalone.py"
-MODULES = "__init__ errors config network guardrails manifest hub packer transfer recipes standalone_entry".split()
+MODULES = [
+    "__init__",
+    "errors",
+    "config",
+    "network",
+    "guardrails",
+    "manifest",
+    "hub",
+    "packer",
+    "transfer",
+    "recipes",
+    "standalone_entry",
+]
 
 
 def build():
@@ -16,10 +28,14 @@ def build():
     ]
     globals_seen = {}
     imports = set()
+    after_definition = False
     for module in MODULES:
         path = ROOT / "src/ms_relay" / (module + ".py")
         source = path.read_text(encoding="utf8")
         tree = ast.parse(source)
+        if after_definition:
+            lines.append("")
+            after_definition = False
         lines.append("\n# ---- " + module + " ----")
         for node in tree.body:
             if isinstance(node, ast.ImportFrom) and (
@@ -48,16 +64,24 @@ def build():
             start = min(
                 [node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])]
             )
-            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            definition = isinstance(node, (ast.FunctionDef, ast.ClassDef))
+            if definition or after_definition:
                 lines.extend(["", ""])
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)) and lines[-1].startswith(
+                ("import ", "from ")
+            ):
+                lines.append("")
             lines.extend(source.splitlines()[start - 1 : node.end_lineno])
+            after_definition = definition
         for symbol in symtable.symtable(source, str(path), "exec").get_symbols():
             if symbol.is_assigned():
                 key = symbol.get_name()
                 if key in globals_seen:
                     raise ValueError("Duplicate global " + key)
                 globals_seen[key] = module
-    lines.extend(["", 'if __name__ == "__main__":', "    raise SystemExit(main())", ""])
+    lines.extend(
+        ["", "", 'if __name__ == "__main__":', "    raise SystemExit(main())", ""]
+    )
     result = "\n".join(lines)
     for node in ast.walk(ast.parse(result)):
         if isinstance(node, ast.ImportFrom):

@@ -7,6 +7,7 @@ from urllib.parse import quote
 import pytest
 from conftest import HTTP, REPO, TOKEN
 from modelscope_hub.errors import APIError
+
 from ms_relay.errors import RelayError
 from ms_relay.guardrails import protect, safe_tree
 from ms_relay.manifest import digest

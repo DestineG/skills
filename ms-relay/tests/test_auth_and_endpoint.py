@@ -4,6 +4,7 @@ import pytest
 from conftest import HTTP, REPO, TOKEN
 from modelscope_hub.api import HubApi
 from modelscope_hub.errors import AuthenticationError
+
 from ms_relay.config import SITES, Config
 from ms_relay.hub import Hub
 from ms_relay.standalone_entry import arguments
@@ -138,7 +139,7 @@ def test_real_creation_and_visibility(monkeypatch):
     monkeypatch.setattr(
         api.openapi,
         "get_dataset",
-        lambda *a: dict(id=REPO, private=True, visibility="private"),
+        lambda *a: {"id": REPO, "private": True, "visibility": "private"},
     )
     Hub(api, "cn", "alice").prepare(REPO, "private")
     assert requests[0][0] == "dataset"
@@ -150,7 +151,7 @@ def test_logging_redaction(cli, store, caplog):
     from urllib.parse import quote
 
     def whoami():
-        logging.warning("%s %s", TOKEN, quote(TOKEN, safe=""))
+        logging.getLogger(__name__).warning("%s %s", TOKEN, quote(TOKEN, safe=""))
         raise HTTP(401, TOKEN)
 
     store.api.whoami.side_effect = whoami

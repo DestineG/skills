@@ -12,9 +12,14 @@ from .transfer import write_json
 
 RECEIPT = "relay_receipt.json"
 ARCHIVER = """import sys,subprocess,tarfile
-subprocess.run([sys.executable,*sys.argv[3:]],check=True)
+code = subprocess.run([sys.executable,*sys.argv[3:]]).returncode
+if code:
+    sys.exit(code)
+def payload_only(info):
+    if info.name != './.ms-relay-staging':
+        return info
 with tarfile.open(sys.argv[1],'w') as archive:
-    archive.add('../work/payload',arcname='.')
+    archive.add('../work/payload',arcname='.',filter=payload_only)
 """
 COLLECT = """import os,sys,subprocess,shutil,stat
 from pathlib import Path
@@ -30,7 +35,7 @@ for directory, dirs, files in os.walk(payload):
         mode = path.lstat().st_mode
         if stat.S_ISREG(mode) or stat.S_ISDIR(mode):
             path.chmod(mode | 0o600 | (0o100 if stat.S_ISDIR(mode) or mode & 0o111 else 0))
-subprocess.run([sys.executable,*sys.argv[3+int(sys.argv[1]):]],check=True)
+sys.exit(subprocess.run([sys.executable,*sys.argv[3+int(sys.argv[1]):]]).returncode)
 """
 
 
@@ -48,7 +53,7 @@ def recipe(a, c, redactor):
     roots = [basename(uri) for uri in a.input_root]
     names = [token, RECEIPT, *roots]
     require(
-        len(set(n.casefold() for n in names)) == len(names),
+        len({n.casefold() for n in names}) == len(names),
         "Ambiguous sandbox basenames",
     )
     for uri in a.input_root:
@@ -87,6 +92,18 @@ def recipe(a, c, redactor):
         "--network",
         c.network,
     ]
+    pull_options = []
+    if a.workers is not None:
+        pull_options += ["--workers", str(a.workers)]
+    if a.stall_timeout is not None:
+        pull_options += ["--stall-timeout", str(a.stall_timeout)]
+    if a.merge:
+        pull_options.append("--merge")
+    require(
+        not pull_options or a.kind in ("ms-to-drive", "colab-to-remote"),
+        "Download options require a recipe with a pull step",
+        2,
+    )
     python = a.python or "python3"
     script = [python, "../code/" + code]
 
@@ -115,21 +132,21 @@ def recipe(a, c, redactor):
             else (a.pull_needs if a.pull_needs is not None else "CPU")
         ).split(",")
         require(all(v.strip() for v in prefs), "Empty preferences", 2)
-        return dict(
-            command=argv,
-            code=a.code_uri,
-            inputs=[a.token_uri],
-            input_roots=a.input_root if push else [],
-            required_outputs=outputs,
-            env={},
-            input_cache="off",
-            duration_s=a.duration_s,
-            needs=dict(
-                preferences=[v.strip() for v in prefs],
-                disk_gb=a.disk_gb,
-                ram_gb=a.ram_gb,
-            ),
-        )
+        return {
+            "command": argv,
+            "code": a.code_uri,
+            "inputs": [a.token_uri],
+            "input_roots": a.input_root if push else [],
+            "required_outputs": outputs,
+            "env": {},
+            "input_cache": "off",
+            "duration_s": a.duration_s,
+            "needs": {
+                "preferences": [v.strip() for v in prefs],
+                "disk_gb": a.disk_gb,
+                "ram_gb": a.ram_gb,
+            },
+        }
 
     if a.kind == "ms-to-drive":
         require(
@@ -146,7 +163,7 @@ def recipe(a, c, redactor):
             if a.repo
             else f"{a.namespace}/ms-relay-{a.transfer_id}"
         )
-        argv = script + ["pull", target, "../work/payload", *common]
+        argv = script + ["pull", target, "../work/payload", *common, *pull_options]
         result = node(
             [python, "-c", ARCHIVER, "../out/" + a.output_archive, *argv],
             [a.output_archive],
@@ -215,13 +232,14 @@ def recipe(a, c, redactor):
                     "--from-receipt",
                     "../inputs/" + RECEIPT,
                     *common,
+                    *pull_options,
                 ],
                 [],
             )
             remote.update(
                 deps=["push_colab"], inputs=["@push_colab/" + RECEIPT, a.token_uri]
             )
-            result = dict(push_colab=result, pull_remote=remote)
+            result = {"push_colab": result, "pull_remote": remote}
     redactor.check(result)
     if a.out:
         write_json(a.out, result)

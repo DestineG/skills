@@ -54,7 +54,11 @@ default_repo = "alice/transfer"
 - 推送临时目录按站点、仓库、远端前缀和 ID 隔离。共用同一临时目录时，同一传输的并发写入会以 8 退出。结束后释放系统锁并保留空的 `.active.lock`，请勿在推送期间删除它。不同机器或不同临时目录之间仍需自行保证单写。
 - 使用 `--consume` 时请指定源树之外的 `--receipt-out`。首次删源前会原子写入 `state=in_progress` 的定位信息，成功后替换为可供 `--from-receipt` 使用的完整回执。中断后从临时回执或失败 JSON 的 `data.transfer_id` 找回原 ID，先用 `status owner/ms-relay-ID` 核对，再用原命令加 `--resume --transfer-id 原ID` 重跑。即使源已全部消费，也要保留原路径参数并显式传这两个选项。勿换新 ID。重跑只清除当前 ID 的计划残卷，保留其他任务的临时文件。
 - **不可逆**的 `--consume` 只用于已获授权的可写临时源。先用 `--consume --dry-run` 检查清单。每个文件所有卷上传并确认清单后再校验身份与内容，逐文件 unlink。失败前已消费的文件不会回滚。根目录、工作目录及祖先、家目录、Drive、只读沙箱、链接和重复身份均受保护。远端副本仍需独立备份。
-- `pull` 默认 4 线程，可选 1 到 16。仅重试瞬时错误及卷损坏，默认 3 次。按清单摘要隔离 staging，校验通过的已有文件可复用。自定义 `--tmp-dir` 应选独立目录。`--keep-staging` 保留分卷。先预检所有路径和归档，再在目标同盘核验并原子发布每个文件。不同内容需显式 `--overwrite`。操作整体不提供事务回滚。确保有分卷和解包两份空间。
+- `--consume` 在删源前核验每卷 SHA-256。列表缺少哈希时会回读，需额外流量和单卷临时空间。无法验证时保留尚未消费的源文件。
+- `pull` 默认并发下载 4 卷，可选 1 到 16。每卷独立运行，`--stall-timeout` 默认 180 秒。只有载荷字节数超过历史最高值才重置计时，收齐后合并与校验另有一次两倍时长的宽限期。超时先终止并回收子进程，再清理和重试。瞬时错误及下载损坏默认重试 3 次。清单读取和列表查询同样遵循 `--retries`。
+- 暂存目录按传输 ID、清单摘要和目标路径隔离。保留空的 `.active.lock`，同一暂存目录被占用时退出 8。`--keep-staging` 保留分卷。后续拉取可以复用校验通过的分卷，仅清理本次新建的分卷和临时目录。若要再次推送整个目标目录，请将 `--tmp-dir` 置于目标之外。
+- DEST 含无关文件或目录时，用 `--merge` 保留它们并添加新文件。同名文件内容相同则跳过，内容不同返回 8，覆盖需显式授权 `--overwrite`。仅有清单文件、其父目录及根部 `.ms-relay-staging` 时可直接重拉。先预检所有路径和归档，再在目标同盘核验并原子发布每个文件。操作整体不提供事务回滚。确保有分卷和解包两份空间。
+- 有清单时，clean 先核验全部待删分卷，缺哈希时回读。当前传输 data/ 下有外来文件时，即使 `--files-only` 也会在首次删除前停止。预演与实删返回计划路径 paths。中断时检查已确认删除数 deleted_count 和 partial_deletion。若有 deletion_unconfirmed，请先核实远端状态。
 - 默认拒绝未完成清单。`--allow-incomplete` 仅恢复完整文件且不得联用清理。多机分发保留默认远端副本。仅在最后一台接收机验证成功且已授权时使用 `pull --clean --yes`。
 - `clean` 默认预演，`--dry-run` 高于 `--yes`。ModelScope 新建 dataset 可能自带 `.gitattributes` 和 `README.md`。仅对明确新建且无其他文件的临时仓，在首卷上传前记录 `initial_boilerplate`（路径、SHA-256 和字节数，空仓为 `[]`）。整仓删除要求基线完整匹配。已有仓、缺基线的旧清单、平台文件改动或外来文件都会阻止整删，查看 `skip_reason` 和 `manual_delete_url`。
 - 实测删仓可能返回权限拒绝 403 或 10020301011。默认降级为只清本次载荷和清单，保留平台文件，检查 `degraded`、`files_deleted` 和 `repo_deleted`。配额类 403 返回 4，不降级。`--strict-delete` 在整删资格不符时返回 8，权限拒绝返回 3，两种情况均不删载荷。显式 `--files-only` 优先。共享仓、残骸清理均逐文件删除。无清单残骸需 `--force-no-manifest --endpoint cn|ai --yes`，仅处理白名单数字卷。每批至多 100 个精确路径，清空 data 后最后删清单。Git LFS 历史仍可能占配额。
@@ -79,6 +83,8 @@ ml-orch-v2 --json wf plan GRANT '@workflow.json'
 ```
 
 将脚本预放到 `store://data/code/ms_relay_standalone.py` 或指定 `--code-uri`。存储路径需在 Grant 范围内且对目标可达。凭据用只读 inputs 单独挂载，关闭 input_cache。单根只传数据子树，多根会复制选定子树到 work/payload，需要额外磁盘。可信的预处理命令应在 work/payload 生成数据，严禁复制整个 inputs。可用 `--ensure-modelscope` 安装依赖。推送声明并写入 `../out/relay_receipt.json`。ms-to-drive 输出单个未压缩 tar，默认 `../out/payload.tar`。DAG 通过上游回执寻址，远端必须提供持久绝对路径。提交前按设备、预算和授权范围核对资源偏好、存储、可用空间及超时。
+
+ms-to-drive 和 colab-to-remote 支持将 `--workers`、`--stall-timeout`、`--merge` 传给拉取步骤。生成的包装脚本透传子命令退出码。ms-to-drive 在拉取成功后归档，排除暂存目录。
 
 示例假设 Grant 含 Colab T4 和远端 A100。替换 GRANT、硬件名和路径，接收偏好 `--pull-needs` 必填。硬件偏好不能唯一指定机器时，请先核对可选设备和各自的挂载点。`wf plan` 检查模板、依赖和输入树，具体任务另用 `plan` 核验存储可达性、预算和磁盘。跨机配方自动带 `--require-persistent-dest`，接收端按本机语义拒绝相对路径、工作目录和 ML 沙箱路径。请确认该目录在任务结束后仍挂载。多根复制只调整副本权限。预处理命令需要可信，凭据副本检测只覆盖原文件和去空白后令牌的完整字节匹配。
 

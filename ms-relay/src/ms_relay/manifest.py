@@ -3,7 +3,7 @@
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TypedDict
 
 from . import __version__
@@ -60,7 +60,7 @@ class Manifest(dict):
 
 
 def now():
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def digest(data):
@@ -91,15 +91,15 @@ def location(site, repo, tid, shared, *, legacy=False):
         site in SITES and (shared or repo.split("/")[1] == "ms-relay-" + tid),
         "Site or repository mismatch",
     )
-    return dict(
-        schema_version=1,
-        site=site,
-        endpoint=SITES[site],
-        repo_id=repo,
-        transfer_id=tid,
-        repo_mode="shared" if shared else "ephemeral",
-        remote_prefix=f"relays/{tid}/" if shared else "",
-    )
+    return {
+        "schema_version": 1,
+        "site": site,
+        "endpoint": SITES[site],
+        "repo_id": repo,
+        "transfer_id": tid,
+        "repo_mode": "shared" if shared else "ephemeral",
+        "remote_prefix": f"relays/{tid}/" if shared else "",
+    }
 
 
 def check_location(obj, loc):
@@ -248,7 +248,7 @@ def parse_json(raw):
 
 
 def timestamp(s):
-    return isinstance(s, str) and datetime.fromisoformat(s).tzinfo == timezone.utc
+    return isinstance(s, str) and datetime.fromisoformat(s).tzinfo == UTC
 
 
 def validate(m, loc):

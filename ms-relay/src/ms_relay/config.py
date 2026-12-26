@@ -4,7 +4,7 @@ import re
 import secrets
 import tomllib
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from .errors import RelayError, require
@@ -14,7 +14,7 @@ MIB = 1 << 20
 
 
 def parse_size(value):
-    m = re.fullmatch(r"([0-9]{1,12})([KMG]i?B|B)?", value, re.I)
+    m = re.fullmatch(r"([0-9]{1,12})([KMG]i?B|B)?", value, re.IGNORECASE)
     require(m, "Expected size such as 2GiB", 2)
     unit = (m[2] or "B").upper()
     size = int(m[1]) * (1024 if "I" in unit else 1000) ** "BKMG".index(unit[0])
@@ -45,7 +45,7 @@ def validate_transfer_id(value, code=2, *, legacy=False):
 
 
 def new_id():
-    return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(4)
+    return datetime.now(UTC).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(4)
 
 
 @dataclass

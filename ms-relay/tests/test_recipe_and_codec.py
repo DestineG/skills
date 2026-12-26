@@ -6,8 +6,9 @@ import sys
 import pytest
 import zstandard
 from conftest import REPO, TOKEN
-from ms_relay.manifest import digest
 from test_recipes import BASE
+
+from ms_relay.manifest import digest
 
 
 @pytest.mark.parametrize(
@@ -173,7 +174,7 @@ def test_readonly_multi_consume(cli, store, tmp_path, monkeypatch):
 def test_zstd_real_frame_and_damaged_archive(
     cli, store, tmp_path, src, monkeypatch, backend
 ):
-    import ms_relay.packer as packer
+    from ms_relay import packer
 
     if backend == "module":
         monkeypatch.setattr(packer, "zstd_backend", lambda: zstandard)

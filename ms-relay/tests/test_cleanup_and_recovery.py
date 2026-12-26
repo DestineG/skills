@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 from conftest import HTTP, REPO
 from modelscope_hub.errors import NotExistError, ServerError
+
 from ms_relay.guardrails import Source
 from ms_relay.manifest import digest
 from ms_relay.standalone_entry import main
@@ -16,7 +17,8 @@ def test_fresh_dataset_baseline(cli, store, src, denied):
     store.data.update(DEFAULTS)
     cli("push", src, "--transfer-id", "demo")
     assert store.manifest["initial_boilerplate"] == [
-        dict(path=n, size_bytes=len(v), sha256=digest(v)) for n, v in DEFAULTS.items()
+        {"path": n, "size_bytes": len(v), "sha256": digest(v)}
+        for n, v in DEFAULTS.items()
     ]
     if denied:
         store.api.delete_repo.side_effect = HTTP(403)
@@ -64,7 +66,7 @@ def test_no_unsafe_drop(cli, store, src, case):
     if case == "forged":
         store.data["other"] = b"bad"
         m["initial_boilerplate"].append(
-            dict(path="other", sha256=digest(b"bad"), size_bytes=3)
+            {"path": "other", "sha256": digest(b"bad"), "size_bytes": 3}
         )
     store.alter(m)
     before = store.data.copy()
@@ -143,7 +145,9 @@ def test_quota_repo_degrades(cli, src, store, status, code):
 def test_quota_repo_retry(cli, src, store, tid, kind, status, rc, calls):
     repo = f"alice/ms-relay-{tid}"
     store.api.upload_file.side_effect = kind(
-        "Upload failed", status_code=status, url=f"https://modelscope.cn/datasets/{repo}"
+        "Upload failed",
+        status_code=status,
+        url=f"https://modelscope.cn/datasets/{repo}",
     )
     cli("push", src, "--transfer-id", tid, "--retries", 2, rc=rc)
     assert store.api.upload_file.call_count == calls
@@ -219,7 +223,7 @@ def test_stale_push_files_only_in_current_plan(cli, store, tmp_path, src, monkey
     ] == stale
 
 
-def test_skipped_parts_removed_cache_isolated(cli, store, tmp_path, pushed):
+def test_skipped_parts_preserved_cache_isolated(cli, store, tmp_path, pushed):
     root = tmp_path / "out"
     args = ["pull", REPO, root]
     cli(*args, "--keep-staging")
@@ -228,9 +232,18 @@ def test_skipped_parts_removed_cache_isolated(cli, store, tmp_path, pushed):
     other.mkdir()
     (other / "000000").touch()
     (stage / "keep").touch()
+    (stage / "other-job").mkdir()
+    (stage / "other-job" / "keep").write_bytes(b"busy")
+    lock = (stage / ".active.lock").stat()
     assert cli(*args)["skipped"] == 2
-    assert sorted(p.name for p in stage.iterdir()) == ["keep"]
+    assert (stage / ".active.lock").stat().st_ino == lock.st_ino
+    assert (stage / "other-job" / "keep").read_bytes() == b"busy"
+    assert (stage / "keep").exists()
+    assert (stage / "000000").read_bytes() == b"alpha"
     assert (other / "000000").exists()
+    (root / "a").unlink()
+    assert cli(*args)["restored"] == 1
+    assert (stage / "000000").read_bytes() == b"alpha"
     caches = [
         Path(c.kwargs["cache_dir"])
         for c in store.api.download_file.call_args_list

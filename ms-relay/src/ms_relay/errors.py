@@ -55,7 +55,7 @@ class SecretRedactor:
 
     def scrub(self, text):
         for item in self.secrets:
-            text = re.sub(re.escape(item), "[REDACTED]", text, flags=re.I)
+            text = re.sub(re.escape(item), "[REDACTED]", text, flags=re.IGNORECASE)
         return self.pattern.sub("[REDACTED]", text)
 
     def check(self, obj):
@@ -188,7 +188,7 @@ def classify_error(exc):
 
 
 def make_success_payload(cmd, data, duration_s):
-    return dict(ok=True, cmd=cmd, data=data, duration_s=round(duration_s, 3))
+    return {"ok": True, "cmd": cmd, "data": data, "duration_s": round(duration_s, 3)}
 
 
 def make_error_payload(cmd, error):

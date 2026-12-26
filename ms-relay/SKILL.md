@@ -21,9 +21,16 @@ uv run --project "<SKILL_DIR>" ms-relay clean --from-receipt "<RECEIPT>" --json
 1. 确认源、目标、站点、仓库、数据可见性和授权。先 doctor。凭据优先级为 `--token-file`、`MODELSCOPE_API_TOKEN`、`~/.config/ms-relay/config.toml` 中的 token_file 或 token、同目录 token.txt。严禁将明文放入参数、日志、任务配置或数据树。
 2. 默认 `--endpoint auto` 先 cn，仅明确凭据拒绝才试 ai。可固定站点。默认 `--network direct` 绕过系统代理，需沿用代理时选 env。环境变量为 MS_RELAY_ENDPOINT、MS_RELAY_NETWORK。
 3. 默认临时私有仓 `owner/ms-relay-ID`。共享仓用 `--repo owner/name`，通过 `ls --repo owner/name` 枚举，以 `owner/name:ID` 或回执定位。优先使用回执，禁止与 TARGET 同传。一个 ID 只允许一个写入者。公开发布需明确授权。
-4. 预演后按相同 ID 和参数上传或续传。默认 2GiB 分卷，压缩应指定 `--mode pack`。确认 status 的 state 为 complete 且 missing_parts 为空。pull 默认保留远端；默认 4 线程，允许 1 到 16。预留分卷和最终数据空间。
-5. 仅在已获明确授权时使用 `--consume`、`--overwrite` 或执行删除。消费前加 `--dry-run` 检查 would_consume_files。只消费可写临时数据，每个源文件在所有卷和清单均确认后才删除，无法整体回滚。不要绕过链接、保护目录、站点、可见性、哈希和路径护栏。
-6. clean 默认预演，核对精确范围后才用 `--yes`。`--files-only` 保留仓库。仅自建且无外来文件的临时仓可整仓删除。403 或业务码 10020301011 默认逐文件清理，检查 degraded、repo_deleted、files_deleted 和 manual_delete_url，不承诺 LFS 历史立即释放。`--strict-delete` 禁止降级。无清单残骸仅可用显式站点和 `--force-no-manifest --yes` 删除白名单数字卷。多机分发期间禁止提前清理。自动清理需要 `pull --clean --yes`，禁止联用 `--allow-incomplete`。
+4. 预演后按相同 ID 和参数上传或续传。默认 2 GiB 分卷，压缩应指定 `--mode pack`。确认 status 的 state 为 complete 且 missing_parts 为空。pull 默认保留远端。预留分卷和最终数据空间。
+5. 仅在已获明确授权时使用 `--consume`、`--overwrite` 或执行删除。消费前加 `--dry-run` 检查 would_consume_files。只消费可写临时数据。每个源文件的所有卷都须有匹配的远端 SHA-256。列表缺哈希时，程序会回读分卷并计算 SHA-256，需额外下载流量和单卷临时空间。仅大小相同、回读失败或清单变化均不能授权删源。已消费的其他文件无法回滚。
+6. clean 默认预演，核对 paths 后才用 `--yes`。有清单时，预演与实删均先核验整个计划，包括各卷内容和当前传输 data/ 下的额外文件。发现替换或外来载荷即停止，`--files-only` 也不例外。失败时检查 deleted_count（已确认删除的路径数）、partial_deletion 和 deletion_unconfirmed。无法确认时先重查远端。无清单残骸仅可用显式站点和 `--force-no-manifest --yes` 清理白名单数字卷。多机分发期间禁止提前清理。自动清理需要 `pull --clean --yes`，禁止联用 `--allow-incomplete`。
+
+## 拉取与重试
+
+- DEST 含清单以外的文件或目录（包括空目录）时，默认退出 8。使用 `--merge` 保留它们、补齐缺失文件并跳过内容相同的文件。同名内容不同仍退出 8，只有 `--overwrite` 允许覆盖。仅有本清单文件、其父目录和根部 `.ms-relay-staging` 时，可直接重复拉取。
+- `--workers` 默认 4，范围 1 到 16。每卷下载使用独立子进程。`--stall-timeout` 默认 180 秒，仅当有效载荷字节数超过历史最高值才重置计时。达到预期大小后，SDK 合并与校验最多再用两倍超时时间。超时先终止并回收进程，再清理本次临时目录并重试。耗尽重试返回 6。无法回收则保留现场并退出 8。
+- `--tmp-dir` 可由不同目标共用。传输 ID、清单摘要和目标绝对路径共同确定暂存目录。同一目录被占用时退出 8。空的 `.active.lock` 会保留，请勿删除。需要将 DEST 再次作为推送源时，拉取时请把 `--tmp-dir` 放在 DEST 之外。
+- push、pull、status、ls 和 clean 的清单读取、列表查询遇瞬时错误时按 `--retries` 重试，默认 3 次，范围 0 到 10。删除请求不会因确认失败而盲目重发。
 
 ## 单文件往返与中断
 
@@ -44,7 +51,7 @@ uv run --project "<SKILL_DIR>" ms-relay clean --from-receipt "<RECEIPT>" --json
 
 使用 `recipe KIND --token-uri store://private/auth.txt --out task.json` 离线生成，具体参数见 [README](README.md)。单文件 `standalone/ms_relay_standalone.py` 对应默认 `store://data/code/ms_relay_standalone.py`，需要 modelscope ≥1.40.3 和 modelscope-hub ≥0.7.3。凭据置于 inputs，数据置于 input_roots，input_cache 固定 off，env 无密钥。
 
-节点默认用 `python3`。Windows 节点仅有 `python.exe` 时，生成配方时加 `--python python`，确保所有节点都能运行该命令。`--prep-cmd` 和 `--ensure-modelscope` 需要 POSIX `sh`。
+节点默认用 `python3`。Windows 节点仅有 `python.exe` 时，生成配方时加 `--python python`，确保所有节点都能运行该命令。`--prep-cmd` 和 `--ensure-modelscope` 需要 POSIX `sh`。ms-to-drive 和 colab-to-remote 可将 `--workers`、`--stall-timeout`、`--merge` 传给拉取步骤。纯上传配方传这些参数会退出 2。多根复制和归档包装脚本透传子进程退出码，拉取失败时不打包。
 
 - drive-to-ms 选 `--input-root` 的数据子树，禁止推整个 inputs。
 - preprocess-to-ms 的可信 `--prep-cmd` 生成 `../work/payload`，只对可写工作副本使用 consume。
