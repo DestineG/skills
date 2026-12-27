@@ -24,7 +24,7 @@ uv run --project "<SKILL_DIR>" ms-relay clean --from-receipt "<RECEIPT>" --json
 | 海外 ↔ 海外（Colab ↔ Colab / 海外节点） | `auto`（通常选 `ai`）或固定 `ai` | 均走 `.ai` 避免跨境绕行 |
 | **单站跨境（`Colab → AutoDL` / `国内节点 → Colab`）** | **强制固定瓶颈接收端 `cn` 或 `ai`** | **新推送 `auto` 只测发送端 `whoami()` RTT！** 例如 `Colab → AutoDL` 必须固定 `--endpoint cn`（确保 AutoDL 国内直连拉取），严禁用 `auto` |
 
-- 新 `push` 和 `doctor` 用 `auto` 且双站均配置时并发探测 `whoami()`（总预算 ≤5s），取 RTT 更低者（差值 `<50ms` 确定性选 `cn`）。单站故障则降级到健康站并报告每站诊断。仅配单站时跳过跨站探测。**推送一旦选站，全程锁定。**
+- 新 `push` 和 `doctor` 用 `auto` 且双站均配置时，由独立进程并发探测，SDK 初始化和 `whoami()` 共用 ≤5s 期限，超时终止并回收进程。选认证 RTT 更低者（差值 `<50ms` 选 `cn`）。单站故障时选健康站并报告各站诊断。仅配单站时跳过跨站探测。**推送一旦选站，全程锁定。**
 - 网络默认 `--network direct`（屏蔽环境/WinINET 代理），需沿用代理时传 `--network env`；环境变量支持 `MS_RELAY_ENDPOINT`、`MS_RELAY_NETWORK`。
 
 ## 配置与凭据
@@ -56,10 +56,10 @@ default_repo = "alice_global/transfer"
 
 ## 双站镜像（v2）
 
-- 确认允许跨站复制后，在有两站独立凭据的机器执行 `ms-relay replicate --from-receipt cn.json --to ai --receipt-out both.json --dry-run --json`。预演检查已有目标仓的可见性和前缀冲突，不下载数据卷。核对目标仓、ID 与卷大小后去掉 `--dry-run`。反向用 `--to cn`。禁用 `--endpoint`、`--consume`。
-- 输入完整 v1 或仅含源站的 v2，默认沿用源 ID 和可见性。先核对受保护的凭据摘要，上传前扫描令牌及凭据内容（压缩卷需解码，分片文件需额外下载一遍跨卷扫描）。`--workers` 限单卷内下载并发（默认 1）。目标卷全部通过 SHA-256 校验后才发布 `complete`，缺哈希时回读；复查目标列表和对象身份后原子写 v2（可同路径）。失败查 `data.target` 和 `data.rollback`。v2 不可用于 `push --resume-from`。
-- `status --from-receipt both.json` 默认查全部站，`--endpoint cn|ai` 可固定单站。只查清单和列表，缺哈希的卷列入 `unverified_parts`，该站 `complete=false`。`pull DEST --from-receipt both.json` 按 RTT 选站，显式配置失效的站点报告 `AUTH`。仅自动选站且还原前遇 4/5/6 可切换一次，首次发现大小或哈希不符即退出 7，不切站。
-- `clean --from-receipt both.json` 默认预演所有站。实删须 `--yes --site cn|ai|all`，单站也可用 `--endpoint cn|ai` 代替 `--site`。全部所选站预检通过才按站执行；复查对象身份，失败或中断即停。查 `sites`、`skipped_sites`、`partial_site_cleanup` 与 `deletion_unconfirmed`。禁用 `--force-no-manifest`。
+- 确认允许跨站复制后，在有两站独立凭据的机器执行 `ms-relay replicate --from-receipt cn.json --to ai --receipt-out both.json --dry-run --json`。预演检查暂存与回执路径、已有目标仓可见性和前缀冲突，列举失败即停，不下载数据卷。核对目标仓、ID 与卷大小后去掉 `--dry-run`。反向用 `--to cn`。禁用 `--endpoint`、`--consume`。
+- 输入完整 v1 或仅含源站的 v2，默认沿用源 ID 和可见性。上传前扫描凭据，逐文件核验 SHA-256（tar 逐成员校验，分片文件额外下载一遍跨卷扫描），据此重算内容摘要。`--workers` 限单卷内下载并发（默认 1）。目标卷全部通过校验后才发布 `complete`，缺哈希时回读。发布后再次回读无稳定标识的卷并复查列表和对象身份，再原子写 v2（可同路径）。失败查 `data.target`、`data.rollback`、`data.receipt`。v2 不可用于 `push --resume-from`。
+- `status --from-receipt both.json` 默认查全部站，`--endpoint cn|ai` 可固定单站。清单须与列表中的路径、大小和可用哈希一致。缺哈希的卷列入 `unverified_parts`，该站 `complete=false`。`pull DEST --from-receipt both.json` 按 RTT 选站，显式配置失效的站点报告 `AUTH`。仅自动选站且还原前遇 4/5/6 可切换一次，卷校验失败保留退出码 7。任一任务清理、回收或关闭失败均阻止切换。
+- `clean --from-receipt both.json` 默认预演所有站。实删须 `--yes --site cn|ai|all`，单站也可用 `--endpoint cn|ai` 代替 `--site`。所选站全部预检通过才逐站复核删除方式、路径、对象身份和已验证的平台文件摘要。只删文件的计划不能升级为整仓删除。失败或中断即停。仅跳过站点不会标为部分删除。查 `sites`、`skipped_sites`、`partial_site_cleanup` 与 `deletion_unconfirmed`。禁用 `--force-no-manifest`。
 - `--site` 仅用于 v2 清理，与 `--endpoint` 互斥。不得用于 v1 或 `TARGET`（退出 2）。
 - v2 `pull --clean --yes` 必须显式指定 `--site cn|ai|all`。清理范围独立于实际下载站点；显式 `--transfer-id` 须同时匹配全部下载候选站和选定清理站。清理失败仍保留还原结果，详情见 `data.clean`。仍有接收方时不要清理。完整流程见 [README](README.md#双站镜像v2)。
 
@@ -81,9 +81,10 @@ ml-orch-v2 --json wf plan GRANT '@workflow.json'
 - **不可逆 `--consume` 强校验**：仅获明确授权且用于可写临时源；先跑 `--dry-run` 核对 `would_consume_files`；每源文件全卷均须通过远端 SHA-256 正向核验（列表缺哈希时自动回读分卷，需额外流量与单卷空间）；已删文件无法回滚。
 - **写入与空间**方面，`push` 默认临时私有仓 `owner/ms-relay-ID`（公开需明确授权 `--visibility public`），共享仓用 `--repo owner/name`（单 ID 仅单写入者）。默认 2 GiB 分卷，压缩需 `--mode pack`。接收端至少预留分卷+还原双份空间。
 - **拉取防覆盖与假死熔断**：DEST 含无关文件或空目录默认退出 8，用 `--merge` 保留它们并跳过同内容文件（冲突仍退出 8，覆盖须授权 `--overwrite`）。`--workers` 默认 4（1–16），每卷独立可强杀子进程；`--stall-timeout` 默认 180s（仅有效载荷增长重置，合并校验享 2× 宽限，超时先终止回收再清理重试，耗尽退出 6，无法回收留现场退出 8）；`--tmp-dir` 跨目标隔离并保留空 `.active.lock`，需再推送 DEST 时将 `--tmp-dir` 置于 DEST 外。
-- **清理预检**：`clean` 默认预演，核对 `paths` 后才 `--yes`；有清单时全量预检各卷与 `data/` 外来文件（遇替换/外来载荷即停，`--files-only` 亦然）；清理与回滚逐批确认，最后单独删清单，期间避免并发写入。失败查 `deleted_count`、`partial_deletion`、`deletion_unconfirmed`；无清单残骸仅限显式 `--endpoint cn|ai --force-no-manifest --yes`（白名单数字卷）；多机分发期间禁止提前清理；`pull --clean --yes` 禁联用 `--allow-incomplete`。
+- **清理预检**：`clean` 默认预演，核对 `paths` 后才 `--yes`。有清单时全量预检各卷与 `data/` 外来文件，`--files-only` 亦然。无清单残骸仅限显式 `--endpoint cn|ai --force-no-manifest --yes`（白名单数字卷）。多机分发期间禁止提前清理。`pull --clean --yes` 禁联用 `--allow-incomplete`。
+- 清理与回滚遇对象身份变化即停，删除前复读无稳定标识的卷。每批只发一次删除请求，逐批确认，最后单独删清单。整删须确认仓库已不存在。期间避免并发写入。结果不明先查 `deleted_count`、`partial_deletion`、`deletion_unconfirmed`、`unconfirmed_paths`。
 
 ## 退出码与结果
 
-成功读 `ok, cmd, data, duration_s`；失败读 `error.{class,message,retryable}`（`push` 失败另含 `data` 定位与 `resume_hint`）。
-退出码：`0 OK | 1 UNKNOWN | 2 USAGE | 3 AUTH | 4 UNAVAILABLE | 5 NOT_FOUND | 6 TRANSIENT | 7 INTEGRITY | 8 GUARDRAIL | 9 BUDGET | 10 WAIT_TIMEOUT`（4/6/10 可重试；**遇 7 或 8 立即停止写删并保留现场核查**）。
+成功读 `ok, cmd, data, duration_s`。失败读 `error.{class,message,retryable}`，推送恢复查 `resume_hint`。会话关闭失败时，`data` 保留已完成操作的结果及分站 `close_errors`，暂存清理错误查 `cleanup_error`。
+退出码为 `0 OK | 1 UNKNOWN | 2 USAGE | 3 AUTH | 4 UNAVAILABLE | 5 NOT_FOUND | 6 TRANSIENT | 7 INTEGRITY | 8 GUARDRAIL | 9 BUDGET | 10 WAIT_TIMEOUT`。4/6/10 先查 `retryable` 和远端状态，**遇 7 或 8 立即停止写删并保留现场核查**。

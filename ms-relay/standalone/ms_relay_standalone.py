@@ -34,8 +34,19 @@ class RelayError(Exception):
         super().__init__(message)
         self.exit_code = ExitCode(code)
         self.error_class = ErrorClass[self.exit_code.name]
-        self.retryable = code in (4, 6, 10)
         self.data = data
+
+    @property
+    def unresolved_cleanup(self):
+        return bool(
+            self.data
+            and {"cleanup_error", "close_errors", "unreaped"} & self.data.keys()
+        )
+
+    @property
+    def retryable(self):
+        # A cleanup problem can be attached after the operation has failed.
+        return self.exit_code in (4, 6, 10) and not self.unresolved_cleanup
 
 
 def require(test, message, code=8):
@@ -139,8 +150,16 @@ def auth_rejected(exc):
     )
 
 
-def forbidden(exc):
-    status = http_status(exc)
+def repo_missing(exc):
+    """Only explicit provider results can establish repository absence."""
+    if isinstance(exc, RelayError):
+        return exc.exit_code == ExitCode.NOT_FOUND
+    status = http_status(exc, structured_only=True)
+    return status == 404 or (status is None and type(exc).__name__ == "NotExistError")
+
+
+def forbidden(exc, *, structured_only=False):
+    status = http_status(exc, structured_only=structured_only)
     if status == 404 or (status is not None and status >= 500):
         return False
     return not quota_error(exc) and (
@@ -211,6 +230,28 @@ def error_details(error):
         "message": str(error),
         "retryable": error.retryable,
     }
+
+
+def record_cleanup(error, details):
+    """Keep the original diagnostic key and retain each additional failure."""
+    if error.data is None:
+        error.data = {}
+    if "cleanup_error" in error.data:
+        first = error.data["cleanup_error"]
+        error.data.setdefault("cleanup_errors", [first]).append(details)
+    else:
+        error.data["cleanup_error"] = details
+
+
+def cleanup_failure(primary, failure, *others):
+    """Re-raise the original failure with details from teardown attached."""
+    original = primary if primary is not None else failure
+    error = classify_error(original)
+    for exc in (failure, *others):
+        record_cleanup(error, error_details(classify_error(exc)))
+    if error is original:
+        raise error
+    raise error from original
 
 
 def make_error_payload(cmd, error):
@@ -386,7 +427,7 @@ class Config:
         return c
 
     def _protect_bytes(self, data):
-        if data:
+        if data.lstrip(b"\xef\xbb\xbf").strip():
             self.token_hashes.add(hashlib.sha256(data).hexdigest())
             self.credential_bytes.add(data)
 
@@ -1395,6 +1436,8 @@ def validate(m, loc):
 import time
 from contextlib import ExitStack, contextmanager
 from inspect import signature
+from threading import Lock
+from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
 
 
@@ -1404,7 +1447,7 @@ def retry(fn, count, corrupt=False, *, cancelled=None):
             return fn()
         except Exception as exc:
             e = classify_error(exc)
-            if e.data and "cleanup_error" in e.data:
+            if e.unresolved_cleanup:
                 raise
             if n == count or not (e.exit_code == 6 or corrupt and e.exit_code == 7):
                 raise
@@ -1553,25 +1596,51 @@ def _site_api(resolved):
 
 
 @contextmanager
-def managed_hub(hub):
-    """Keep the operation's error and recovery data if closing also fails."""
+def managed_hub(hub, result=None):
+    """Keep the operation's error or its completed report when closing fails."""
     try:
         yield hub
     except (Exception, KeyboardInterrupt) as primary:
-        try:
-            hub.close()
-        except (Exception, KeyboardInterrupt) as secondary:  # noqa: BLE001 - retain both errors
-            error = classify_error(primary)
-            error.data = error.data or {}
-            details = error_details(classify_error(secondary))
-            error.data.setdefault("close_errors", []).append(
-                dict(details, site=hub.site)
-            )
-            if error is not primary:
-                raise error from primary
+        _close_hub(hub, primary, result)
         raise
     else:
+        _close_hub(hub, None, result)
+
+
+def _close_hub(hub, primary, result):
+    try:
         hub.close()
+    except (Exception, KeyboardInterrupt) as secondary:
+        if primary is None and result is None:
+            raise
+        error = classify_error(primary if primary is not None else secondary)
+        if primary is None:
+            error.data = result
+        elif error.data is None:
+            error.data = {}
+        details = error_details(classify_error(secondary))
+        error.data.setdefault("close_errors", []).append(dict(details, site=hub.site))
+        if error is secondary:
+            raise
+        if error is not primary:
+            raise error from (primary if primary is not None else secondary)
+
+
+@contextmanager
+def _manifest_directory():
+    temp = tempfile.TemporaryDirectory()
+    primary = None
+    try:
+        with temp as folder:
+            try:
+                yield folder
+            except BaseException as exc:
+                primary = exc
+                raise
+    except (Exception, KeyboardInterrupt) as failure:
+        if failure is primary:
+            raise
+        cleanup_failure(primary, failure)
 
 
 def connect(resolved: ResolvedSite, timeout, *, probe=False):
@@ -1606,6 +1675,41 @@ def _authenticate_hub(hub, probe):
     hub.user = user.username
 
 
+def _listing_fields(raw):
+    """Match provider keys such as BlobId/blob_id and ETag/etag without data loss."""
+    require(isinstance(raw, dict), "Invalid repository listing")
+    fields = {}
+    for key, value in raw.items():
+        name = key.replace("_", "").replace("-", "").lower()
+        require(
+            name not in fields or fields[name] == value, "Ambiguous repository listing"
+        )
+        fields[name] = value
+    return fields
+
+
+def _listing_item(raw):
+    fields = _listing_fields(raw)
+    size = fields.get("size")
+    if isinstance(size, str) and size.isdecimal():
+        size = int(size)
+    lfs = fields.get("lfs")
+    return SimpleNamespace(
+        path=fields.get("path") or fields.get("name"),
+        type=fields.get("type") or "blob",
+        size=size,
+        sha256=fields.get("sha256"),
+        blob_id=fields.get("blobid"),
+        etag=fields.get("etag"),
+        oid=fields.get("oid"),
+        lfs=_listing_fields(lfs) if isinstance(lfs, dict) else lfs,
+        revision=fields.get("revision"),
+        commit_id=fields.get("commitid"),
+        version_id=fields.get("versionid"),
+        last_modified=fields.get("committeddate") or fields.get("lastmodified"),
+    )
+
+
 class Hub:
     def __init__(self, resolved: ResolvedSite, timeout):
         self.api, self._spawnable = _site_api(resolved)
@@ -1614,7 +1718,9 @@ class Hub:
         self.user = self.rtt_s = None
         with ExitStack() as cleanup:
             cleanup.enter_context(managed_hub(self))
-            if self._spawnable and hasattr(self.api, "downloader"):
+            self._native_sdk = self._spawnable and hasattr(self.api, "downloader")
+            self._delete_lock = Lock()
+            if self._native_sdk:
                 _strict_sdk_downloads(self.api.downloader)
             self.set_timeout(timeout)
             cleanup.pop_all()
@@ -1688,12 +1794,15 @@ class Hub:
         )
 
     def files(self, repo):
-        # recursive=True routes datasets to list_dataset_files_paginated.
-        # Keep each SDK item intact, including blob_id and provider-specific IDs.
+        # Keep SDK dataset pagination, but intercept the raw records before
+        # HubApi converts them to FileInfo and discards ETag, Oid and revision.
+        source = self.api.legacy if self._native_sdk else self.api
         found = {}
-        for item in self.api.list_repo_files(
+        for item in source.list_repo_files(
             repo_id=repo, repo_type="dataset", recursive=True
         ):
+            if isinstance(item, dict):
+                item = _listing_item(item)
             if item.type == "tree":
                 continue
             require(
@@ -1725,28 +1834,74 @@ class Hub:
         return p
 
     def read(self, repo, name):
-        with tempfile.TemporaryDirectory() as folder:
+        with _manifest_directory() as folder:
             path = self.download(repo, name, folder)
             require(path.stat().st_size <= 256 * 1024**2, "Oversized manifest")
             return path.read_bytes()
 
+    @contextmanager
+    def _single_delete(self):
+        """Prevent HTTP retries and method-preserving redirects after a lost ACK."""
+        if not self._native_sdk:
+            yield
+            return
+        from requests.adapters import Retry
+
+        client = self.api.legacy
+        with self._delete_lock, ExitStack() as restore:
+            for session in (client._session, client._read_session):
+                restore.callback(
+                    setattr, session, "max_redirects", session.max_redirects
+                )
+                session.max_redirects = 0
+                for adapter in set(session.adapters.values()):
+                    restore.callback(
+                        setattr, adapter, "max_retries", adapter.max_retries
+                    )
+                    adapter.max_retries = Retry(total=0, read=False)
+            yield
+
     def delete_repo(self, repo):
-        self.api.delete_repo(repo_id=repo, repo_type="dataset")
+        with self._single_delete():
+            self.api.delete_repo(repo_id=repo, repo_type="dataset")
 
     def delete_files(self, repo, paths):
-        require(0 < len(paths) <= 100, "Invalid deletion batch")
-        return self.api.delete_files(
-            repo_id=repo, repo_type="dataset", file_paths=paths
+        if isinstance(paths, str):
+            paths = [paths]
+        require(
+            0 < len(paths) <= 100 and all(isinstance(p, str) and p for p in paths),
+            "Invalid deletion batch",
         )
+        paths = list(dict.fromkeys(paths))
+        if not self._native_sdk:
+            return self.api.delete_files(
+                repo_id=repo, repo_type="dataset", file_paths=paths
+            )
+        # The SDK's delete_files splits batches and calls _commit_with_retry.
+        # Reuse its action builder and issue exactly one checked legacy commit.
+        build = getattr(self.api.uploader, "_build_delete_operations", None)
+        require(callable(build), "Unsupported SDK delete operation builder")
+        with self._single_delete():
+            self.api.legacy.create_commit(
+                repo_id=repo,
+                repo_type="dataset",
+                operations=build(paths),
+                commit_message="Delete files",
+                revision="master",
+            )
+        return {"deleted_files": paths, "failed_files": [], "total_files": len(paths)}
 
 
 # ---- routing ----
 """Local routing and bounded parallel authentication of eligible sites."""
 import multiprocessing
+import sys
 import threading
 from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass, replace
 from multiprocessing.connection import wait as wait_probes
+
+_SDK_HUB = Hub
 
 
 @dataclass(frozen=True)
@@ -1904,27 +2059,85 @@ def _recommend(healthy, count):
     return min(healthy, key=lambda s: healthy[s].rtt_s), "lowest_latency"
 
 
-def _isolated_probe(resolved, budget):
-    # A DNS lookup can outlive both the socket timeout and Session.close().
-    # Spawn passes only this site's profile through a private pipe.
-    with (
-        open(os.devnull, "w") as sink,
-        redirect_stdout(sink),
-        redirect_stderr(sink),
-        network_isolation(resolved.network),
-        managed_hub(connect(resolved, budget, probe=True)) as h,
-    ):
+class _ProbedHub(Hub):
+    """Keep the identity from the child. Only a transfer needs a local SDK."""
+
+    def __init__(self, resolved, timeout):
+        self._resolved = resolved
+        self.site = resolved.site
+        self.user = self.rtt_s = None
+        self._timeout = timeout
+        self._client = None
+        self._lock = threading.Lock()
+
+    def __getattr__(self, name):
+        # Hub methods also use adapter state such as the delete lock.
+        # Each authenticated profile must have exactly one local client.
+        with self._lock:
+            if self._client is None:
+                self._client = Hub(self._resolved, self._timeout)
+            return getattr(self._client, name)
+
+    def set_timeout(self, timeout):
+        self._timeout = timeout
+        if self._client is not None:
+            self._client.set_timeout(timeout)
+
+    def close(self):
+        if self._client is not None:
+            self._client.close()
+
+
+class _LocalProbe:
+    """Transfer ownership of an injected, process-local client exactly once."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self.owner = ExitStack()
+
+    def attach(self, hub, owner):
+        with self._lock:
+            # A constructor can return after cancellation. In that case
+            # the worker still owns its stack and will close the client.
+            require(not self._cancelled, "Probe cancelled", 6)
+            self.hub = hub
+            self.owner = owner.pop_all()
+
+    def close(self, *exc):
+        with self._lock:
+            self._cancelled = True
+        return self.owner.__exit__(*exc)
+
+
+def _check_probe_deadline(deadline):
+    require(time.monotonic() < deadline, "Probe timed out", 6)
+
+
+def _probe_identity(resolved, budget, deadline, local):
+    with ExitStack() as scope, ExitStack() as owner:
+        if local is None:
+            sink = scope.enter_context(open(os.devnull, "w"))
+            scope.enter_context(redirect_stdout(sink))
+            scope.enter_context(redirect_stderr(sink))
+            scope.enter_context(network_isolation(resolved.network))
+        _check_probe_deadline(deadline)
+        h = owner.enter_context(managed_hub(Hub(resolved, budget)))
+        if local is not None:
+            local.attach(h, owner)
+        _check_probe_deadline(deadline)
+        _authenticate_hub(h, probe=True)
         return h.user, h.rtt_s
 
 
-def _probe_worker(sender, resolved, budget, hub=None):
+def _probe_worker(sender, resolved, budget, deadline, local=None, *, scratch=None):
+    if scratch is not None:
+        # Only set this in the isolated child. The parent removes unfinished
+        # SDK setup directories even if the constructor must be killed.
+        tempfile.tempdir = scratch
     with sender:
         try:
-            if hub is None:
-                user, rtt = _isolated_probe(resolved, budget)
-            else:
-                _authenticate_hub(hub, probe=True)
-                user, rtt = hub.user, hub.rtt_s
+            user, rtt = _probe_identity(resolved, budget, deadline, local)
             result = 0, user, rtt
         except KeyboardInterrupt:
             result = None, None, None
@@ -1940,37 +2153,56 @@ def _reap_probe(process):
         if process.is_alive():
             with suppress(OSError):
                 process.kill()
-        process.join(0.2)
+        process.join(5)
         require(not process.is_alive(), "Cannot stop site probe")
     process.close()
 
 
-def _start_probe(resolved, budget, waiting, threads):
-    owner = waiting.enter_context(ExitStack())
-    h = owner.enter_context(managed_hub(Hub(resolved, budget)))
+def _use_local_probe():
+    # Never import or construct the SDK on the dispatch path. Only an
+    # already injected factory can require state from this interpreter.
+    module = sys.modules.get("modelscope_hub.api")
+    factory = vars(module).get("HubApi") if module is not None else None
+    return Hub is not _SDK_HUB or (
+        factory is not None
+        and getattr(factory, "__module__", None) != "modelscope_hub.api"
+    )
+
+
+def _start_probe(resolved, budget, deadline, waiting, threads):
+    _check_probe_deadline(deadline)
     receiver, sender = multiprocessing.Pipe(duplex=False)
     waiting.enter_context(receiver)
-    args = sender, resolved, budget
-    if h.worker and type(h.api).__module__ == "modelscope_hub.api":
+    args = sender, resolved, budget, deadline
+    local = None
+    if not _use_local_probe():
+        # SDK imports, constructors and DNS may all ignore socket timeouts.
+        # Spawn passes only this site's profile through a private pipe.
         with sender:
+            scratch = waiting.enter_context(tempfile.TemporaryDirectory())
             process = multiprocessing.get_context("spawn").Process(
-                target=_probe_worker, args=args
+                target=_probe_worker, args=args, kwargs={"scratch": scratch}
             )
             waiting.callback(_reap_probe, process)
+            _check_probe_deadline(deadline)
             process.start()
     else:
-        # Injected clients have process-local state. The caller owns the Hub
-        # before whoami starts, so closing it can interrupt a blocked call.
+        local = _LocalProbe()
+        waiting.push(local.close)
         worker = threading.Thread(
-            target=_probe_worker, args=(*args, h), daemon=True, name=f"whoami-{h.site}"
+            target=_probe_worker,
+            args=(*args, local),
+            daemon=True,
+            name=f"whoami-{resolved.site}",
         )
         try:
+            _check_probe_deadline(deadline)
             worker.start()
         except (Exception, KeyboardInterrupt):
             sender.close()
             raise
         threads.append(worker)
-    return receiver, h, owner
+    return receiver, local
 
 
 def _join_probes(threads):
@@ -1979,6 +2211,13 @@ def _join_probes(threads):
     until = time.monotonic() + 0.05
     for worker in threads:
         worker.join(max(0, until - time.monotonic()))
+
+
+def _promote_probe(resolved, local, budget, cleanup):
+    if local is None:
+        return cleanup.enter_context(managed_hub(_ProbedHub(resolved, budget)))
+    cleanup.enter_context(local.owner.pop_all())
+    return local.hub
 
 
 def _probe_connections(config, candidates, budget, cleanup):
@@ -1990,10 +2229,12 @@ def _probe_connections(config, candidates, budget, cleanup):
         waiting.callback(_join_probes, threads)
         for site in candidates:
             try:
-                reader, h, owner = _start_probe(
-                    config.resolve(site), budget, waiting, threads
+                _check_probe_deadline(deadline)
+                resolved = config.resolve(site)
+                reader, local = _start_probe(
+                    resolved, budget, deadline, waiting, threads
                 )
-                pending[reader] = h, owner
+                pending[reader] = resolved, local
             except Exception as exc:  # noqa: BLE001 - a peer may still be usable
                 failures[site] = classify_error(exc)
         while pending:
@@ -2002,9 +2243,9 @@ def _probe_connections(config, candidates, budget, cleanup):
                 break
             # Short waits let Windows deliver KeyboardInterrupt promptly.
             for reader in wait_probes(pending, min(0.1, remaining)):
-                if time.monotonic() > deadline:
+                if time.monotonic() >= deadline:
                     break
-                h, owner = pending.pop(reader)
+                resolved, local = pending.pop(reader)
                 try:
                     code, value, rtt = reader.recv()
                 except (OSError, EOFError):
@@ -2012,13 +2253,13 @@ def _probe_connections(config, candidates, budget, cleanup):
                 if code is None:
                     raise KeyboardInterrupt
                 if code:
-                    failures[h.site] = RelayError(code, value)
-                else:
-                    h.user, h.rtt_s = value, rtt
-                    healthy[h.site] = h
-                    cleanup.enter_context(owner.pop_all())
-        for h, _ in pending.values():
-            failures[h.site] = RelayError(6, "Probe timed out")
+                    failures[resolved.site] = RelayError(code, value)
+                    continue
+                h = _promote_probe(resolved, local, budget, cleanup)
+                h.user, h.rtt_s = value, rtt
+                healthy[h.site] = h
+        for resolved, _ in pending.values():
+            failures[resolved.site] = RelayError(6, "Probe timed out")
         sites = _probe_diagnostics(config, candidates, healthy, failures)
     return healthy, sites
 
@@ -2431,7 +2672,6 @@ def restore(root, parts, records, paths, skip, compression, overwrite):
 """Transfer lifecycle. Remote state is authoritative only after a verified checkpoint."""
 import contextlib
 import importlib.metadata
-import sys
 from concurrent.futures import FIRST_EXCEPTION, CancelledError, ThreadPoolExecutor, wait
 
 
@@ -2474,11 +2714,14 @@ def _files(h, repo, retries, *, uploaded=None):
     return retry(listing, retries, corrupt=uploaded is not None)
 
 
-def fetch(h, loc, r=None, *, retries=3, mirror=None, complete=False):
-    raw = _read(h, loc["repo_id"], loc["remote_prefix"] + "manifest.json", retries)
+def fetch(h, loc, r=None, *, retries=3, mirror=None, complete=False, tree=None, code=7):
+    control = loc["remote_prefix"] + "manifest.json"
+    raw = _read(h, loc["repo_id"], control, retries)
     sha = digest(raw)
     if r is not None:
         require(sha == r["manifest_sha256"], "Receipt hash mismatch")
+    if tree is not None:
+        _check_manifest_listing(control, raw, sha, tree, code)
     m = validate(Manifest(parse_json(raw)), loc)
     if complete or mirror:
         require(m["state"] == "complete", "Incomplete transfer", 7)
@@ -2505,6 +2748,11 @@ def present(p, tree):
         and item.size == p["size_bytes"] >= 0
         and (not sha or isinstance(sha, str) and sha.lower() == p["sha256"])
     )
+
+
+def _check_manifest_listing(control, raw, sha, tree, code):
+    expected = {"remote_path": control, "size_bytes": len(raw), "sha256": sha}
+    require(present(expected, tree), "Manifest listing contradicts readback", code)
 
 
 def _verify_remote_part(a, h, repo, p, tree, *, code, folder=None):
@@ -2692,8 +2940,20 @@ def push_location(a, site, default_repo, username):
     return location(site, repo, a.transfer_id, bool(shared))
 
 
+def staging_base(a):
+    try:
+        base = checked(a.tmp_dir or tempfile.gettempdir())
+        parent = base
+        while not parent.exists() and parent != parent.parent:
+            parent = parent.parent
+        require(parent.is_dir(), "Invalid staging directory")
+        return base
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise RelayError(8, "Invalid staging directory") from exc
+
+
 def upload_stage(a, loc):
-    base = checked(a.tmp_dir or tempfile.gettempdir())
+    base = staging_base(a)
     identity = "\0".join(
         loc[key] for key in ("site", "repo_id", "remote_prefix", "transfer_id")
     )
@@ -2702,7 +2962,7 @@ def upload_stage(a, loc):
     )
 
 
-def checkpoint(a, h, redactor, loc, m, *, journal=None):
+def checkpoint(a, h, redactor, loc, m, *, inventory=None):
     repo = loc["repo_id"]
     control = loc["remote_prefix"] + "manifest.json"
     done = all(p["state"] == "uploaded" for p in m["parts"])
@@ -2715,10 +2975,16 @@ def checkpoint(a, h, redactor, loc, m, *, journal=None):
     )
     raw = validate(m, loc).encode(redactor)
     sha = digest(raw)
-    if journal is not None:
-        journal.add(sha)
+    if inventory is not None:
+        inventory.manifests.add(sha)
     retry(lambda: h.upload(repo, control, raw, m["visibility"]), a.retries)
+    tree = _files(h, repo, a.retries)
+    if inventory is not None:
+        inventory.observe(tree, control)
+    _check_manifest_listing(control, raw, sha, tree, 7)
     require(_read(h, repo, control, a.retries) == raw, "Checkpoint not confirmed", 7)
+    if inventory is not None:
+        inventory.manifests = {sha}
     return sha
 
 
@@ -2827,11 +3093,9 @@ def _upload_volumes(a, h, redactor, loc, m, sha, folder, sources):
                 _verify_remote_part(
                     a, h, repo, m["parts"][i], live, code=7, folder=folder
                 )
-            require(
-                digest(_read(h, repo, control, a.retries)) == sha,
-                "Checkpoint changed",
-                7,
-            )
+            raw = _read(h, repo, control, a.retries)
+            require(digest(raw) == sha, "Checkpoint changed", 7)
+            _check_manifest_listing(control, raw, sha, live, 7)
             for f in group:
                 name = f["relpath"]
                 sources[name].unlink()
@@ -2890,7 +3154,9 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
 
     if control in tree:
         require(a.resume, "Transfer already exists")
-        m, sha = fetch(h, loc, a.locator[1] if a.locator else None, retries=a.retries)
+        m, sha = fetch(
+            h, loc, a.locator[1] if a.locator else None, retries=a.retries, tree=tree
+        )
         redactor.check(m)
         _check_resume(a, m, root, sources, tree)
         if a.dry_run:
@@ -2946,20 +3212,17 @@ def clean(a, h, loc, r=None, expected=None, *, mirror=None, snapshots=None):
         raise RelayError(error.exit_code, message, data=data) from exc
 
 
-def _clean_inventory(a, h, loc, r, expected, mirror, snapshots):
+def _clean_inventory(a, h, loc, r, expected, mirror):
     repo = loc["repo_id"]
     prefix = loc["remote_prefix"]
     control = prefix + "manifest.json"
     initial = _files(h, repo, a.retries)
     snapshot = tree_snapshot(initial, prefix)
-    if snapshots is not None:
-        # Keep the first phase's identities private and independent of the
-        # mutable plan used to record progress during the second phase.
-        original = snapshots.setdefault(loc["site"], snapshot.copy())
-        require(snapshot == original, "Deletion scope changed after preflight")
     m = sha = None
     if control in initial:
-        m, sha = fetch(h, loc, r, retries=a.retries, mirror=mirror)
+        m, sha = fetch(
+            h, loc, r, retries=a.retries, mirror=mirror, tree=initial, code=8
+        )
         require(not expected or sha == expected, "Manifest changed after pull")
         parts = {p["remote_path"]: p for p in m["parts"] if p["state"] == "uploaded"}
         retry(lambda: h.verify_repo(repo, m["visibility"]), a.retries)
@@ -2994,41 +3257,55 @@ def _clean_inventory(a, h, loc, r, expected, mirror, snapshots):
     return m, sha, parts, snapshot
 
 
-def _repo_skip_reason(a, h, loc, m, tree, remaining):
+def _repo_eligibility(a, h, loc, m, tree, remaining):
     repo = loc["repo_id"]
     control = loc["remote_prefix"] + "manifest.json"
     if a.files_only:
-        return "FILES_ONLY"
+        return "FILES_ONLY", None
     if m is None or getattr(a, "force_no_manifest", False):
-        return "NO_VERIFIED_MANIFEST"
+        return "NO_VERIFIED_MANIFEST", None
     if (
         loc["repo_mode"] != "ephemeral"
         or repo.split("/")[1] != "ms-relay-" + loc["transfer_id"]
     ):
-        return "SHARED_REPOSITORY"
+        return "SHARED_REPOSITORY", None
     baseline = m.get("initial_boilerplate")
     if not isinstance(baseline, list):
-        return "NO_INITIAL_BOILERPLATE"
+        return "NO_INITIAL_BOILERPLATE", None
     extra = {n: tree[n] for n in tree.keys() - remaining - {control}}
     if not extra.keys() <= BOILERPLATE:
-        return "FOREIGN_FILES"
-    if baseline != boilerplate(h, repo, extra, a.retries) or any(
-        type(b["size_bytes"]) is not int for b in baseline
-    ):
-        return "BOILERPLATE_CHANGED"
-    return None
+        return "FOREIGN_FILES", None
+    verified = boilerplate(h, repo, extra, a.retries)
+    if baseline != verified or any(type(b["size_bytes"]) is not int for b in baseline):
+        return "BOILERPLATE_CHANGED", verified
+    return None, verified
 
 
-def _file_snapshot(item):
+def _object_ids(item):
     lfs = getattr(item, "lfs", None)
     return (
-        item.size,
         getattr(item, "sha256", None),
         getattr(item, "blob_id", None),
         getattr(item, "etag", None),
         getattr(item, "oid", None),
-        lfs.get("oid") if isinstance(lfs, dict) else None,
+        lfs.get("oid") if isinstance(lfs, dict) else getattr(lfs, "oid", None),
     )
+
+
+def _file_snapshot(item):
+    return (
+        item.size,
+        *_object_ids(item),
+        getattr(item, "revision", None),
+        getattr(item, "commit_id", None),
+        getattr(item, "version_id", None),
+        getattr(item, "last_modified", None),
+    )
+
+
+def _needs_readback(item):
+    # A repository revision alone does not identify an individual object.
+    return not any(_object_ids(item))
 
 
 def tree_snapshot(tree, prefix):
@@ -3047,6 +3324,8 @@ class _DeletionPlan:
     manifests: set | None  # None only for explicit orphan cleanup.
     result: dict
     folder: Path | None = None
+    baseline: list | None = None
+    current: dict = field(init=False, repr=False)
 
     @property
     def remaining(self):
@@ -3082,6 +3361,7 @@ class _DeletionPlan:
         if self.control in self.snapshot:
             raw = _read(self.hub, repo, self.control, self.options.retries)
             sha = digest(raw)
+            _check_manifest_listing(self.control, raw, sha, tree, 8)
             require(
                 self.manifests and sha in self.manifests,
                 "Manifest changed before deletion",
@@ -3096,6 +3376,43 @@ class _DeletionPlan:
             self.snapshot == tree_snapshot(current, prefix),
             "Repository changed during deletion verification",
         )
+        self.current = current
+
+    def _before_dispatch(self, paths):
+        # A same-size swap can survive the listing at the end of preflight.
+        # Rehash unidentifiable objects in this dispatch and fence the reads
+        # with another inventory comparison before sending a destructive call.
+        weak = [n for n in paths if _needs_readback(self.current[n])]
+        if not weak and not (
+            self.control in self.current and _needs_readback(self.current[self.control])
+        ):
+            return
+        if self.baseline and any(n in BOILERPLATE for n in weak):
+            extra = {b["path"]: self.current[b["path"]] for b in self.baseline}
+            actual = boilerplate(
+                self.hub, self.loc["repo_id"], extra, self.options.retries
+            )
+            require(actual == self.baseline, "Boilerplate changed before deletion")
+        self.verify(self.current, [n for n in weak if n in self.parts])
+
+    def authorize(self, snapshots):
+        # Pin all deletion decisions, including byte proofs absent from the
+        # provider listing. Progress mutates neither the paths nor this snapshot.
+        site = self.loc["site"]
+        action = "repo_delete" if self.result["delete_repo"] else "files_only"
+        authorization = (
+            action,
+            tuple(self.result["paths"]),
+            self.snapshot.copy(),
+            self.baseline,
+        )
+        if self.result["dry_run"]:
+            snapshots[site] = authorization
+        else:
+            require(
+                snapshots.get(site) == authorization,
+                "Deletion plan changed after preflight",
+            )
 
     def _confirmed(self, deleted):
         for name in deleted:
@@ -3113,18 +3430,42 @@ class _DeletionPlan:
 
     def delete_repo_once(self):
         paths = sorted(self.snapshot)
+        self._before_dispatch(paths)
         self.result.update(deletion_unconfirmed=True, unconfirmed_paths=paths)
+        failure = None
         try:
             self.hub.delete_repo(self.loc["repo_id"])
-        except Exception as exc:
-            if forbidden(exc):
+        except Exception as exc:  # noqa: BLE001 - confirm even a lost acknowledgement
+            if forbidden(exc, structured_only=True):
                 self._confirmed([])  # A definitive refusal permits file fallback.
+                self.result["repo_error"] = error_details(classify_error(exc))
+                return False
+            failure = exc
+        try:
+            self._confirm_absence()
+        except (Exception, KeyboardInterrupt) as exc:
+            self.result["confirmation_error"] = error_details(classify_error(exc))
+            if failure is not None:
+                raise failure from exc
             raise
         self._confirmed(paths)
         self.result.update(repo_deleted=True, files_deleted=True)
+        if failure is not None:
+            raise failure
+        return True
+
+    def _confirm_absence(self):
+        try:
+            self.hub.verify_repo(self.loc["repo_id"], self.loc["visibility"])
+        except Exception as exc:
+            if repo_missing(exc):
+                return
+            raise
+        raise RelayError(7, "Deleted repository is still accessible")
 
     def _delete_batch(self, batch):
         repo = self.loc["repo_id"]
+        self._before_dispatch(batch)
         self.result.update(deletion_unconfirmed=True, unconfirmed_paths=batch)
         failure = None
         try:
@@ -3139,7 +3480,17 @@ class _DeletionPlan:
                 raise failure from exc
             raise
         deleted = [name for name in batch if name not in current]
+        replaced = [
+            n
+            for n in batch
+            if n in current and _file_snapshot(current[n]) != self.snapshot[n]
+        ]
         self._confirmed(deleted)
+        if replaced:
+            self.result.update(deletion_unconfirmed=True, unconfirmed_paths=replaced)
+            if failure is not None:
+                raise failure
+            raise RelayError(8, "Deleted path was replaced")
         if failure is not None and (
             self.manifests is not None
             or not deleted
@@ -3161,50 +3512,52 @@ class _DeletionPlan:
             batch = sorted(self.remaining)[:100]
             self.verify(current, batch)
         if self.control in self.snapshot:
-            self._delete_batch([self.control])
+            current = self._delete_batch([self.control])
+            require(
+                self.snapshot == tree_snapshot(current, self.loc["remote_prefix"]),
+                "Repository changed during manifest deletion",
+            )
 
 
 def _delete_repository(a, plan, url):
     result = plan.result
-    try:
-        plan.delete_repo_once()
+    if plan.delete_repo_once():
         return True
-    except Exception as exc:
-        if not forbidden(exc):
-            raise
-        if a.strict_delete:
-            result.update(skip_reason="DELETE_DATASET_FORBIDDEN", manual_delete_url=url)
-            raise RelayError(3, f"Repository deletion forbidden. {url}") from None
-        result.update(
-            paths=plan.paths,
-            delete_repo=False,
-            degraded=True,
-            degrade_reason="DELETE_DATASET_FORBIDDEN",
-            manual_delete_url=url,
-        )
-        print(
-            "WARNING: repository deletion forbidden. Clearing files only. LFS history may still consume quota.",
-            file=sys.stderr,
-        )
-        return False
+    if a.strict_delete:
+        result.update(skip_reason="DELETE_DATASET_FORBIDDEN", manual_delete_url=url)
+        raise RelayError(3, f"Repository deletion forbidden. {url}")
+    result.update(
+        paths=plan.paths,
+        delete_repo=False,
+        degraded=True,
+        degrade_reason="DELETE_DATASET_FORBIDDEN",
+        manual_delete_url=url,
+    )
+    print(
+        "WARNING: repository deletion forbidden. Clearing files only. LFS history may still consume quota.",
+        file=sys.stderr,
+    )
+    return False
 
 
 def _clean(a, h, loc, r, expected, result, mirror, snapshots):
     repo = loc["repo_id"]
     prefix = loc["remote_prefix"]
-    m, sha, parts, snapshot = _clean_inventory(
-        a, h, loc, r, expected, mirror, snapshots
+    m, sha, parts, snapshot = _clean_inventory(a, h, loc, r, expected, mirror)
+    plan = _DeletionPlan(
+        a, h, m or loc, parts, snapshot, {sha} if sha else None, result
     )
-    plan = _DeletionPlan(a, h, loc, parts, snapshot, {sha} if sha else None, result)
     if sha:
         payloads = {n for n in snapshot if n.startswith(prefix + "data/")}
         require(payloads == plan.remaining, "Foreign or changed payloads during clean")
 
     # Preview and execution run the same full preflight, even for files-only.
     tree = _files(h, repo, a.retries)
-    reason = _repo_skip_reason(a, h, loc, m, tree, plan.remaining)
+    reason, plan.baseline = _repo_eligibility(a, h, loc, m, tree, plan.remaining)
     plan.verify(tree)
     result.update(delete_repo=not reason, paths=plan.paths if reason else sorted(tree))
+    if snapshots is not None:
+        plan.authorize(snapshots)
     url = f"{loc['endpoint']}/datasets/{repo}/settings"
     if reason:
         result.update(skip_reason=reason, manual_delete_url=url)
@@ -3224,15 +3577,19 @@ class _UnreapedDownload(RelayError):
     """Leave the private directory untouched if the OS cannot stop the child."""
 
 
-def _staging_failure(primary, failure):
-    if primary is None:
-        raise failure
-    error = classify_error(primary)
-    error.data = dict(
-        error.data or {}, cleanup_error=error_details(classify_error(failure))
+def _unreaped(error):
+    return isinstance(error, _UnreapedDownload) or bool(
+        isinstance(error, RelayError) and error.data and error.data.get("unreaped")
     )
-    if error is not primary:
-        raise error from primary
+
+
+@contextlib.contextmanager
+def _collect_download_error(failures):
+    """Defer propagation until all workers and resources have been accounted for."""
+    try:
+        yield
+    except BaseException as exc:  # noqa: BLE001 - preserve interrupts through teardown
+        failures.append(exc)
 
 
 @contextlib.contextmanager
@@ -3247,7 +3604,7 @@ def _attempt_folder(parent):
         raise
     finally:
         # Never race a possibly live writer or retry against its directory.
-        if not isinstance(primary, _UnreapedDownload):
+        if not _unreaped(primary):
             try:
                 checked(folder, root=parent or folder)
                 require(
@@ -3255,8 +3612,8 @@ def _attempt_folder(parent):
                     "Download directory changed",
                 )
                 shutil.rmtree(folder)
-            except (OSError, RelayError, KeyboardInterrupt) as failure:
-                _staging_failure(primary, failure)
+            except (Exception, KeyboardInterrupt) as failure:  # noqa: BLE001 - preserve primary
+                cleanup_failure(primary, failure)
 
 
 def _payload_bytes(folder, remote_path):
@@ -3307,10 +3664,20 @@ def _receive_part(h, repo, name, folder, part, code):
     return path
 
 
+def _release_download_link(path):
+    # exclusive_publish uses a hard link when available and a rename otherwise.
+    # Drop the private name now, even if removing the directory later fails.
+    try:
+        path.unlink(missing_ok=True)
+    except (OSError, RelayError, KeyboardInterrupt) as exc:
+        cleanup_failure(None, exc)
+
+
 def _download_child(settings, repo, name, folder, part, range_workers):
     # Spawn passes settings over a private pipe, never in argv or a temp file.
     # SDK diagnostics must not bypass the parent's redaction or JSON protocol.
     network, site, token, timeout = settings
+    status = part.get("_status", bytearray(3))
     # A replicate worker downloads only one part. Cap the SDK's merge overhead
     # and set its range concurrency in this private process before SDK import.
     if range_workers:
@@ -3323,26 +3690,137 @@ def _download_child(settings, repo, name, folder, part, range_workers):
     ):
         try:
             resolved = ResolvedSite(site=site, token=token, network=network)
-            with network_isolation(network), managed_hub(Hub(resolved, timeout)) as hub:
+            with (
+                network_isolation(network),
+                managed_hub(Hub(resolved, timeout), {}) as hub,
+            ):
                 # Include our own hash pass in the bounded verification window.
-                path = _receive_part(hub, repo, name, folder, part, 7)
-                exclusive_publish(path, folder / "verified")
+                try:
+                    path = _receive_part(hub, repo, name, folder, part, 7)
+                    exclusive_publish(path, folder / "verified")
+                    _release_download_link(path)
+                except (Exception, KeyboardInterrupt) as exc:
+                    # Record integrity before close, which may itself hang.
+                    status[0] = classify_error(exc).exit_code
+                    raise
+                finally:
+                    # A watchdog kill during close must not look like an
+                    # ordinary transport stall eligible for mirror failover.
+                    status[1] = ExitCode.TRANSIENT
+            status[1] = 0
         except (Exception, KeyboardInterrupt) as exc:
-            raise SystemExit(int(classify_error(exc).exit_code)) from exc
+            error = classify_error(exc)
+            status[0] = status[0] or error.exit_code
+            data = error.data or {}
+            close = data.get("close_errors")
+            status[1] = ExitCode[close[0]["class"]] if close else 0
+            if data.get("cleanup_error"):
+                status[2] = ExitCode[data["cleanup_error"]["class"]]
+            raise SystemExit(int(status[0])) from exc
 
 
 def _reap_download(process):
-    try:
-        for stop, seconds in ((process.terminate, 2), (process.kill, 5)):
+    failures, stop_errors = [], []
+    for stop, seconds in ((process.terminate, 2), (process.kill, 5)):
+        with _collect_download_error(failures):
             if not process.is_alive():
                 break
-            with contextlib.suppress(OSError):
+            try:
                 stop()
+            except OSError as exc:
+                # Still join a child that may have exited during termination.
+                stop_errors.append(exc)
             process.join(seconds)
-    finally:
-        if process.is_alive():
-            raise _UnreapedDownload(8, "Cannot reap download. Keeping staging.")
-        process.close()
+    alive = True
+    with _collect_download_error(failures):
+        alive = process.is_alive()
+        if not alive:
+            process.close()
+    if alive:
+        failures.insert(
+            0, _UnreapedDownload(8, "Cannot reap download. Keeping staging.")
+        )
+    if failures:
+        cleanup_failure(None, *failures, *stop_errors)
+    return stop_errors
+
+
+def _child_error(status, exitcode, site, integrity_code):
+    # The child reports only small numeric classifications. Never deserialize
+    # SDK exceptions, arbitrary messages, or credentials from the worker.
+    code = status[0] or exitcode
+    code = code if code in range(1, 11) else 6
+    error = RelayError(integrity_code if code == 7 else code, "Hub download failed")
+    if status[1]:
+        close = RelayError(status[1], "Download session close failed")
+        error.data = {"close_errors": [dict(error_details(close), site=site)]}
+    if status[2]:
+        cleanup = RelayError(status[2], "Download cleanup failed")
+        record_cleanup(error, error_details(cleanup))
+    return error
+
+
+def _merge_download_diagnostics(error, other):
+    data = other.data or {}
+    if "cleanup_error" in data:
+        for details in data.get("cleanup_errors", [data["cleanup_error"]]):
+            record_cleanup(error, details)
+    if _unreaped(other):
+        error.data = dict(error.data or {}, unreaped=True)
+        if "cleanup_error" not in data:
+            record_cleanup(error, error_details(other))
+    if data.get("close_errors"):
+        if error.data is None:
+            error.data = {}
+        error.data.setdefault("close_errors", []).extend(data["close_errors"])
+
+
+def _monitor_process(process, monitor, message, status, site, folder, integrity_code):
+    def wait(seconds):
+        process.join(seconds)
+        return process.exitcode is not None
+
+    primary = exitcode = None
+    try:
+        process.start()
+        done = monitor(wait)
+        exitcode = process.exitcode
+        require(done, message, 6)
+        if not exitcode and not status[0]:
+            verified = checked(folder / "verified", root=folder)
+            require(verified.is_file(), "Missing verified download", integrity_code)
+    except BaseException as exc:  # noqa: BLE001 - propagate after reaping
+        primary = exc
+    failures = []
+    with _collect_download_error(failures):
+        if process.pid is not None:
+            failures.extend(_reap_download(process))
+        else:
+            process.close()
+    # Read after reaping. A cancellation or timeout can race the child's own
+    # integrity check or interrupt its session teardown.
+    if any(status) or exitcode:
+        error = _child_error(status, exitcode, site, integrity_code)
+        if primary is not None:
+            error.data = dict(
+                error.data or {}, watchdog_error=error_details(classify_error(primary))
+            )
+        primary = error
+    if failures:
+        cleanup = classify_error(failures[0])
+        if not (cleanup.data and "cleanup_error" in cleanup.data):
+            record_cleanup(cleanup, error_details(cleanup))
+        for secondary in failures[1:]:
+            record_cleanup(cleanup, error_details(classify_error(secondary)))
+        if primary is None:
+            raise cleanup
+        error = classify_error(primary)
+        _merge_download_diagnostics(error, cleanup)
+        if error is not primary:
+            raise error from primary
+    if primary is not None:
+        raise primary
+    return verified
 
 
 def _wait_or_cancel(wait, seconds, cancelled):
@@ -3385,33 +3863,16 @@ def _download_with_stall_watchdog(
     if isinstance(h, Hub) and h.worker is not None:
         # Never fork an SDK client or live locks from the pull thread pool.
         details = {key: part[key] for key in ("size_bytes", "sha256")}
+        # One writer, three bytes: primary, close, staging cleanup.
+        status = details["_status"] = multiprocessing.RawArray("B", 3)
         process = multiprocessing.get_context("spawn").Process(
             target=_download_child,
             args=(h.worker, repo_id, remote_path, folder, details, range_workers),
         )
 
-        def wait(seconds):
-            process.join(seconds)
-            return process.exitcode is not None
-
-        try:
-            process.start()
-            require(monitor(wait), message, 6)
-            status = process.exitcode
-            if status:
-                if status == 7:
-                    status = integrity_code
-                raise RelayError(
-                    status if status in range(1, 11) else 6, "Hub download failed"
-                )
-            verified = checked(folder / "verified", root=folder)
-            require(verified.is_file(), "Missing verified download", integrity_code)
-            return verified
-        finally:
-            if process.pid is not None:
-                _reap_download(process)
-            else:
-                process.close()
+        return _monitor_process(
+            process, monitor, message, status, h.site, folder, integrity_code
+        )
 
     return _injected_download(
         h, repo_id, remote_path, folder, part, integrity_code, monitor, message
@@ -3433,26 +3894,49 @@ def _injected_download(
     if not cancel:
         return receive()
     done = threading.Event()
-    stalled = threading.Event()
+    watchdog = None
+    cleanup = []
 
     def watch():
+        nonlocal watchdog
         try:
             if monitor(done.wait):
                 return
-        except CancelledError:
-            pass
-        else:
-            stalled.set()
-        cancel()
+            watchdog = RelayError(6, message)
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - return to caller
+            watchdog = exc
+        with _collect_download_error(cleanup):
+            cancel()
 
     watcher = threading.Thread(target=watch, name="ms-relay-cancel")
     watcher.start()
+    primary = None
     try:
-        return receive()
+        path = receive()
+    except BaseException as exc:  # noqa: BLE001 - propagate after joining the watchdog
+        primary = exc
     finally:
         done.set()
-        watcher.join()
-        require(not stalled.is_set(), message, 6)
+        with _collect_download_error(cleanup):
+            watcher.join()
+    if watchdog is not None:
+        # A cancelled socket may surface as a generic OSError. Do not let a
+        # watchdog timeout replace an independent verification failure.
+        if primary is None or (
+            isinstance(primary, OSError) and classify_error(primary).exit_code == 1
+        ):
+            primary = watchdog
+        elif not isinstance(watchdog, CancelledError):
+            error = classify_error(primary)
+            error.data = dict(
+                error.data or {}, watchdog_error=error_details(classify_error(watchdog))
+            )
+            primary = error
+    if cleanup:
+        cleanup_failure(primary, *cleanup)
+    if primary is not None:
+        raise primary
+    return path
 
 
 def _check_destination(root, files):
@@ -3577,7 +4061,9 @@ def _pull_plan(a, m, root, stage):
     return records, paths, skip
 
 
-def stage_part(a, h, repo, p, stage, path, *, attempt=None, cancelled=None):
+def stage_part(
+    a, h, repo, p, stage, path, *, attempt=None, cancelled=None, on_publish=None
+):
     if attempt:
         cancelled = attempt.cancelled
 
@@ -3599,27 +4085,39 @@ def stage_part(a, h, repo, p, stage, path, *, attempt=None, cancelled=None):
             frozen = identity(file.stat())
             checked(path, root=stage)
             exclusive_publish(file, path)
+            if on_publish is not None:
+                on_publish(path, frozen, file)
+            _release_download_link(file)
             return frozen
 
     # A v2 pull must not hide corruption behind a later transport failure.
     return retry(download, a.retries, corrupt=attempt is None, cancelled=cancelled)
 
 
-def _clear_owned(stage, owned, primary=None):
-    failure = None
+def _owned_links(stage, path, info, temporary):
+    if info.st_nlink == 1:
+        return True
+    # If both unlink and rmtree failed, the second name must be the private
+    # download we just published. Never accept an unrelated extra hard link.
+    if info.st_nlink != 2 or not temporary:
+        return False
+    source = checked(temporary[path], root=stage)
+    return source.exists() and os.path.samestat(info, source.stat())
+
+
+def _clear_owned(stage, owned, primary=None, temporary=None):
+    failures = []
     for path, frozen in owned.items():
-        try:
+        with _collect_download_error(failures):
             checked(path, root=stage)
             info = path.stat()
             require(
-                info.st_nlink == 1 and identity(info) == frozen,
+                identity(info) == frozen and _owned_links(stage, path, info, temporary),
                 "Pull staging file changed",
             )
             path.unlink()
-        except (OSError, RelayError) as exc:
-            failure = failure or exc
-    if failure:
-        _staging_failure(primary, failure)
+    if failures:
+        cleanup_failure(primary, *failures)
 
 
 def _wait_for_parts(pending):
@@ -3631,38 +4129,69 @@ def _wait_for_parts(pending):
     return True
 
 
+def _raise_part_failures(failures):
+    # Worker order is stable. Integrity takes precedence over every other
+    # failure, and a peer-eligible error never masks a local failure.
+    def priority(item):
+        code = item[2].exit_code
+        return 0 if code == 7 else 2 if code in (4, 5, 6) else 1
+
+    classified = [(i, exc, classify_error(exc)) for i, exc in failures]
+    unreaped = [i for i, exc in failures if _unreaped(exc)]
+    _, primary, error = min(classified, key=priority)
+    for _, _, other in classified:
+        if other is not error:
+            _merge_download_diagnostics(error, other)
+    if unreaped:
+        error.data = dict(error.data or {}, unreaped=True, unreaped_workers=unreaped)
+        if "cleanup_error" not in error.data:
+            record_cleanup(error, error_details(error))
+    if error is primary or not error.data:
+        raise primary
+    raise error from primary
+
+
 def _run_part_workers(workers, paths, get, cancelled):
-    jobs = []
+    jobs = {}
+    interrupted = []
     completed = False
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with (
+        _collect_download_error(interrupted),
+        ThreadPoolExecutor(max_workers=workers) as pool,
+    ):
         try:
             for i in paths:
                 if cancelled.is_set():
                     break
-                jobs.append(pool.submit(get, i))
-            completed = _wait_for_parts(jobs)
+                jobs[i] = pool.submit(get, i)
+            completed = _wait_for_parts(list(jobs.values()))
         finally:
             # Signal running watchdogs before executor shutdown joins them.
             if not completed:
                 cancelled.set()
-                for job in jobs:
+                for job in jobs.values():
                     job.cancel()
-    errors = [job.exception() for job in jobs if not job.cancelled()]
-    failures = [e for e in errors if e and not isinstance(e, CancelledError)]
-    # A concurrent transport error must never hide an integrity failure.
-    for exc in failures:
-        if classify_error(exc).exit_code not in (4, 5, 6):
-            raise exc
+    failures = [(None, exc) for exc in interrupted]
+    for index, job in jobs.items():
+        if not job.cancelled():
+            failure = job.exception()
+            if failure is not None and not isinstance(failure, CancelledError):
+                failures.append((index, failure))
     if failures:
-        raise failures[0]
+        _raise_part_failures(failures)
     if cancelled.is_set():
         raise CancelledError("Pull cancelled")
 
 
 def _pull_parts(a, h, m, stage, paths, attempt):
     cancelled = attempt.cancelled if attempt else threading.Event()
-    owned = {}
+    owned, temporary = {}, {}
     lock = threading.Lock()
+
+    def published(path, frozen, file):
+        with lock:
+            owned[path] = frozen
+            temporary[path] = file
 
     def get(i):
         try:
@@ -3670,11 +4199,17 @@ def _pull_parts(a, h, m, stage, paths, attempt):
             if path.exists():
                 require(matches(path, p), "Unrecognized staging file")
                 return  # A previous operation owns this verified cache entry.
-            frozen = stage_part(
-                a, h, m["repo_id"], p, stage, path, attempt=attempt, cancelled=cancelled
+            stage_part(
+                a,
+                h,
+                m["repo_id"],
+                p,
+                stage,
+                path,
+                attempt=attempt,
+                cancelled=cancelled,
+                on_publish=published,
             )
-            with lock:
-                owned[path] = frozen
         except BaseException:
             cancelled.set()
             raise
@@ -3683,8 +4218,11 @@ def _pull_parts(a, h, m, stage, paths, attempt):
         _run_part_workers(a.workers, paths, get, cancelled)
     except BaseException as exc:
         # Preserve v1's resumable cache on ordinary download failures.
-        if not a.keep_staging and (attempt or not isinstance(exc, Exception)):
-            _clear_owned(stage, owned, exc)
+        cleanup = isinstance(exc, RelayError) and exc.unresolved_cleanup
+        if not a.keep_staging and (
+            attempt or cleanup or not isinstance(exc, Exception)
+        ):
+            _clear_owned(stage, owned, exc, temporary)
         raise
     return owned
 
@@ -3731,7 +4269,7 @@ def _list_transfers(a, h, c, redactor):
             try:
                 shared_loc = location(h.site, repo, match[1], True)
                 redactor.check(shared_loc)
-                m, _ = fetch(h, shared_loc, retries=a.retries)
+                m, _ = fetch(h, shared_loc, retries=a.retries, tree=tree)
                 items.append(summary(m, tree))
             except RelayError as exc:
                 if exc.exit_code not in (7, 8):
@@ -3780,18 +4318,20 @@ def run(a, h, c, redactor, local=None):
         return clean(a, h, loc, r)
     if a.cmd == "pull":
         return pull(a, h, loc, r, *local)
-    m, _ = fetch(h, loc, r, retries=a.retries)
-    return summary(m, _files(h, loc["repo_id"], a.retries))
+    tree = _files(h, loc["repo_id"], a.retries)
+    m, _ = fetch(h, loc, r, retries=a.retries, tree=tree)
+    return summary(m, tree)
 
 
 # ---- mirror ----
 """Verified copies between independent sites, with v1 transport on each site."""
-from copy import copy
+from copy import copy, deepcopy
 
 
 def _replica_plan(src, loc, visibility):
     # Keep the original byte layout, including POSIX modes, even on Windows.
     m = Manifest(src, **loc)
+    m["files"] = deepcopy(src["files"])
     m.pop("initial_boilerplate", None)
     stamp = now()
     m.update(
@@ -3807,6 +4347,7 @@ def _replica_plan(src, loc, visibility):
         m["parts"].append(
             dict(
                 p,
+                members=p["members"].copy(),
                 remote_path=loc["remote_prefix"] + name,
                 state="pending",
                 uploaded_at=None,
@@ -3818,20 +4359,34 @@ def _replica_plan(src, loc, visibility):
 
 def _empty_target(a, dst, loc, visibility):
     repo, prefix = loc["repo_id"], loc["remote_prefix"]
-    try:
-        if a.dry_run:
+    if a.dry_run:
+        try:
             retry(lambda: dst.verify_repo(repo, visibility), a.retries)
-        tree = _files(dst, repo, a.retries)
-    except Exception as exc:
-        if a.dry_run and classify_error(exc).exit_code == 5:
-            return {}  # A new target repository need not exist yet.
-        raise
+        except Exception as exc:
+            if repo_missing(exc):
+                return {}  # A new target repository need not exist yet.
+            raise
+    tree = _files(dst, repo, a.retries)
     require(
         prefix + "manifest.json" not in tree
         and not any(n.startswith(prefix + "data/") for n in tree),
         "Target transfer already exists",
     )
     return tree
+
+
+def _replica_stage(options, target, dest, username=None):
+    if not (options.repo or options.namespace or target.default_repo or username):
+        staging_base(options)
+        return
+    loc = push_location(options, target.site, target.default_repo, username)
+    stage = upload_stage(options, loc)
+    require(not stage.exists() or stage.is_dir(), "Invalid staging directory")
+    require(
+        not dest or not (dest.is_relative_to(stage) or stage.is_relative_to(dest)),
+        "Receipt overlaps staging",
+    )
+    return loc, stage
 
 
 def replicate(a, config, redactor, route):
@@ -3846,38 +4401,46 @@ def replicate(a, config, redactor, route):
     redactor.check([a.transfer_id, a.repo, a.namespace, target.default_repo])
     options = copy(a)
     options.transfer_id = a.transfer_id or loc["transfer_id"]
+    _replica_stage(options, target, dest)
+    recovery = {}
     with (
-        managed_hub(connect(source, a.timeout)) as src,
-        managed_hub(connect(target, a.timeout)) as dst,
+        managed_hub(connect(source, a.timeout), recovery) as src,
+        managed_hub(connect(target, a.timeout), recovery) as dst,
     ):
-        m, _ = fetch(src, loc, r, retries=a.retries, mirror=route.mirror, complete=True)
+        out, stage = _replica_stage(options, target, dest, dst.user)
+        tree = _files(src, loc["repo_id"], a.retries)
+        m, _ = fetch(
+            src,
+            loc,
+            r,
+            retries=a.retries,
+            mirror=route.mirror,
+            complete=True,
+            tree=tree,
+        )
         redactor.check(m)
         require(
             config.token_hashes.isdisjoint(f["sha256"] for f in m["files"]),
             "Credential copy in source",
         )
         retry(lambda: src.verify_repo(loc["repo_id"], m["visibility"]), a.retries)
-        csha = content_digest(m)
-        out = push_location(options, dst.site, target.default_repo, dst.user)
         replica = _replica_plan(m, out, a.visibility or m["visibility"])
         replica.encode(redactor)
         if a.dry_run:
             _empty_target(a, dst, out, replica["visibility"])
-            return dict(
+            recovery.update(
                 summary(replica, {}),
                 dry_run=True,
                 target=out,
-                content_sha256=csha,
+                content_sha256=content_digest(m),
                 visibility=replica["visibility"],
             )
-        stage = upload_stage(a, out)
-        require(not dest or not dest.is_relative_to(stage), "Receipt overlaps staging")
+            return recovery
         with push_lock(stage, operation="replicate"):
             disk_check(stage, max(p["size_bytes"] for p in m["parts"]))
             secrets = {value.encode().lower() for value in redactor.secrets}
             secrets.update(data.lower() for data in config.credential_bytes)
-            _check_split_sources(a, src, m, stage, secrets)
-            entry = _replicate_locked(
+            entry, csha = _replicate_locked(
                 a, redactor, src, dst, m, out, replica, stage, secrets
             )
             result = validate_mirror(
@@ -3890,6 +4453,7 @@ def replicate(a, config, redactor, route):
                 )
             )
             redactor.check(result)
+            recovery.update(target=out, receipt=result)
             if dest:
                 _publish_mirror(dest, result, out)
             return result
@@ -3929,6 +4493,7 @@ def _scan_stream(stream, secrets, limit, suffix=b"", hasher=None):
 def _check_split_sources(a, src, m, stage, secrets):
     # Scan a split file before releasing any slice, even a token prefix. The
     # upload pass re-verifies the same slice hashes using just one volume of disk.
+    verified = {}
     for record in m["files"]:
         if not record["split"]:
             continue
@@ -3942,114 +4507,148 @@ def _check_split_sources(a, src, m, stage, secrets):
                     suffix = _scan_stream(
                         stream, secrets, part["size_bytes"], suffix, hasher
                     )
-        require(hasher.hexdigest() == record["sha256"], "Split file hash mismatch", 7)
+        sha = hasher.hexdigest()
+        require(sha == record["sha256"], "Split file hash mismatch", 7)
+        verified[record["relpath"]] = dict(record, sha256=sha)
+    return verified
 
 
-def _check_volume(path, p, m, secrets):
+def _check_volume(path, p, m, secrets, records, verified):
     if p["kind"] == "raw_slice":
         return  # Already scanned as a logical file across all its slices.
     size = p["size_bytes"]
     sha, _ = freeze(path, max(1, size), size, secrets)
     require(sha == p["sha256"], "Replica payload changed", 7)
-    if p["members"] and m["compress"] != "none":
-        # Bound decoded output by the same tar overhead budget as the packer.
-        limit = m["part_size_bytes"] + 4096 * len(p["members"]) + 10240
+    if not p["members"]:
+        name = p["file_relpath"]
+        require(sha == records[name]["sha256"], "Raw file hash mismatch", 7)
+        verified[name] = dict(records[name], sha256=sha, size_bytes=size)
+        return
+    if m["compress"] != "none":
+        # PAX headers can contain multi-byte paths. Bound decoded bytes before
+        # interpreting the tar stream, including record padding and trailer.
+        limit = m["part_size_bytes"] + 8192 * len(p["members"]) + 20480
         with path.open("rb") as raw, codec(raw, m["compress"], False) as stream:
             _scan_stream(stream, secrets, limit)
+    tar_pass(path, p, m["compress"], records)
+    for name in p["members"]:
+        verified[name] = records[name].copy()
 
 
-def _copy_part(a, src, dst, original, p, m, stage, written, secrets):
+class _ReplicaInventory:
+    """Only our own acknowledged writes may advance an observed identity."""
+
+    def __init__(self, prefix):
+        self.prefix = prefix
+        self.known = {}
+        self.changed = False
+        self.written = {}
+        self.manifests = set()
+
+    def observe(self, tree, write=None):
+        current = tree_snapshot(tree, self.prefix)
+        expected = self.known.copy()
+        if write is not None and write in current:
+            expected[write] = current[write]
+        self.changed |= current != expected or (
+            write is not None and write not in current
+        )
+        require(not self.changed, "Target inventory changed", 7)
+        self.known = current
+
+    def check_rollback(self, snapshot):
+        # A lost acknowledgement can leave an additional attempted write.
+        # A previously observed replacement remains disqualifying even if it
+        # disappears from subsequent listings.
+        require(
+            not self.changed
+            and all(snapshot.get(n) == v for n, v in self.known.items()),
+            "Target identity changed before rollback",
+        )
+
+
+def _copy_part(a, src, dst, original, p, m, stage, inventory, check):
     repo, name = m["repo_id"], p["remote_path"]
     source = original["parts"][p["index"]]
     with _attempt_folder(stage) as folder:
         path = folder / "part"
         stage_part(a, src, original["repo_id"], source, folder, path)
-        _check_volume(path, source, original, secrets)
+        check(path, source)
         p.update(sha256=source["sha256"])
         # Remember an attempted write even if the SDK loses its acknowledgement.
-        written[name] = dict(p, state="uploaded")
+        inventory.written[name] = dict(p, state="uploaded")
         retry(lambda: dst.upload(repo, name, path, m["visibility"]), a.retries, True)
-        tree = _files(dst, repo, a.retries, uploaded=p)
-        written[name]["snapshot"] = _file_snapshot(tree[name])
+        tree = _files(dst, repo, a.retries)
+        inventory.observe(tree, name)
+        require(present(p, tree), "Uploaded part not confirmed", 7)
         p.update(state="uploaded", uploaded_at=now())
 
 
-def _verify_replica(a, dst, m, written, stage, checkpoint_sha):
+def _verify_replica(a, dst, m, inventory, stage, checkpoint_sha, *, published=False):
     repo, prefix = m["repo_id"], m["remote_prefix"]
     control = prefix + "manifest.json"
     tree = _files(dst, repo, a.retries)
-    before = tree_snapshot(tree, prefix)
-    require(
-        {n for n in before if n.startswith(prefix + "data/")} == written.keys(),
-        "Unexpected target payload inventory",
-        7,
-    )
-    for name, part in written.items():
-        require(before.get(name) == part["snapshot"], "Target part changed", 7)
-        _verify_remote_part(a, dst, repo, part, tree, code=7, folder=stage)
-    require(
-        control in before
-        and digest(_read(dst, repo, control, a.retries)) == checkpoint_sha
-        and before == tree_snapshot(_files(dst, repo, a.retries), prefix),
-        "Target changed during part verification",
-        7,
-    )
-    del before[control]
-    return before
+    inventory.observe(tree)
 
+    def verify_control():
+        raw = _read(dst, repo, control, a.retries)
+        require(digest(raw) == checkpoint_sha, "Target manifest changed", 7)
+        _check_manifest_listing(control, raw, checkpoint_sha, tree, 7)
 
-def _confirm_publication(a, dst, loc, entry, inventory):
-    repo, prefix = loc["repo_id"], loc["remote_prefix"]
-    control = entry["manifest_path"]
-    tree = _files(dst, repo, a.retries)
-    require(control in tree, "Target manifest missing", 7)
-    inventory[control] = _file_snapshot(tree[control])
-    require(inventory == tree_snapshot(tree, prefix), "Target inventory changed", 7)
-    raw = _read(dst, repo, control, a.retries)
-    expected = {
-        "remote_path": control,
-        "sha256": entry["manifest_sha256"],
-        "size_bytes": len(raw),
-    }
-    require(
-        digest(raw) == expected["sha256"] and present(expected, tree),
-        "Published manifest mismatch",
-        7,
-    )
-    require(
-        inventory == tree_snapshot(_files(dst, repo, a.retries), prefix),
-        "Target changed during final manifest verification",
-        7,
-    )
+    try:
+        verify_control()
+        for name, part in inventory.written.items():
+            if not published or _needs_readback(tree[name]):
+                _verify_remote_part(a, dst, repo, part, tree, code=7, folder=stage)
+        if _needs_readback(tree[control]):
+            verify_control()
+    except Exception as exc:
+        if classify_error(exc).exit_code == 7:
+            inventory.changed = True
+        raise
+    inventory.observe(_files(dst, repo, a.retries))
 
 
 def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
     repo = loc["repo_id"]
-    written, journal = {}, set()
+    verified = _check_split_sources(a, src, original, stage, secrets)
+    records = {f["relpath"]: f for f in m["files"]}
+    inventory = _ReplicaInventory(m["remote_prefix"])
     created = False
+
+    def check(path, source):
+        _check_volume(path, source, original, secrets, records, verified)
+
+    def publish():
+        return checkpoint(a, dst, redactor, loc, m, inventory=inventory)
+
     try:
         created = dst.prepare(repo, m["visibility"])
         tree = _empty_target(a, dst, loc, m["visibility"])
+        inventory.known = tree_snapshot(tree, m["remote_prefix"])
         record_boilerplate(a, dst, loc, m, tree, created)
-        sha = checkpoint(a, dst, redactor, loc, m, journal=journal)
+        sha = publish()
         for p in m["parts"]:
-            _copy_part(a, src, dst, original, p, m, stage, written, secrets)
+            _copy_part(a, src, dst, original, p, m, stage, inventory, check)
             if p is not m["parts"][-1]:
-                sha = checkpoint(a, dst, redactor, loc, m, journal=journal)
-        inventory = _verify_replica(a, dst, m, written, stage, sha)
+                sha = publish()
+        _verify_replica(a, dst, m, inventory, stage, sha)
+        require(verified.keys() == records.keys(), "Unverified logical files", 7)
+        csha = content_digest(dict(content_identity(m), files=list(verified.values())))
         require(
-            content_digest(m) == content_digest(original), "Replica content mismatch", 7
+            csha == content_digest(original) == content_digest(m),
+            "Replica content mismatch",
+            7,
         )
-        sha = checkpoint(a, dst, redactor, loc, m, journal=journal)
-        entry = receipt(m, sha)
-        _confirm_publication(a, dst, loc, entry, inventory)
-        return entry
+        sha = publish()
+        _verify_replica(a, dst, m, inventory, stage, sha, published=True)
+        return receipt(m, sha), csha
     except (Exception, KeyboardInterrupt) as exc:
         error = classify_error(exc)
         rollback = {"repo_deleted": False, "files_deleted": False}
-        if created or journal:
+        if created or inventory.manifests:
             try:
-                _rollback(a, dst, m, stage, written, journal, rollback)
+                _rollback(a, dst, m, stage, inventory, rollback)
             except (Exception, KeyboardInterrupt) as cleanup:  # noqa: BLE001 - keep the primary error
                 rollback["error"] = error_details(classify_error(cleanup))
         error.data = dict(error.data or {}, target=loc, rollback=rollback)
@@ -4058,7 +4657,7 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
         raise error from exc
 
 
-def _rollback(a, dst, m, stage, written, journal, result):
+def _rollback(a, dst, m, stage, inventory, result):
     """Only reclaim our own writes. An ambiguous remote identity stops rollback."""
     repo = m["repo_id"]
     result.update(deleted_paths=[], deleted_count=0, partial_deletion=False)
@@ -4066,38 +4665,36 @@ def _rollback(a, dst, m, stage, written, journal, result):
     dst.verify_repo(repo, m["visibility"])
     tree = _files(dst, repo, a.retries)
     snapshot = tree_snapshot(tree, m["remote_prefix"])
-    plan = _DeletionPlan(a, dst, m, written, snapshot, journal, result, stage)
-    for name, part in written.items():
-        if "snapshot" in part:
-            require(
-                part["snapshot"] == snapshot.get(name),
-                "Target part changed after upload",
-            )
+    inventory.check_rollback(snapshot)
+    plan = _DeletionPlan(
+        a, dst, m, inventory.written, snapshot, inventory.manifests, result, stage
+    )
     drop = False
     baseline = m.get("initial_boilerplate")
     if baseline is not None and m["repo_mode"] == "ephemeral":
-        extra = {n: tree[n] for n in tree.keys() - set(plan.paths)}
-        drop = boilerplate(dst, repo, extra, a.retries) == baseline
+        initial = {b["path"]: tree[b["path"]] for b in baseline}
+        plan.baseline = boilerplate(dst, repo, initial, a.retries)
+        require(
+            plan.baseline == baseline, "Initial boilerplate changed before rollback"
+        )
+        drop = tree.keys() == set(plan.paths) | initial.keys()
     plan.verify(tree)
     if drop:
-        try:
-            plan.delete_repo_once()
+        if plan.delete_repo_once():
             return
-        except Exception as exc:
-            result["repo_error"] = error_details(classify_error(exc))
-            if result.get("deletion_unconfirmed"):
-                raise
-            plan.verify(_files(dst, repo, a.retries))
+        plan.verify(_files(dst, repo, a.retries))
     plan.delete_batches()
 
 
-def _pull_candidates(a, config, sites, stack):
+def _pull_candidates(a, config, sites, stack, result):
     if len(sites) > 1:
         ranked, diagnostics = probe_ranked(config, sites, a.timeout)
         for h in ranked:
-            stack.enter_context(managed_hub(h))
+            stack.enter_context(managed_hub(h, result))
         return ranked, diagnostics
-    h = stack.enter_context(managed_hub(connect(config.resolve(sites[0]), a.timeout)))
+    h = stack.enter_context(
+        managed_hub(connect(config.resolve(sites[0]), a.timeout), result)
+    )
     return [h], {
         "selection_reason": "explicit" if a.endpoint in SITES else "single_site",
         "sites": _probe_diagnostics(config, sites, {h.site: h}, {}),
@@ -4107,13 +4704,14 @@ def _pull_candidates(a, config, sites, stack):
 def pull_mirror(a, config, redactor, route):
     local = preflight(a, config, redactor)
     r2 = route.mirror
+    result = {}
     with contextlib.ExitStack() as stack:
-        ranked, info = _pull_candidates(a, config, route.download_sites, stack)
+        ranked, info = _pull_candidates(a, config, route.download_sites, stack, result)
         for index, h in enumerate(ranked):
             attempt = PullAttempt(r2)
             loc, r = route.entries[h.site]
             try:
-                result = pull(a, h, loc, r, *local, attempt=attempt)
+                result.update(pull(a, h, loc, r, *local, attempt=attempt))
                 break
             except (Exception, KeyboardInterrupt) as exc:
                 error = classify_error(exc)
@@ -4121,7 +4719,8 @@ def pull_mirror(a, config, redactor, route):
                 info["sites"][h.site].update(ok=False, error=details)
                 if (
                     attempt.restoring
-                    or (error.data and "cleanup_error" in error.data)
+                    or error.unresolved_cleanup
+                    or _interrupted(exc)
                     or error.exit_code not in (4, 5, 6)
                     or index + 1 == len(ranked)
                 ):
@@ -4132,31 +4731,43 @@ def pull_mirror(a, config, redactor, route):
                     "to": ranked[index + 1].site,
                     "error": details,
                 }
-    result.update(info, schema_version=2, content_sha256=r2["content_sha256"])
+        result.update(info, schema_version=2, content_sha256=r2["content_sha256"])
     if a.clean:
         clean_after_pull(result, clean_mirror, a, config, redactor, route)
     return result
 
 
-def _visit_mirrors(a, config, selected, operation, hubs, stack, *, stop_on_error=False):
+def _interrupted(exc):
+    pending, seen = [exc], set()
+    while pending:
+        current = pending.pop()
+        if isinstance(current, KeyboardInterrupt):
+            return True
+        if current is not None and id(current) not in seen:
+            seen.add(id(current))
+            pending.extend((current.__cause__, current.__context__))
+    return False
+
+
+def _visit_mirrors(
+    a, config, selected, operation, hubs, stack, report, *, stop_on_error=False
+):
     results, code = {}, 0
     for site, (loc, r) in selected.items():
         try:
             if site not in hubs:
                 h = connect(config.resolve(site), a.timeout)
-                hubs[site] = stack.enter_context(managed_hub(h))
+                hubs[site] = stack.enter_context(managed_hub(h, report))
             results[site] = operation(hubs[site], loc, r)
         except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - report each site independently
             error = classify_error(exc)
-            code = max(code, error.exit_code)
             results[site] = dict(
                 error.data or {}, site=site, error=error_details(error)
             )
-            if isinstance(exc, KeyboardInterrupt) or isinstance(
-                exc.__cause__, KeyboardInterrupt
-            ):
+            if _interrupted(exc):
                 code = 1
                 break
+            code = max(code, error.exit_code)
             if stop_on_error:
                 break
     return results, code
@@ -4167,17 +4778,18 @@ def status_mirror(a, config, redactor, route):
     selected = {s: route.entries[s] for s in route.status_sites}
 
     def inspect(h, loc, r):
-        m, _ = fetch(h, loc, r, retries=a.retries, mirror=r2)
-        result = summary(m, _files(h, loc["repo_id"], a.retries))
+        tree = _files(h, loc["repo_id"], a.retries)
+        m, _ = fetch(h, loc, r, retries=a.retries, mirror=r2, tree=tree)
+        result = summary(m, tree)
         return dict(
             result, complete=not (result["missing_parts"] or result["unverified_parts"])
         )
 
+    result = content_identity(r2)
     with contextlib.ExitStack() as stack:
-        sites, code = _visit_mirrors(a, config, selected, inspect, {}, stack)
+        sites, code = _visit_mirrors(a, config, selected, inspect, {}, stack, result)
         complete = [s.get("complete", False) for s in sites.values()]
-        result = dict(
-            content_identity(r2),
+        result.update(
             schema_version=2,
             content_sha256=r2["content_sha256"],
             sites=sites,
@@ -4195,7 +4807,7 @@ def clean_mirror(a, config, redactor, route):
     selected = {s: route.entries[s] for s in route.cleanup_sites}
     options = copy(a)
     dry_run = getattr(a, "dry_run", False) or not a.yes
-    hubs, snapshots = {}, {}
+    hubs, snapshots, result = {}, {}, {}
 
     def cleanup(h, loc, r):
         return clean(options, h, loc, r, mirror=route.mirror, snapshots=snapshots)
@@ -4203,30 +4815,35 @@ def clean_mirror(a, config, redactor, route):
     with contextlib.ExitStack() as stack:
         # Reuse the full v1 preflight both across sites and again at deletion.
         options.dry_run = True
-        sites, code = _visit_mirrors(a, config, selected, cleanup, hubs, stack)
+        sites, code = _visit_mirrors(a, config, selected, cleanup, hubs, stack, result)
         if not code and not dry_run:
             options.dry_run = False
             sites, code = _visit_mirrors(
-                a, config, selected, cleanup, hubs, stack, stop_on_error=True
+                a, config, selected, cleanup, hubs, stack, result, stop_on_error=True
             )
         skipped = [s for s in selected if s not in sites]
         for site in skipped:
             sites[site] = {"site": site, "skipped": True, "deleted_count": 0}
         count = sum(s.get("deleted_count", 0) for s in sites.values())
         uncertain = any(s.get("deletion_unconfirmed") for s in sites.values())
-        partial = bool(code and not options.dry_run and (count or skipped or uncertain))
-        result = {
-            "schema_version": 2,
-            "content_sha256": route.mirror["content_sha256"],
-            "selected_sites": list(selected),
-            "skipped_sites": skipped,
-            "sites": sites,
-            "dry_run": dry_run,
-            "deleted_count": count,
-            "deletion_unconfirmed": uncertain,
-            "partial_deletion": partial,
-            "partial_site_cleanup": partial and len(selected) > 1,
-        }
+        mutated = (
+            count or uncertain or any(s.get("repo_deleted") for s in sites.values())
+        )
+        partial = bool(code and not options.dry_run and mutated)
+        result.update(
+            {
+                "schema_version": 2,
+                "content_sha256": route.mirror["content_sha256"],
+                "selected_sites": list(selected),
+                "skipped_sites": skipped,
+                "sites": sites,
+                "dry_run": dry_run,
+                "deleted_count": count,
+                "deletion_unconfirmed": uncertain,
+                "partial_deletion": partial,
+                "partial_site_cleanup": partial and len(selected) > 1,
+            }
+        )
         if code:
             raise RelayError(code, "Mirror cleanup failed", data=result)
         return result
@@ -4732,6 +5349,7 @@ def arguments(argv):
     if a.cmd == "replicate":
         require(a.endpoint is None, "Use --to instead of --endpoint", 2)
         require(a.receipt_out != "", "Empty receipt path", 2)
+        require(a.tmp_dir != "", "Empty staging path", 2)
     if getattr(a, "from_receipt", None) is not None:
         require(a.from_receipt, "Empty receipt path", 2)
         require(not getattr(a, "target", None), "TARGET conflicts with receipt", 2)
@@ -4831,8 +5449,9 @@ def list_sites(a, c, sites, redactor):
     failure = None
     for profile in profiles:
         try:
-            with managed_hub(connect(profile, a.timeout)) as h:
-                groups[profile.site] = run(a, h, profile, redactor)
+            result = groups[profile.site] = {}
+            with managed_hub(connect(profile, a.timeout), result) as h:
+                result.update(run(a, h, profile, redactor))
         except Exception as exc:
             if not a.all_sites:
                 raise
@@ -4878,9 +5497,10 @@ class _CommandRun:
             if a.cmd == "ls":
                 return list_sites(a, c, candidates, redactor)
             self.hub, self.diagnostics = _select_hub(a, c, candidates)
-            with managed_hub(self.hub):
+            data = {}
+            with managed_hub(self.hub, data):
                 self.site = self.hub.site
-                data = run(a, self.hub, c.resolve(self.site), redactor, local)
+                data.update(run(a, self.hub, c.resolve(self.site), redactor, local))
                 data.update(self.diagnostics)
                 return data
 

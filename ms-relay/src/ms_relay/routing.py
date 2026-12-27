@@ -2,6 +2,8 @@
 
 import multiprocessing
 import os
+import sys
+import tempfile
 import threading
 import time
 from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
@@ -10,9 +12,11 @@ from multiprocessing.connection import wait as wait_probes
 
 from .config import SITES, new_id
 from .errors import RelayError, classify_error, error_details, require
-from .hub import Hub, _authenticate_hub, connect, managed_hub
+from .hub import Hub, _authenticate_hub, managed_hub
 from .manifest import MirrorReceipt, Receipt, read_receipt_entries
 from .network import network_isolation
+
+_SDK_HUB = Hub
 
 
 @dataclass(frozen=True)
@@ -170,27 +174,85 @@ def _recommend(healthy, count):
     return min(healthy, key=lambda s: healthy[s].rtt_s), "lowest_latency"
 
 
-def _isolated_probe(resolved, budget):
-    # A DNS lookup can outlive both the socket timeout and Session.close().
-    # Spawn passes only this site's profile through a private pipe.
-    with (
-        open(os.devnull, "w") as sink,
-        redirect_stdout(sink),
-        redirect_stderr(sink),
-        network_isolation(resolved.network),
-        managed_hub(connect(resolved, budget, probe=True)) as h,
-    ):
+class _ProbedHub(Hub):
+    """Keep the identity from the child. Only a transfer needs a local SDK."""
+
+    def __init__(self, resolved, timeout):
+        self._resolved = resolved
+        self.site = resolved.site
+        self.user = self.rtt_s = None
+        self._timeout = timeout
+        self._client = None
+        self._lock = threading.Lock()
+
+    def __getattr__(self, name):
+        # Hub methods also use adapter state such as the delete lock.
+        # Each authenticated profile must have exactly one local client.
+        with self._lock:
+            if self._client is None:
+                self._client = Hub(self._resolved, self._timeout)
+            return getattr(self._client, name)
+
+    def set_timeout(self, timeout):
+        self._timeout = timeout
+        if self._client is not None:
+            self._client.set_timeout(timeout)
+
+    def close(self):
+        if self._client is not None:
+            self._client.close()
+
+
+class _LocalProbe:
+    """Transfer ownership of an injected, process-local client exactly once."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self.owner = ExitStack()
+
+    def attach(self, hub, owner):
+        with self._lock:
+            # A constructor can return after cancellation. In that case
+            # the worker still owns its stack and will close the client.
+            require(not self._cancelled, "Probe cancelled", 6)
+            self.hub = hub
+            self.owner = owner.pop_all()
+
+    def close(self, *exc):
+        with self._lock:
+            self._cancelled = True
+        return self.owner.__exit__(*exc)
+
+
+def _check_probe_deadline(deadline):
+    require(time.monotonic() < deadline, "Probe timed out", 6)
+
+
+def _probe_identity(resolved, budget, deadline, local):
+    with ExitStack() as scope, ExitStack() as owner:
+        if local is None:
+            sink = scope.enter_context(open(os.devnull, "w"))
+            scope.enter_context(redirect_stdout(sink))
+            scope.enter_context(redirect_stderr(sink))
+            scope.enter_context(network_isolation(resolved.network))
+        _check_probe_deadline(deadline)
+        h = owner.enter_context(managed_hub(Hub(resolved, budget)))
+        if local is not None:
+            local.attach(h, owner)
+        _check_probe_deadline(deadline)
+        _authenticate_hub(h, probe=True)
         return h.user, h.rtt_s
 
 
-def _probe_worker(sender, resolved, budget, hub=None):
+def _probe_worker(sender, resolved, budget, deadline, local=None, *, scratch=None):
+    if scratch is not None:
+        # Only set this in the isolated child. The parent removes unfinished
+        # SDK setup directories even if the constructor must be killed.
+        tempfile.tempdir = scratch
     with sender:
         try:
-            if hub is None:
-                user, rtt = _isolated_probe(resolved, budget)
-            else:
-                _authenticate_hub(hub, probe=True)
-                user, rtt = hub.user, hub.rtt_s
+            user, rtt = _probe_identity(resolved, budget, deadline, local)
             result = 0, user, rtt
         except KeyboardInterrupt:
             result = None, None, None
@@ -206,37 +268,56 @@ def _reap_probe(process):
         if process.is_alive():
             with suppress(OSError):
                 process.kill()
-        process.join(0.2)
+        process.join(5)
         require(not process.is_alive(), "Cannot stop site probe")
     process.close()
 
 
-def _start_probe(resolved, budget, waiting, threads):
-    owner = waiting.enter_context(ExitStack())
-    h = owner.enter_context(managed_hub(Hub(resolved, budget)))
+def _use_local_probe():
+    # Never import or construct the SDK on the dispatch path. Only an
+    # already injected factory can require state from this interpreter.
+    module = sys.modules.get("modelscope_hub.api")
+    factory = vars(module).get("HubApi") if module is not None else None
+    return Hub is not _SDK_HUB or (
+        factory is not None
+        and getattr(factory, "__module__", None) != "modelscope_hub.api"
+    )
+
+
+def _start_probe(resolved, budget, deadline, waiting, threads):
+    _check_probe_deadline(deadline)
     receiver, sender = multiprocessing.Pipe(duplex=False)
     waiting.enter_context(receiver)
-    args = sender, resolved, budget
-    if h.worker and type(h.api).__module__ == "modelscope_hub.api":
+    args = sender, resolved, budget, deadline
+    local = None
+    if not _use_local_probe():
+        # SDK imports, constructors and DNS may all ignore socket timeouts.
+        # Spawn passes only this site's profile through a private pipe.
         with sender:
+            scratch = waiting.enter_context(tempfile.TemporaryDirectory())
             process = multiprocessing.get_context("spawn").Process(
-                target=_probe_worker, args=args
+                target=_probe_worker, args=args, kwargs={"scratch": scratch}
             )
             waiting.callback(_reap_probe, process)
+            _check_probe_deadline(deadline)
             process.start()
     else:
-        # Injected clients have process-local state. The caller owns the Hub
-        # before whoami starts, so closing it can interrupt a blocked call.
+        local = _LocalProbe()
+        waiting.push(local.close)
         worker = threading.Thread(
-            target=_probe_worker, args=(*args, h), daemon=True, name=f"whoami-{h.site}"
+            target=_probe_worker,
+            args=(*args, local),
+            daemon=True,
+            name=f"whoami-{resolved.site}",
         )
         try:
+            _check_probe_deadline(deadline)
             worker.start()
         except (Exception, KeyboardInterrupt):
             sender.close()
             raise
         threads.append(worker)
-    return receiver, h, owner
+    return receiver, local
 
 
 def _join_probes(threads):
@@ -245,6 +326,13 @@ def _join_probes(threads):
     until = time.monotonic() + 0.05
     for worker in threads:
         worker.join(max(0, until - time.monotonic()))
+
+
+def _promote_probe(resolved, local, budget, cleanup):
+    if local is None:
+        return cleanup.enter_context(managed_hub(_ProbedHub(resolved, budget)))
+    cleanup.enter_context(local.owner.pop_all())
+    return local.hub
 
 
 def _probe_connections(config, candidates, budget, cleanup):
@@ -256,10 +344,12 @@ def _probe_connections(config, candidates, budget, cleanup):
         waiting.callback(_join_probes, threads)
         for site in candidates:
             try:
-                reader, h, owner = _start_probe(
-                    config.resolve(site), budget, waiting, threads
+                _check_probe_deadline(deadline)
+                resolved = config.resolve(site)
+                reader, local = _start_probe(
+                    resolved, budget, deadline, waiting, threads
                 )
-                pending[reader] = h, owner
+                pending[reader] = resolved, local
             except Exception as exc:  # noqa: BLE001 - a peer may still be usable
                 failures[site] = classify_error(exc)
         while pending:
@@ -268,9 +358,9 @@ def _probe_connections(config, candidates, budget, cleanup):
                 break
             # Short waits let Windows deliver KeyboardInterrupt promptly.
             for reader in wait_probes(pending, min(0.1, remaining)):
-                if time.monotonic() > deadline:
+                if time.monotonic() >= deadline:
                     break
-                h, owner = pending.pop(reader)
+                resolved, local = pending.pop(reader)
                 try:
                     code, value, rtt = reader.recv()
                 except (OSError, EOFError):
@@ -278,13 +368,13 @@ def _probe_connections(config, candidates, budget, cleanup):
                 if code is None:
                     raise KeyboardInterrupt
                 if code:
-                    failures[h.site] = RelayError(code, value)
-                else:
-                    h.user, h.rtt_s = value, rtt
-                    healthy[h.site] = h
-                    cleanup.enter_context(owner.pop_all())
-        for h, _ in pending.values():
-            failures[h.site] = RelayError(6, "Probe timed out")
+                    failures[resolved.site] = RelayError(code, value)
+                    continue
+                h = _promote_probe(resolved, local, budget, cleanup)
+                h.user, h.rtt_s = value, rtt
+                healthy[h.site] = h
+        for resolved, _ in pending.values():
+            failures[resolved.site] = RelayError(6, "Probe timed out")
         sites = _probe_diagnostics(config, candidates, healthy, failures)
     return healthy, sites
 

@@ -14,28 +14,11 @@ from conftest import REPO, TOKEN, TOKENS
 from modelscope_hub import _download
 from modelscope_hub.api import HubApi
 
-from ms_relay import mirror, transfer
+from ms_relay import mirror as mirror_module
+from ms_relay import transfer
 from ms_relay.config import SITES, ResolvedSite
 from ms_relay.hub import Hub, managed_hub
 from ms_relay.manifest import digest
-
-
-@pytest.fixture
-def mirrored(cli, dual_store, src, tmp_path):
-    original = tmp_path / "original.json"
-    both = tmp_path / "both.json"
-    cli(
-        "push",
-        src,
-        "--endpoint",
-        "cn",
-        "--transfer-id",
-        "demo",
-        "--receipt-out",
-        original,
-    )
-    cli("replicate", "--from-receipt", original, "--to", "ai", "--receipt-out", both)
-    return both
 
 
 def _real_candidates(*args):
@@ -50,7 +33,7 @@ def _real_candidates(*args):
 
 @pytest.mark.parametrize("mismatch", ["hash", "size", "manifest"])
 def test_sdk_mismatch_then_timeout_cannot_switch_site(
-    cli, dual_store, mirrored, monkeypatch, tmp_path, mismatch
+    cli, dual_store, mirror, monkeypatch, tmp_path, mismatch
 ):
     data = dual_store.repos["cn", REPO]
     part = "data/parts/000000.part"
@@ -78,7 +61,7 @@ def test_sdk_mismatch_then_timeout_cannot_switch_site(
         return response
 
     monkeypatch.setattr("modelscope_hub.api.HubApi", HubApi)
-    monkeypatch.setattr(mirror, "probe_ranked", _real_candidates)
+    monkeypatch.setattr(mirror_module, "probe_ranked", _real_candidates)
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
     monkeypatch.setattr(_download.DownloadManager, "_detect_region", lambda self: "")
     monkeypatch.setattr(
@@ -90,7 +73,7 @@ def test_sdk_mismatch_then_timeout_cannot_switch_site(
     monkeypatch.setattr(_download, "_file_lock_enabled", lambda: False)
     dest = tmp_path / "out"
     error = cli(
-        "pull", dest, "--from-receipt", mirrored, "--workers", 1, "--retries", 0, rc=7
+        "pull", dest, "--from-receipt", mirror, "--workers", 1, "--retries", 0, rc=7
     )
     assert error["class"] == "INTEGRITY"
     names = ["manifest.json"] if mismatch == "manifest" else ["manifest.json", part]

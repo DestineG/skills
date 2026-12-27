@@ -125,6 +125,9 @@ def test_clean_plan_matches_deletions(cli, store, pushed):
     assert preview["deleted_count"] == 0
     assert preview["paths"] == sorted(store.data)
     store.api.delete_files.assert_not_called()
+    for name in preview["paths"][:-1]:
+        assert store.events.count(("download", name)) == 1
+    store.events.clear()
     result = cli(*args)
     deleted = [
         name
@@ -134,6 +137,7 @@ def test_clean_plan_matches_deletions(cli, store, pushed):
     assert deleted == preview["paths"] == result["paths"]
     assert result["deleted_count"] == len(deleted) == 3
     assert not result["partial_deletion"]
+    # Full execution preflight, then an immediate readback before dispatch.
     for name in deleted[:-1]:
         assert store.events.count(("download", name)) == 2
 

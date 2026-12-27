@@ -7,18 +7,19 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from conftest import HTTP, TOKEN, TOKEN_AI, TOKENS, assert_no_tokens
+from conftest import (
+    HTTP,
+    TOKEN,
+    TOKEN_AI,
+    TOKENS,
+    assert_no_tokens,
+    assert_sessions_closed,
+)
 
 from ms_relay import hub
 from ms_relay.config import SITES, Config, SiteProfile
 from ms_relay.routing import probe_ranked
 from ms_relay.standalone_entry import main
-
-
-def assert_sessions_closed(api, count=1):
-    for client in (api.openapi, api.legacy):
-        assert client._session.close.call_count == count
-        assert client._read_session.close.call_count == count
 
 
 @pytest.fixture

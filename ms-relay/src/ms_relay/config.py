@@ -164,7 +164,7 @@ class Config:
         return c
 
     def _protect_bytes(self, data):
-        if data:
+        if data.lstrip(b"\xef\xbb\xbf").strip():
             self.token_hashes.add(hashlib.sha256(data).hexdigest())
             self.credential_bytes.add(data)
 

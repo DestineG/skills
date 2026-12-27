@@ -2,7 +2,6 @@
 
 import json
 import multiprocessing
-import sys
 import threading
 import time
 from collections import Counter
@@ -10,31 +9,22 @@ from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
-from conftest import HTTP, REPO, TOKEN, TOKEN_AI, TOKENS, assert_no_tokens
-from test_routing import assert_sessions_closed
+from conftest import (
+    HTTP,
+    REPO,
+    TOKEN,
+    TOKEN_AI,
+    assert_no_tokens,
+    assert_sessions_closed,
+    failure,
+    install_probe_sdk,
+)
 
 from ms_relay import hub, manifest, standalone_entry
-from ms_relay.config import SITES, Config, SiteProfile
+from ms_relay.config import SITES
 from ms_relay.errors import RelayError
 from ms_relay.routing import probe_ranked, probe_sites
 from ms_relay.standalone_entry import main
-
-
-@pytest.fixture
-def different_ids(cli, dual_store, src, tmp_path):
-    first, both = tmp_path / "first.json", tmp_path / "both.json"
-    cli("push", src, "--endpoint=cn", "--transfer-id=demo", "--receipt-out", first)
-    cli(
-        "replicate",
-        "--from-receipt",
-        first,
-        "--to=ai",
-        "--transfer-id=copy",
-        "--receipt-out",
-        both,
-    )
-    dual_store.calls.clear()
-    return both
 
 
 @pytest.mark.parametrize("tid", ["copy", "demo"])
@@ -147,8 +137,7 @@ def test_v1_commands_each_close_their_hub(cli, store, pushed, tmp_path):
 def test_failed_operation_keeps_primary_error_when_close_fails(store, capsys):
     store.api.download_file.side_effect = HTTP(404)
     store.api.openapi._session.close.side_effect = HTTP(503)
-    assert main(["status", REPO, "--json"]) == 5
-    result = json.loads(capsys.readouterr().out)
+    result = failure(capsys, "status", REPO, rc=5)
     assert result["error"]["class"] == "NOT_FOUND"
     assert result["data"]["close_errors"][0]["class"] == "TRANSIENT"
     assert_sessions_closed(store.api)
@@ -157,19 +146,12 @@ def test_failed_operation_keeps_primary_error_when_close_fails(store, capsys):
 def test_partial_listing_closes_both_hubs(dual_store, capsys):
     dual_store.api.list_repo_files.side_effect = HTTP(403)
     dual_store.api.openapi._session.close.side_effect = HTTP(503)
-    assert main(["ls", "--repo", REPO, "--all-sites", "--json"]) == 3
-    sites = json.loads(capsys.readouterr().out)["data"]["sites"]
+    sites = failure(capsys, "ls", "--repo", REPO, "--all-sites", rc=3)["data"]["sites"]
     assert sites["cn"]["error"]["class"] == "AUTH"
     assert sites["cn"]["close_errors"][0]["class"] == "TRANSIENT"
     assert sites["ai"]["transfers"] == []
     for api in dual_store.apis.values():
         assert_sessions_closed(api)
-
-
-@pytest.fixture
-def automatic_config():
-    profiles = {site: SiteProfile(token, "test") for site, token in TOKENS.items()}
-    return Config("auto", "direct", profiles)
 
 
 def test_loser_close_failure_releases_winner_and_preserves_first_error(
@@ -208,14 +190,6 @@ def test_shared_deadline_unblocks_and_joins_both_clients(dual_store, automatic_c
         assert_sessions_closed(api)
 
 
-OFFLINE_GUARD = """
-import socket
-
-def offline(*args, **kwargs):
-    raise AssertionError("Network forbidden")
-socket.socket.connect = socket.getaddrinfo = offline
-"""
-
 OFFLINE_PROBES = """
 import multiprocessing, os, threading
 from pathlib import Path
@@ -234,6 +208,11 @@ class HubApi:
             threading.Event().wait(30)
         return SimpleNamespace(username="alice")
 
+    def list_repo_files(self, *, repo_id, repo_type, recursive):
+        assert multiprocessing.parent_process() is None
+        assert self.site == "cn" and repo_type == "dataset" and recursive
+        return [SimpleNamespace(path="demo", type="blob", size=5)]
+
     def close(self):
         kind = "child" if multiprocessing.parent_process() else "parent"
         Path(__file__).with_name(kind + "-" + self.site).touch()
@@ -243,15 +222,7 @@ class HubApi:
 def test_spawned_probes_reap_an_uninterruptible_sdk_call(
     tmp_path, monkeypatch, automatic_config
 ):
-    sdk = tmp_path / "modelscope_hub"
-    sdk.mkdir()
-    (sdk / "__init__.py").touch()
-    (sdk / "api.py").write_text(OFFLINE_PROBES)
-    (tmp_path / "sitecustomize.py").write_text(OFFLINE_GUARD)
-    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
-    monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.delitem(sys.modules, "modelscope_hub.api")
-    monkeypatch.delitem(sys.modules, "modelscope_hub")
+    sdk = install_probe_sdk(tmp_path, monkeypatch, OFFLINE_PROBES)
     children = set(multiprocessing.active_children())
     threads = set(threading.enumerate())
     start = time.monotonic()
@@ -259,11 +230,13 @@ def test_spawned_probes_reap_an_uninterruptible_sdk_call(
     try:
         assert time.monotonic() - start < 3.0
         assert (sdk / "blocked").exists() and (sdk / "child-cn").exists()
-        assert (sdk / "parent-ai").exists() and not (sdk / "parent-cn").exists()
+        assert not (sdk / "parent-ai").exists() and not (sdk / "parent-cn").exists()
         assert [h.site for h in ranked] == ["cn"]
         assert diagnostics["sites"]["ai"]["error"]["class"] == "TRANSIENT"
         assert set(multiprocessing.active_children()) <= children
         assert set(threading.enumerate()) <= threads
+        assert ranked[0].files(REPO)["demo"].size == 5
+        assert ranked[0].api.openapi._timeout == (2, 2)
     finally:
         for h in ranked:
             h.close()

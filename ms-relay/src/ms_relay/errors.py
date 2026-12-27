@@ -28,8 +28,19 @@ class RelayError(Exception):
         super().__init__(message)
         self.exit_code = ExitCode(code)
         self.error_class = ErrorClass[self.exit_code.name]
-        self.retryable = code in (4, 6, 10)
         self.data = data
+
+    @property
+    def unresolved_cleanup(self):
+        return bool(
+            self.data
+            and {"cleanup_error", "close_errors", "unreaped"} & self.data.keys()
+        )
+
+    @property
+    def retryable(self):
+        # A cleanup problem can be attached after the operation has failed.
+        return self.exit_code in (4, 6, 10) and not self.unresolved_cleanup
 
 
 def require(test, message, code=8):
@@ -133,8 +144,16 @@ def auth_rejected(exc):
     )
 
 
-def forbidden(exc):
-    status = http_status(exc)
+def repo_missing(exc):
+    """Only explicit provider results can establish repository absence."""
+    if isinstance(exc, RelayError):
+        return exc.exit_code == ExitCode.NOT_FOUND
+    status = http_status(exc, structured_only=True)
+    return status == 404 or (status is None and type(exc).__name__ == "NotExistError")
+
+
+def forbidden(exc, *, structured_only=False):
+    status = http_status(exc, structured_only=structured_only)
     if status == 404 or (status is not None and status >= 500):
         return False
     return not quota_error(exc) and (
@@ -205,6 +224,28 @@ def error_details(error):
         "message": str(error),
         "retryable": error.retryable,
     }
+
+
+def record_cleanup(error, details):
+    """Keep the original diagnostic key and retain each additional failure."""
+    if error.data is None:
+        error.data = {}
+    if "cleanup_error" in error.data:
+        first = error.data["cleanup_error"]
+        error.data.setdefault("cleanup_errors", [first]).append(details)
+    else:
+        error.data["cleanup_error"] = details
+
+
+def cleanup_failure(primary, failure, *others):
+    """Re-raise the original failure with details from teardown attached."""
+    original = primary if primary is not None else failure
+    error = classify_error(original)
+    for exc in (failure, *others):
+        record_cleanup(error, error_details(classify_error(exc)))
+    if error is original:
+        raise error
+    raise error from original
 
 
 def make_error_payload(cmd, error):

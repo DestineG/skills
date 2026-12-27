@@ -256,6 +256,7 @@ def arguments(argv):
     if a.cmd == "replicate":
         require(a.endpoint is None, "Use --to instead of --endpoint", 2)
         require(a.receipt_out != "", "Empty receipt path", 2)
+        require(a.tmp_dir != "", "Empty staging path", 2)
     if getattr(a, "from_receipt", None) is not None:
         require(a.from_receipt, "Empty receipt path", 2)
         require(not getattr(a, "target", None), "TARGET conflicts with receipt", 2)
@@ -355,8 +356,9 @@ def list_sites(a, c, sites, redactor):
     failure = None
     for profile in profiles:
         try:
-            with managed_hub(connect(profile, a.timeout)) as h:
-                groups[profile.site] = run(a, h, profile, redactor)
+            result = groups[profile.site] = {}
+            with managed_hub(connect(profile, a.timeout), result) as h:
+                result.update(run(a, h, profile, redactor))
         except Exception as exc:
             if not a.all_sites:
                 raise
@@ -402,9 +404,10 @@ class _CommandRun:
             if a.cmd == "ls":
                 return list_sites(a, c, candidates, redactor)
             self.hub, self.diagnostics = _select_hub(a, c, candidates)
-            with managed_hub(self.hub):
+            data = {}
+            with managed_hub(self.hub, data):
                 self.site = self.hub.site
-                data = run(a, self.hub, c.resolve(self.site), redactor, local)
+                data.update(run(a, self.hub, c.resolve(self.site), redactor, local))
                 data.update(self.diagnostics)
                 return data
 

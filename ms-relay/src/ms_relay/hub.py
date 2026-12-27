@@ -5,6 +5,8 @@ import time
 from contextlib import ExitStack, contextmanager
 from inspect import signature
 from pathlib import Path
+from threading import Lock
+from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
 
 from .config import SITES, ResolvedSite
@@ -12,6 +14,7 @@ from .errors import (
     RelayError,
     auth_rejected,
     classify_error,
+    cleanup_failure,
     error_details,
     http_status,
     require,
@@ -25,7 +28,7 @@ def retry(fn, count, corrupt=False, *, cancelled=None):
             return fn()
         except Exception as exc:
             e = classify_error(exc)
-            if e.data and "cleanup_error" in e.data:
+            if e.unresolved_cleanup:
                 raise
             if n == count or not (e.exit_code == 6 or corrupt and e.exit_code == 7):
                 raise
@@ -174,25 +177,51 @@ def _site_api(resolved):
 
 
 @contextmanager
-def managed_hub(hub):
-    """Keep the operation's error and recovery data if closing also fails."""
+def managed_hub(hub, result=None):
+    """Keep the operation's error or its completed report when closing fails."""
     try:
         yield hub
     except (Exception, KeyboardInterrupt) as primary:
-        try:
-            hub.close()
-        except (Exception, KeyboardInterrupt) as secondary:  # noqa: BLE001 - retain both errors
-            error = classify_error(primary)
-            error.data = error.data or {}
-            details = error_details(classify_error(secondary))
-            error.data.setdefault("close_errors", []).append(
-                dict(details, site=hub.site)
-            )
-            if error is not primary:
-                raise error from primary
+        _close_hub(hub, primary, result)
         raise
     else:
+        _close_hub(hub, None, result)
+
+
+def _close_hub(hub, primary, result):
+    try:
         hub.close()
+    except (Exception, KeyboardInterrupt) as secondary:
+        if primary is None and result is None:
+            raise
+        error = classify_error(primary if primary is not None else secondary)
+        if primary is None:
+            error.data = result
+        elif error.data is None:
+            error.data = {}
+        details = error_details(classify_error(secondary))
+        error.data.setdefault("close_errors", []).append(dict(details, site=hub.site))
+        if error is secondary:
+            raise
+        if error is not primary:
+            raise error from (primary if primary is not None else secondary)
+
+
+@contextmanager
+def _manifest_directory():
+    temp = tempfile.TemporaryDirectory()
+    primary = None
+    try:
+        with temp as folder:
+            try:
+                yield folder
+            except BaseException as exc:
+                primary = exc
+                raise
+    except (Exception, KeyboardInterrupt) as failure:
+        if failure is primary:
+            raise
+        cleanup_failure(primary, failure)
 
 
 def connect(resolved: ResolvedSite, timeout, *, probe=False):
@@ -227,6 +256,41 @@ def _authenticate_hub(hub, probe):
     hub.user = user.username
 
 
+def _listing_fields(raw):
+    """Match provider keys such as BlobId/blob_id and ETag/etag without data loss."""
+    require(isinstance(raw, dict), "Invalid repository listing")
+    fields = {}
+    for key, value in raw.items():
+        name = key.replace("_", "").replace("-", "").lower()
+        require(
+            name not in fields or fields[name] == value, "Ambiguous repository listing"
+        )
+        fields[name] = value
+    return fields
+
+
+def _listing_item(raw):
+    fields = _listing_fields(raw)
+    size = fields.get("size")
+    if isinstance(size, str) and size.isdecimal():
+        size = int(size)
+    lfs = fields.get("lfs")
+    return SimpleNamespace(
+        path=fields.get("path") or fields.get("name"),
+        type=fields.get("type") or "blob",
+        size=size,
+        sha256=fields.get("sha256"),
+        blob_id=fields.get("blobid"),
+        etag=fields.get("etag"),
+        oid=fields.get("oid"),
+        lfs=_listing_fields(lfs) if isinstance(lfs, dict) else lfs,
+        revision=fields.get("revision"),
+        commit_id=fields.get("commitid"),
+        version_id=fields.get("versionid"),
+        last_modified=fields.get("committeddate") or fields.get("lastmodified"),
+    )
+
+
 class Hub:
     def __init__(self, resolved: ResolvedSite, timeout):
         self.api, self._spawnable = _site_api(resolved)
@@ -235,7 +299,9 @@ class Hub:
         self.user = self.rtt_s = None
         with ExitStack() as cleanup:
             cleanup.enter_context(managed_hub(self))
-            if self._spawnable and hasattr(self.api, "downloader"):
+            self._native_sdk = self._spawnable and hasattr(self.api, "downloader")
+            self._delete_lock = Lock()
+            if self._native_sdk:
                 _strict_sdk_downloads(self.api.downloader)
             self.set_timeout(timeout)
             cleanup.pop_all()
@@ -309,12 +375,15 @@ class Hub:
         )
 
     def files(self, repo):
-        # recursive=True routes datasets to list_dataset_files_paginated.
-        # Keep each SDK item intact, including blob_id and provider-specific IDs.
+        # Keep SDK dataset pagination, but intercept the raw records before
+        # HubApi converts them to FileInfo and discards ETag, Oid and revision.
+        source = self.api.legacy if self._native_sdk else self.api
         found = {}
-        for item in self.api.list_repo_files(
+        for item in source.list_repo_files(
             repo_id=repo, repo_type="dataset", recursive=True
         ):
+            if isinstance(item, dict):
+                item = _listing_item(item)
             if item.type == "tree":
                 continue
             require(
@@ -346,16 +415,59 @@ class Hub:
         return p
 
     def read(self, repo, name):
-        with tempfile.TemporaryDirectory() as folder:
+        with _manifest_directory() as folder:
             path = self.download(repo, name, folder)
             require(path.stat().st_size <= 256 * 1024**2, "Oversized manifest")
             return path.read_bytes()
 
+    @contextmanager
+    def _single_delete(self):
+        """Prevent HTTP retries and method-preserving redirects after a lost ACK."""
+        if not self._native_sdk:
+            yield
+            return
+        from requests.adapters import Retry
+
+        client = self.api.legacy
+        with self._delete_lock, ExitStack() as restore:
+            for session in (client._session, client._read_session):
+                restore.callback(
+                    setattr, session, "max_redirects", session.max_redirects
+                )
+                session.max_redirects = 0
+                for adapter in set(session.adapters.values()):
+                    restore.callback(
+                        setattr, adapter, "max_retries", adapter.max_retries
+                    )
+                    adapter.max_retries = Retry(total=0, read=False)
+            yield
+
     def delete_repo(self, repo):
-        self.api.delete_repo(repo_id=repo, repo_type="dataset")
+        with self._single_delete():
+            self.api.delete_repo(repo_id=repo, repo_type="dataset")
 
     def delete_files(self, repo, paths):
-        require(0 < len(paths) <= 100, "Invalid deletion batch")
-        return self.api.delete_files(
-            repo_id=repo, repo_type="dataset", file_paths=paths
+        if isinstance(paths, str):
+            paths = [paths]
+        require(
+            0 < len(paths) <= 100 and all(isinstance(p, str) and p for p in paths),
+            "Invalid deletion batch",
         )
+        paths = list(dict.fromkeys(paths))
+        if not self._native_sdk:
+            return self.api.delete_files(
+                repo_id=repo, repo_type="dataset", file_paths=paths
+            )
+        # The SDK's delete_files splits batches and calls _commit_with_retry.
+        # Reuse its action builder and issue exactly one checked legacy commit.
+        build = getattr(self.api.uploader, "_build_delete_operations", None)
+        require(callable(build), "Unsupported SDK delete operation builder")
+        with self._single_delete():
+            self.api.legacy.create_commit(
+                repo_id=repo,
+                repo_type="dataset",
+                operations=build(paths),
+                commit_message="Delete files",
+                revision="master",
+            )
+        return {"deleted_files": paths, "failed_files": [], "total_files": len(paths)}

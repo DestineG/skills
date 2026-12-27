@@ -1,51 +1,20 @@
 """Offline deletion checks against a dataset service that can lose acknowledgments."""
 
-import json
 from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
-from conftest import HTTP, REPO, TOKENS, assert_no_tokens
+from conftest import AI, FIRST, HTTP, REPO, SECOND, TOKENS, failure
 
 from ms_relay.config import ResolvedSite
 from ms_relay.errors import RelayError
 from ms_relay.hub import Hub
 from ms_relay.manifest import digest, location
-from ms_relay.mirror import _rollback
-from ms_relay.standalone_entry import main
-
-FIRST = "data/parts/000000.part"
-SECOND = "data/parts/000001.part"
-TARGET = ("ai", "bob/ms-relay-demo")
-
-
-def failure(capsys, *args, rc):
-    code = main([*map(str, args), "--json"])
-    out, err = capsys.readouterr()
-    assert_no_tokens(out + err)
-    report = json.loads(out)
-    assert code == rc and not report["ok"], (code, report)
-    return report
+from ms_relay.mirror import _ReplicaInventory, _rollback
 
 
 @pytest.fixture
-def source_receipt(cli, dual_store, src, tmp_path):
-    receipt = tmp_path / "receipt.json"
-    cli(
-        "push",
-        src,
-        "--endpoint",
-        "cn",
-        "--transfer-id",
-        "demo",
-        "--receipt-out",
-        receipt,
-    )
-    return receipt
-
-
-@pytest.fixture
-def interrupted_copy(dual_store, source_receipt):
+def interrupted_copy(dual_store, original):
     """Commit one volume, then fail the next upload before it reaches storage."""
     api = dual_store.apis["ai"]
     upload = api.upload_file.side_effect
@@ -56,21 +25,12 @@ def interrupted_copy(dual_store, source_receipt):
         return upload(**kw)
 
     api.upload_file.side_effect = reject_second
-    return ["replicate", "--from-receipt", source_receipt, "--to", "ai", "--retries", 0]
+    return ["replicate", "--from-receipt", original, "--to", "ai", "--retries", 0]
 
 
 def test_mirror_cleanup_pins_file_identity_between_preflight_and_execution(
-    cli, dual_store, source_receipt, capsys
+    dual_store, mirror, capsys
 ):
-    cli(
-        "replicate",
-        "--from-receipt",
-        source_receipt,
-        "--to",
-        "ai",
-        "--receipt-out",
-        source_receipt,
-    )
     peer = dual_store.apis["ai"]
     peer.list_repo_files.reset_mock()
     identities = []
@@ -90,7 +50,7 @@ def test_mirror_cleanup_pins_file_identity_between_preflight_and_execution(
         capsys,
         "clean",
         "--from-receipt",
-        source_receipt,
+        mirror,
         "--yes",
         "--site",
         "all",
@@ -185,7 +145,7 @@ def test_replication_keeps_upload_delete_and_confirmation_errors(
 def test_interrupt_after_repo_delete_leaves_uncertain_outcome(
     dual_store, interrupted_copy, capsys, rollback
 ):
-    site, repo = TARGET if rollback else ("cn", REPO)
+    site, repo = AI if rollback else ("cn", REPO)
     api = dual_store.apis[site]
 
     def drop_then_interrupt(**kw):
@@ -255,7 +215,34 @@ def test_rollback_rejects_blob_change_since_confirmed_upload(
     api.list_repo_files.side_effect = change_identity
     result = failure(capsys, *interrupted_copy, rc=3)["data"]["rollback"]
     assert result["error"]["class"] == "GUARDRAIL"
-    assert dual_store.repos[TARGET][FIRST] == b"alpha"
+    assert dual_store.repos[AI][FIRST] == b"alpha"
+    api.delete_repo.assert_not_called()
+    api.delete_files.assert_not_called()
+
+
+def test_rollback_blocks_changed_hashless_boilerplate(
+    dual_store, interrupted_copy, capsys
+):
+    remote = dual_store.repos[AI] = {"README.md": b"first"}
+    api = dual_store.apis["ai"]
+    listing = api.list_repo_files.side_effect
+
+    def swap(**kw):
+        if (
+            api.upload_file.called
+            and api.upload_file.call_args.kwargs["path_in_repo"] == SECOND
+        ):
+            remote["README.md"] = b"other"
+        items = listing(**kw)
+        for item in items:
+            if item.path == "README.md":
+                item.sha256 = None
+        return items
+
+    api.list_repo_files.side_effect = swap
+    result = failure(capsys, *interrupted_copy, rc=3)["data"]["rollback"]
+    assert result["error"]["class"] == "GUARDRAIL"
+    assert remote["README.md"] == b"other" and FIRST in remote
     api.delete_repo.assert_not_called()
     api.delete_files.assert_not_called()
 
@@ -281,12 +268,14 @@ def large_copy(dual_store, tmp_path):
     }
     result = {"repo_deleted": False, "files_deleted": False}
     options = SimpleNamespace(retries=0, workers=1, cmd="replicate")
-    journal = {digest(remote[control])}
+    inventory = _ReplicaInventory(m["remote_prefix"])
+    inventory.manifests.add(digest(remote[control]))
+    inventory.written = written
 
     def run():
         site = ResolvedSite("ai", TOKENS["ai"], "direct")
         with closing(Hub(site, 1)) as dst:
-            _rollback(options, dst, m, tmp_path, written, journal, result)
+            _rollback(options, dst, m, tmp_path, inventory, result)
 
     return run, result, remote, names, control
 

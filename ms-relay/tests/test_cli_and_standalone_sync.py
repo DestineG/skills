@@ -21,6 +21,26 @@ SCRIPT = ROOT / "standalone/ms_relay_standalone.py"
 REPLICATE = ["replicate", "--from-receipt", "locator", "--to", "ai"]
 
 
+def test_mirror_docs_match_recovery_protocol():
+    skill = (ROOT / "SKILL.md").read_text(encoding="utf8")
+    assert len(skill.splitlines()) <= 90
+    for text in (skill, (ROOT / "README.md").read_text(encoding="utf8")):
+        for key in (
+            "--from-receipt",
+            "--receipt-out",
+            "--site",
+            "unverified_parts",
+            "deletion_unconfirmed",
+            "unconfirmed_paths",
+            "partial_site_cleanup",
+            "skipped_sites",
+            "close_errors",
+            "cleanup_error",
+            "data.receipt",
+        ):
+            assert key in text
+
+
 def offline_env(*paths):
     keys = (
         "PATH",

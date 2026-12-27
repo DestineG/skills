@@ -2,10 +2,10 @@
 
 import contextlib
 import hashlib
-from copy import copy
+from copy import copy, deepcopy
 
 from .config import MIB, SITES
-from .errors import RelayError, classify_error, error_details, require
+from .errors import RelayError, classify_error, error_details, repo_missing, require
 from .guardrails import disk_check, freeze
 from .hub import connect, managed_hub, retry
 from .manifest import (
@@ -19,14 +19,15 @@ from .manifest import (
     validate,
     validate_mirror,
 )
-from .packer import codec, push_lock
+from .packer import codec, push_lock, tar_pass
 from .routing import _probe_diagnostics, probe_ranked
 from .transfer import (
     PullAttempt,
     _attempt_folder,
+    _check_manifest_listing,
     _DeletionPlan,
-    _file_snapshot,
     _files,
+    _needs_readback,
     _read,
     _verify_remote_part,
     boilerplate,
@@ -41,6 +42,7 @@ from .transfer import (
     receipt_destination,
     record_boilerplate,
     stage_part,
+    staging_base,
     summary,
     tree_snapshot,
     upload_stage,
@@ -51,6 +53,7 @@ from .transfer import (
 def _replica_plan(src, loc, visibility):
     # Keep the original byte layout, including POSIX modes, even on Windows.
     m = Manifest(src, **loc)
+    m["files"] = deepcopy(src["files"])
     m.pop("initial_boilerplate", None)
     stamp = now()
     m.update(
@@ -66,6 +69,7 @@ def _replica_plan(src, loc, visibility):
         m["parts"].append(
             dict(
                 p,
+                members=p["members"].copy(),
                 remote_path=loc["remote_prefix"] + name,
                 state="pending",
                 uploaded_at=None,
@@ -77,20 +81,34 @@ def _replica_plan(src, loc, visibility):
 
 def _empty_target(a, dst, loc, visibility):
     repo, prefix = loc["repo_id"], loc["remote_prefix"]
-    try:
-        if a.dry_run:
+    if a.dry_run:
+        try:
             retry(lambda: dst.verify_repo(repo, visibility), a.retries)
-        tree = _files(dst, repo, a.retries)
-    except Exception as exc:
-        if a.dry_run and classify_error(exc).exit_code == 5:
-            return {}  # A new target repository need not exist yet.
-        raise
+        except Exception as exc:
+            if repo_missing(exc):
+                return {}  # A new target repository need not exist yet.
+            raise
+    tree = _files(dst, repo, a.retries)
     require(
         prefix + "manifest.json" not in tree
         and not any(n.startswith(prefix + "data/") for n in tree),
         "Target transfer already exists",
     )
     return tree
+
+
+def _replica_stage(options, target, dest, username=None):
+    if not (options.repo or options.namespace or target.default_repo or username):
+        staging_base(options)
+        return
+    loc = push_location(options, target.site, target.default_repo, username)
+    stage = upload_stage(options, loc)
+    require(not stage.exists() or stage.is_dir(), "Invalid staging directory")
+    require(
+        not dest or not (dest.is_relative_to(stage) or stage.is_relative_to(dest)),
+        "Receipt overlaps staging",
+    )
+    return loc, stage
 
 
 def replicate(a, config, redactor, route):
@@ -105,38 +123,46 @@ def replicate(a, config, redactor, route):
     redactor.check([a.transfer_id, a.repo, a.namespace, target.default_repo])
     options = copy(a)
     options.transfer_id = a.transfer_id or loc["transfer_id"]
+    _replica_stage(options, target, dest)
+    recovery = {}
     with (
-        managed_hub(connect(source, a.timeout)) as src,
-        managed_hub(connect(target, a.timeout)) as dst,
+        managed_hub(connect(source, a.timeout), recovery) as src,
+        managed_hub(connect(target, a.timeout), recovery) as dst,
     ):
-        m, _ = fetch(src, loc, r, retries=a.retries, mirror=route.mirror, complete=True)
+        out, stage = _replica_stage(options, target, dest, dst.user)
+        tree = _files(src, loc["repo_id"], a.retries)
+        m, _ = fetch(
+            src,
+            loc,
+            r,
+            retries=a.retries,
+            mirror=route.mirror,
+            complete=True,
+            tree=tree,
+        )
         redactor.check(m)
         require(
             config.token_hashes.isdisjoint(f["sha256"] for f in m["files"]),
             "Credential copy in source",
         )
         retry(lambda: src.verify_repo(loc["repo_id"], m["visibility"]), a.retries)
-        csha = content_digest(m)
-        out = push_location(options, dst.site, target.default_repo, dst.user)
         replica = _replica_plan(m, out, a.visibility or m["visibility"])
         replica.encode(redactor)
         if a.dry_run:
             _empty_target(a, dst, out, replica["visibility"])
-            return dict(
+            recovery.update(
                 summary(replica, {}),
                 dry_run=True,
                 target=out,
-                content_sha256=csha,
+                content_sha256=content_digest(m),
                 visibility=replica["visibility"],
             )
-        stage = upload_stage(a, out)
-        require(not dest or not dest.is_relative_to(stage), "Receipt overlaps staging")
+            return recovery
         with push_lock(stage, operation="replicate"):
             disk_check(stage, max(p["size_bytes"] for p in m["parts"]))
             secrets = {value.encode().lower() for value in redactor.secrets}
             secrets.update(data.lower() for data in config.credential_bytes)
-            _check_split_sources(a, src, m, stage, secrets)
-            entry = _replicate_locked(
+            entry, csha = _replicate_locked(
                 a, redactor, src, dst, m, out, replica, stage, secrets
             )
             result = validate_mirror(
@@ -149,6 +175,7 @@ def replicate(a, config, redactor, route):
                 )
             )
             redactor.check(result)
+            recovery.update(target=out, receipt=result)
             if dest:
                 _publish_mirror(dest, result, out)
             return result
@@ -188,6 +215,7 @@ def _scan_stream(stream, secrets, limit, suffix=b"", hasher=None):
 def _check_split_sources(a, src, m, stage, secrets):
     # Scan a split file before releasing any slice, even a token prefix. The
     # upload pass re-verifies the same slice hashes using just one volume of disk.
+    verified = {}
     for record in m["files"]:
         if not record["split"]:
             continue
@@ -201,114 +229,148 @@ def _check_split_sources(a, src, m, stage, secrets):
                     suffix = _scan_stream(
                         stream, secrets, part["size_bytes"], suffix, hasher
                     )
-        require(hasher.hexdigest() == record["sha256"], "Split file hash mismatch", 7)
+        sha = hasher.hexdigest()
+        require(sha == record["sha256"], "Split file hash mismatch", 7)
+        verified[record["relpath"]] = dict(record, sha256=sha)
+    return verified
 
 
-def _check_volume(path, p, m, secrets):
+def _check_volume(path, p, m, secrets, records, verified):
     if p["kind"] == "raw_slice":
         return  # Already scanned as a logical file across all its slices.
     size = p["size_bytes"]
     sha, _ = freeze(path, max(1, size), size, secrets)
     require(sha == p["sha256"], "Replica payload changed", 7)
-    if p["members"] and m["compress"] != "none":
-        # Bound decoded output by the same tar overhead budget as the packer.
-        limit = m["part_size_bytes"] + 4096 * len(p["members"]) + 10240
+    if not p["members"]:
+        name = p["file_relpath"]
+        require(sha == records[name]["sha256"], "Raw file hash mismatch", 7)
+        verified[name] = dict(records[name], sha256=sha, size_bytes=size)
+        return
+    if m["compress"] != "none":
+        # PAX headers can contain multi-byte paths. Bound decoded bytes before
+        # interpreting the tar stream, including record padding and trailer.
+        limit = m["part_size_bytes"] + 8192 * len(p["members"]) + 20480
         with path.open("rb") as raw, codec(raw, m["compress"], False) as stream:
             _scan_stream(stream, secrets, limit)
+    tar_pass(path, p, m["compress"], records)
+    for name in p["members"]:
+        verified[name] = records[name].copy()
 
 
-def _copy_part(a, src, dst, original, p, m, stage, written, secrets):
+class _ReplicaInventory:
+    """Only our own acknowledged writes may advance an observed identity."""
+
+    def __init__(self, prefix):
+        self.prefix = prefix
+        self.known = {}
+        self.changed = False
+        self.written = {}
+        self.manifests = set()
+
+    def observe(self, tree, write=None):
+        current = tree_snapshot(tree, self.prefix)
+        expected = self.known.copy()
+        if write is not None and write in current:
+            expected[write] = current[write]
+        self.changed |= current != expected or (
+            write is not None and write not in current
+        )
+        require(not self.changed, "Target inventory changed", 7)
+        self.known = current
+
+    def check_rollback(self, snapshot):
+        # A lost acknowledgement can leave an additional attempted write.
+        # A previously observed replacement remains disqualifying even if it
+        # disappears from subsequent listings.
+        require(
+            not self.changed
+            and all(snapshot.get(n) == v for n, v in self.known.items()),
+            "Target identity changed before rollback",
+        )
+
+
+def _copy_part(a, src, dst, original, p, m, stage, inventory, check):
     repo, name = m["repo_id"], p["remote_path"]
     source = original["parts"][p["index"]]
     with _attempt_folder(stage) as folder:
         path = folder / "part"
         stage_part(a, src, original["repo_id"], source, folder, path)
-        _check_volume(path, source, original, secrets)
+        check(path, source)
         p.update(sha256=source["sha256"])
         # Remember an attempted write even if the SDK loses its acknowledgement.
-        written[name] = dict(p, state="uploaded")
+        inventory.written[name] = dict(p, state="uploaded")
         retry(lambda: dst.upload(repo, name, path, m["visibility"]), a.retries, True)
-        tree = _files(dst, repo, a.retries, uploaded=p)
-        written[name]["snapshot"] = _file_snapshot(tree[name])
+        tree = _files(dst, repo, a.retries)
+        inventory.observe(tree, name)
+        require(present(p, tree), "Uploaded part not confirmed", 7)
         p.update(state="uploaded", uploaded_at=now())
 
 
-def _verify_replica(a, dst, m, written, stage, checkpoint_sha):
+def _verify_replica(a, dst, m, inventory, stage, checkpoint_sha, *, published=False):
     repo, prefix = m["repo_id"], m["remote_prefix"]
     control = prefix + "manifest.json"
     tree = _files(dst, repo, a.retries)
-    before = tree_snapshot(tree, prefix)
-    require(
-        {n for n in before if n.startswith(prefix + "data/")} == written.keys(),
-        "Unexpected target payload inventory",
-        7,
-    )
-    for name, part in written.items():
-        require(before.get(name) == part["snapshot"], "Target part changed", 7)
-        _verify_remote_part(a, dst, repo, part, tree, code=7, folder=stage)
-    require(
-        control in before
-        and digest(_read(dst, repo, control, a.retries)) == checkpoint_sha
-        and before == tree_snapshot(_files(dst, repo, a.retries), prefix),
-        "Target changed during part verification",
-        7,
-    )
-    del before[control]
-    return before
+    inventory.observe(tree)
 
+    def verify_control():
+        raw = _read(dst, repo, control, a.retries)
+        require(digest(raw) == checkpoint_sha, "Target manifest changed", 7)
+        _check_manifest_listing(control, raw, checkpoint_sha, tree, 7)
 
-def _confirm_publication(a, dst, loc, entry, inventory):
-    repo, prefix = loc["repo_id"], loc["remote_prefix"]
-    control = entry["manifest_path"]
-    tree = _files(dst, repo, a.retries)
-    require(control in tree, "Target manifest missing", 7)
-    inventory[control] = _file_snapshot(tree[control])
-    require(inventory == tree_snapshot(tree, prefix), "Target inventory changed", 7)
-    raw = _read(dst, repo, control, a.retries)
-    expected = {
-        "remote_path": control,
-        "sha256": entry["manifest_sha256"],
-        "size_bytes": len(raw),
-    }
-    require(
-        digest(raw) == expected["sha256"] and present(expected, tree),
-        "Published manifest mismatch",
-        7,
-    )
-    require(
-        inventory == tree_snapshot(_files(dst, repo, a.retries), prefix),
-        "Target changed during final manifest verification",
-        7,
-    )
+    try:
+        verify_control()
+        for name, part in inventory.written.items():
+            if not published or _needs_readback(tree[name]):
+                _verify_remote_part(a, dst, repo, part, tree, code=7, folder=stage)
+        if _needs_readback(tree[control]):
+            verify_control()
+    except Exception as exc:
+        if classify_error(exc).exit_code == 7:
+            inventory.changed = True
+        raise
+    inventory.observe(_files(dst, repo, a.retries))
 
 
 def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
     repo = loc["repo_id"]
-    written, journal = {}, set()
+    verified = _check_split_sources(a, src, original, stage, secrets)
+    records = {f["relpath"]: f for f in m["files"]}
+    inventory = _ReplicaInventory(m["remote_prefix"])
     created = False
+
+    def check(path, source):
+        _check_volume(path, source, original, secrets, records, verified)
+
+    def publish():
+        return checkpoint(a, dst, redactor, loc, m, inventory=inventory)
+
     try:
         created = dst.prepare(repo, m["visibility"])
         tree = _empty_target(a, dst, loc, m["visibility"])
+        inventory.known = tree_snapshot(tree, m["remote_prefix"])
         record_boilerplate(a, dst, loc, m, tree, created)
-        sha = checkpoint(a, dst, redactor, loc, m, journal=journal)
+        sha = publish()
         for p in m["parts"]:
-            _copy_part(a, src, dst, original, p, m, stage, written, secrets)
+            _copy_part(a, src, dst, original, p, m, stage, inventory, check)
             if p is not m["parts"][-1]:
-                sha = checkpoint(a, dst, redactor, loc, m, journal=journal)
-        inventory = _verify_replica(a, dst, m, written, stage, sha)
+                sha = publish()
+        _verify_replica(a, dst, m, inventory, stage, sha)
+        require(verified.keys() == records.keys(), "Unverified logical files", 7)
+        csha = content_digest(dict(content_identity(m), files=list(verified.values())))
         require(
-            content_digest(m) == content_digest(original), "Replica content mismatch", 7
+            csha == content_digest(original) == content_digest(m),
+            "Replica content mismatch",
+            7,
         )
-        sha = checkpoint(a, dst, redactor, loc, m, journal=journal)
-        entry = receipt(m, sha)
-        _confirm_publication(a, dst, loc, entry, inventory)
-        return entry
+        sha = publish()
+        _verify_replica(a, dst, m, inventory, stage, sha, published=True)
+        return receipt(m, sha), csha
     except (Exception, KeyboardInterrupt) as exc:
         error = classify_error(exc)
         rollback = {"repo_deleted": False, "files_deleted": False}
-        if created or journal:
+        if created or inventory.manifests:
             try:
-                _rollback(a, dst, m, stage, written, journal, rollback)
+                _rollback(a, dst, m, stage, inventory, rollback)
             except (Exception, KeyboardInterrupt) as cleanup:  # noqa: BLE001 - keep the primary error
                 rollback["error"] = error_details(classify_error(cleanup))
         error.data = dict(error.data or {}, target=loc, rollback=rollback)
@@ -317,7 +379,7 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
         raise error from exc
 
 
-def _rollback(a, dst, m, stage, written, journal, result):
+def _rollback(a, dst, m, stage, inventory, result):
     """Only reclaim our own writes. An ambiguous remote identity stops rollback."""
     repo = m["repo_id"]
     result.update(deleted_paths=[], deleted_count=0, partial_deletion=False)
@@ -325,38 +387,36 @@ def _rollback(a, dst, m, stage, written, journal, result):
     dst.verify_repo(repo, m["visibility"])
     tree = _files(dst, repo, a.retries)
     snapshot = tree_snapshot(tree, m["remote_prefix"])
-    plan = _DeletionPlan(a, dst, m, written, snapshot, journal, result, stage)
-    for name, part in written.items():
-        if "snapshot" in part:
-            require(
-                part["snapshot"] == snapshot.get(name),
-                "Target part changed after upload",
-            )
+    inventory.check_rollback(snapshot)
+    plan = _DeletionPlan(
+        a, dst, m, inventory.written, snapshot, inventory.manifests, result, stage
+    )
     drop = False
     baseline = m.get("initial_boilerplate")
     if baseline is not None and m["repo_mode"] == "ephemeral":
-        extra = {n: tree[n] for n in tree.keys() - set(plan.paths)}
-        drop = boilerplate(dst, repo, extra, a.retries) == baseline
+        initial = {b["path"]: tree[b["path"]] for b in baseline}
+        plan.baseline = boilerplate(dst, repo, initial, a.retries)
+        require(
+            plan.baseline == baseline, "Initial boilerplate changed before rollback"
+        )
+        drop = tree.keys() == set(plan.paths) | initial.keys()
     plan.verify(tree)
     if drop:
-        try:
-            plan.delete_repo_once()
+        if plan.delete_repo_once():
             return
-        except Exception as exc:
-            result["repo_error"] = error_details(classify_error(exc))
-            if result.get("deletion_unconfirmed"):
-                raise
-            plan.verify(_files(dst, repo, a.retries))
+        plan.verify(_files(dst, repo, a.retries))
     plan.delete_batches()
 
 
-def _pull_candidates(a, config, sites, stack):
+def _pull_candidates(a, config, sites, stack, result):
     if len(sites) > 1:
         ranked, diagnostics = probe_ranked(config, sites, a.timeout)
         for h in ranked:
-            stack.enter_context(managed_hub(h))
+            stack.enter_context(managed_hub(h, result))
         return ranked, diagnostics
-    h = stack.enter_context(managed_hub(connect(config.resolve(sites[0]), a.timeout)))
+    h = stack.enter_context(
+        managed_hub(connect(config.resolve(sites[0]), a.timeout), result)
+    )
     return [h], {
         "selection_reason": "explicit" if a.endpoint in SITES else "single_site",
         "sites": _probe_diagnostics(config, sites, {h.site: h}, {}),
@@ -366,13 +426,14 @@ def _pull_candidates(a, config, sites, stack):
 def pull_mirror(a, config, redactor, route):
     local = preflight(a, config, redactor)
     r2 = route.mirror
+    result = {}
     with contextlib.ExitStack() as stack:
-        ranked, info = _pull_candidates(a, config, route.download_sites, stack)
+        ranked, info = _pull_candidates(a, config, route.download_sites, stack, result)
         for index, h in enumerate(ranked):
             attempt = PullAttempt(r2)
             loc, r = route.entries[h.site]
             try:
-                result = pull(a, h, loc, r, *local, attempt=attempt)
+                result.update(pull(a, h, loc, r, *local, attempt=attempt))
                 break
             except (Exception, KeyboardInterrupt) as exc:
                 error = classify_error(exc)
@@ -380,7 +441,8 @@ def pull_mirror(a, config, redactor, route):
                 info["sites"][h.site].update(ok=False, error=details)
                 if (
                     attempt.restoring
-                    or (error.data and "cleanup_error" in error.data)
+                    or error.unresolved_cleanup
+                    or _interrupted(exc)
                     or error.exit_code not in (4, 5, 6)
                     or index + 1 == len(ranked)
                 ):
@@ -391,31 +453,43 @@ def pull_mirror(a, config, redactor, route):
                     "to": ranked[index + 1].site,
                     "error": details,
                 }
-    result.update(info, schema_version=2, content_sha256=r2["content_sha256"])
+        result.update(info, schema_version=2, content_sha256=r2["content_sha256"])
     if a.clean:
         clean_after_pull(result, clean_mirror, a, config, redactor, route)
     return result
 
 
-def _visit_mirrors(a, config, selected, operation, hubs, stack, *, stop_on_error=False):
+def _interrupted(exc):
+    pending, seen = [exc], set()
+    while pending:
+        current = pending.pop()
+        if isinstance(current, KeyboardInterrupt):
+            return True
+        if current is not None and id(current) not in seen:
+            seen.add(id(current))
+            pending.extend((current.__cause__, current.__context__))
+    return False
+
+
+def _visit_mirrors(
+    a, config, selected, operation, hubs, stack, report, *, stop_on_error=False
+):
     results, code = {}, 0
     for site, (loc, r) in selected.items():
         try:
             if site not in hubs:
                 h = connect(config.resolve(site), a.timeout)
-                hubs[site] = stack.enter_context(managed_hub(h))
+                hubs[site] = stack.enter_context(managed_hub(h, report))
             results[site] = operation(hubs[site], loc, r)
         except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - report each site independently
             error = classify_error(exc)
-            code = max(code, error.exit_code)
             results[site] = dict(
                 error.data or {}, site=site, error=error_details(error)
             )
-            if isinstance(exc, KeyboardInterrupt) or isinstance(
-                exc.__cause__, KeyboardInterrupt
-            ):
+            if _interrupted(exc):
                 code = 1
                 break
+            code = max(code, error.exit_code)
             if stop_on_error:
                 break
     return results, code
@@ -426,17 +500,18 @@ def status_mirror(a, config, redactor, route):
     selected = {s: route.entries[s] for s in route.status_sites}
 
     def inspect(h, loc, r):
-        m, _ = fetch(h, loc, r, retries=a.retries, mirror=r2)
-        result = summary(m, _files(h, loc["repo_id"], a.retries))
+        tree = _files(h, loc["repo_id"], a.retries)
+        m, _ = fetch(h, loc, r, retries=a.retries, mirror=r2, tree=tree)
+        result = summary(m, tree)
         return dict(
             result, complete=not (result["missing_parts"] or result["unverified_parts"])
         )
 
+    result = content_identity(r2)
     with contextlib.ExitStack() as stack:
-        sites, code = _visit_mirrors(a, config, selected, inspect, {}, stack)
+        sites, code = _visit_mirrors(a, config, selected, inspect, {}, stack, result)
         complete = [s.get("complete", False) for s in sites.values()]
-        result = dict(
-            content_identity(r2),
+        result.update(
             schema_version=2,
             content_sha256=r2["content_sha256"],
             sites=sites,
@@ -454,7 +529,7 @@ def clean_mirror(a, config, redactor, route):
     selected = {s: route.entries[s] for s in route.cleanup_sites}
     options = copy(a)
     dry_run = getattr(a, "dry_run", False) or not a.yes
-    hubs, snapshots = {}, {}
+    hubs, snapshots, result = {}, {}, {}
 
     def cleanup(h, loc, r):
         return clean(options, h, loc, r, mirror=route.mirror, snapshots=snapshots)
@@ -462,30 +537,35 @@ def clean_mirror(a, config, redactor, route):
     with contextlib.ExitStack() as stack:
         # Reuse the full v1 preflight both across sites and again at deletion.
         options.dry_run = True
-        sites, code = _visit_mirrors(a, config, selected, cleanup, hubs, stack)
+        sites, code = _visit_mirrors(a, config, selected, cleanup, hubs, stack, result)
         if not code and not dry_run:
             options.dry_run = False
             sites, code = _visit_mirrors(
-                a, config, selected, cleanup, hubs, stack, stop_on_error=True
+                a, config, selected, cleanup, hubs, stack, result, stop_on_error=True
             )
         skipped = [s for s in selected if s not in sites]
         for site in skipped:
             sites[site] = {"site": site, "skipped": True, "deleted_count": 0}
         count = sum(s.get("deleted_count", 0) for s in sites.values())
         uncertain = any(s.get("deletion_unconfirmed") for s in sites.values())
-        partial = bool(code and not options.dry_run and (count or skipped or uncertain))
-        result = {
-            "schema_version": 2,
-            "content_sha256": route.mirror["content_sha256"],
-            "selected_sites": list(selected),
-            "skipped_sites": skipped,
-            "sites": sites,
-            "dry_run": dry_run,
-            "deleted_count": count,
-            "deletion_unconfirmed": uncertain,
-            "partial_deletion": partial,
-            "partial_site_cleanup": partial and len(selected) > 1,
-        }
+        mutated = (
+            count or uncertain or any(s.get("repo_deleted") for s in sites.values())
+        )
+        partial = bool(code and not options.dry_run and mutated)
+        result.update(
+            {
+                "schema_version": 2,
+                "content_sha256": route.mirror["content_sha256"],
+                "selected_sites": list(selected),
+                "skipped_sites": skipped,
+                "sites": sites,
+                "dry_run": dry_run,
+                "deleted_count": count,
+                "deletion_unconfirmed": uncertain,
+                "partial_deletion": partial,
+                "partial_site_cleanup": partial and len(selected) > 1,
+            }
+        )
         if code:
             raise RelayError(code, "Mirror cleanup failed", data=result)
         return result

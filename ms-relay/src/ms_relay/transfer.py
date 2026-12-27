@@ -16,7 +16,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import SITES, ResolvedSite
-from .errors import RelayError, classify_error, error_details, forbidden, require
+from .errors import (
+    ExitCode,
+    RelayError,
+    classify_error,
+    cleanup_failure,
+    error_details,
+    forbidden,
+    record_cleanup,
+    repo_missing,
+    require,
+)
 from .guardrails import (
     STAGE,
     atomic_output,
@@ -86,11 +96,14 @@ def _files(h, repo, retries, *, uploaded=None):
     return retry(listing, retries, corrupt=uploaded is not None)
 
 
-def fetch(h, loc, r=None, *, retries=3, mirror=None, complete=False):
-    raw = _read(h, loc["repo_id"], loc["remote_prefix"] + "manifest.json", retries)
+def fetch(h, loc, r=None, *, retries=3, mirror=None, complete=False, tree=None, code=7):
+    control = loc["remote_prefix"] + "manifest.json"
+    raw = _read(h, loc["repo_id"], control, retries)
     sha = digest(raw)
     if r is not None:
         require(sha == r["manifest_sha256"], "Receipt hash mismatch")
+    if tree is not None:
+        _check_manifest_listing(control, raw, sha, tree, code)
     m = validate(Manifest(parse_json(raw)), loc)
     if complete or mirror:
         require(m["state"] == "complete", "Incomplete transfer", 7)
@@ -117,6 +130,11 @@ def present(p, tree):
         and item.size == p["size_bytes"] >= 0
         and (not sha or isinstance(sha, str) and sha.lower() == p["sha256"])
     )
+
+
+def _check_manifest_listing(control, raw, sha, tree, code):
+    expected = {"remote_path": control, "size_bytes": len(raw), "sha256": sha}
+    require(present(expected, tree), "Manifest listing contradicts readback", code)
 
 
 def _verify_remote_part(a, h, repo, p, tree, *, code, folder=None):
@@ -304,8 +322,20 @@ def push_location(a, site, default_repo, username):
     return location(site, repo, a.transfer_id, bool(shared))
 
 
+def staging_base(a):
+    try:
+        base = checked(a.tmp_dir or tempfile.gettempdir())
+        parent = base
+        while not parent.exists() and parent != parent.parent:
+            parent = parent.parent
+        require(parent.is_dir(), "Invalid staging directory")
+        return base
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise RelayError(8, "Invalid staging directory") from exc
+
+
 def upload_stage(a, loc):
-    base = checked(a.tmp_dir or tempfile.gettempdir())
+    base = staging_base(a)
     identity = "\0".join(
         loc[key] for key in ("site", "repo_id", "remote_prefix", "transfer_id")
     )
@@ -314,7 +344,7 @@ def upload_stage(a, loc):
     )
 
 
-def checkpoint(a, h, redactor, loc, m, *, journal=None):
+def checkpoint(a, h, redactor, loc, m, *, inventory=None):
     repo = loc["repo_id"]
     control = loc["remote_prefix"] + "manifest.json"
     done = all(p["state"] == "uploaded" for p in m["parts"])
@@ -327,10 +357,16 @@ def checkpoint(a, h, redactor, loc, m, *, journal=None):
     )
     raw = validate(m, loc).encode(redactor)
     sha = digest(raw)
-    if journal is not None:
-        journal.add(sha)
+    if inventory is not None:
+        inventory.manifests.add(sha)
     retry(lambda: h.upload(repo, control, raw, m["visibility"]), a.retries)
+    tree = _files(h, repo, a.retries)
+    if inventory is not None:
+        inventory.observe(tree, control)
+    _check_manifest_listing(control, raw, sha, tree, 7)
     require(_read(h, repo, control, a.retries) == raw, "Checkpoint not confirmed", 7)
+    if inventory is not None:
+        inventory.manifests = {sha}
     return sha
 
 
@@ -439,11 +475,9 @@ def _upload_volumes(a, h, redactor, loc, m, sha, folder, sources):
                 _verify_remote_part(
                     a, h, repo, m["parts"][i], live, code=7, folder=folder
                 )
-            require(
-                digest(_read(h, repo, control, a.retries)) == sha,
-                "Checkpoint changed",
-                7,
-            )
+            raw = _read(h, repo, control, a.retries)
+            require(digest(raw) == sha, "Checkpoint changed", 7)
+            _check_manifest_listing(control, raw, sha, live, 7)
             for f in group:
                 name = f["relpath"]
                 sources[name].unlink()
@@ -502,7 +536,9 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
 
     if control in tree:
         require(a.resume, "Transfer already exists")
-        m, sha = fetch(h, loc, a.locator[1] if a.locator else None, retries=a.retries)
+        m, sha = fetch(
+            h, loc, a.locator[1] if a.locator else None, retries=a.retries, tree=tree
+        )
         redactor.check(m)
         _check_resume(a, m, root, sources, tree)
         if a.dry_run:
@@ -558,20 +594,17 @@ def clean(a, h, loc, r=None, expected=None, *, mirror=None, snapshots=None):
         raise RelayError(error.exit_code, message, data=data) from exc
 
 
-def _clean_inventory(a, h, loc, r, expected, mirror, snapshots):
+def _clean_inventory(a, h, loc, r, expected, mirror):
     repo = loc["repo_id"]
     prefix = loc["remote_prefix"]
     control = prefix + "manifest.json"
     initial = _files(h, repo, a.retries)
     snapshot = tree_snapshot(initial, prefix)
-    if snapshots is not None:
-        # Keep the first phase's identities private and independent of the
-        # mutable plan used to record progress during the second phase.
-        original = snapshots.setdefault(loc["site"], snapshot.copy())
-        require(snapshot == original, "Deletion scope changed after preflight")
     m = sha = None
     if control in initial:
-        m, sha = fetch(h, loc, r, retries=a.retries, mirror=mirror)
+        m, sha = fetch(
+            h, loc, r, retries=a.retries, mirror=mirror, tree=initial, code=8
+        )
         require(not expected or sha == expected, "Manifest changed after pull")
         parts = {p["remote_path"]: p for p in m["parts"] if p["state"] == "uploaded"}
         retry(lambda: h.verify_repo(repo, m["visibility"]), a.retries)
@@ -606,41 +639,55 @@ def _clean_inventory(a, h, loc, r, expected, mirror, snapshots):
     return m, sha, parts, snapshot
 
 
-def _repo_skip_reason(a, h, loc, m, tree, remaining):
+def _repo_eligibility(a, h, loc, m, tree, remaining):
     repo = loc["repo_id"]
     control = loc["remote_prefix"] + "manifest.json"
     if a.files_only:
-        return "FILES_ONLY"
+        return "FILES_ONLY", None
     if m is None or getattr(a, "force_no_manifest", False):
-        return "NO_VERIFIED_MANIFEST"
+        return "NO_VERIFIED_MANIFEST", None
     if (
         loc["repo_mode"] != "ephemeral"
         or repo.split("/")[1] != "ms-relay-" + loc["transfer_id"]
     ):
-        return "SHARED_REPOSITORY"
+        return "SHARED_REPOSITORY", None
     baseline = m.get("initial_boilerplate")
     if not isinstance(baseline, list):
-        return "NO_INITIAL_BOILERPLATE"
+        return "NO_INITIAL_BOILERPLATE", None
     extra = {n: tree[n] for n in tree.keys() - remaining - {control}}
     if not extra.keys() <= BOILERPLATE:
-        return "FOREIGN_FILES"
-    if baseline != boilerplate(h, repo, extra, a.retries) or any(
-        type(b["size_bytes"]) is not int for b in baseline
-    ):
-        return "BOILERPLATE_CHANGED"
-    return None
+        return "FOREIGN_FILES", None
+    verified = boilerplate(h, repo, extra, a.retries)
+    if baseline != verified or any(type(b["size_bytes"]) is not int for b in baseline):
+        return "BOILERPLATE_CHANGED", verified
+    return None, verified
 
 
-def _file_snapshot(item):
+def _object_ids(item):
     lfs = getattr(item, "lfs", None)
     return (
-        item.size,
         getattr(item, "sha256", None),
         getattr(item, "blob_id", None),
         getattr(item, "etag", None),
         getattr(item, "oid", None),
-        lfs.get("oid") if isinstance(lfs, dict) else None,
+        lfs.get("oid") if isinstance(lfs, dict) else getattr(lfs, "oid", None),
     )
+
+
+def _file_snapshot(item):
+    return (
+        item.size,
+        *_object_ids(item),
+        getattr(item, "revision", None),
+        getattr(item, "commit_id", None),
+        getattr(item, "version_id", None),
+        getattr(item, "last_modified", None),
+    )
+
+
+def _needs_readback(item):
+    # A repository revision alone does not identify an individual object.
+    return not any(_object_ids(item))
 
 
 def tree_snapshot(tree, prefix):
@@ -659,6 +706,8 @@ class _DeletionPlan:
     manifests: set | None  # None only for explicit orphan cleanup.
     result: dict
     folder: Path | None = None
+    baseline: list | None = None
+    current: dict = field(init=False, repr=False)
 
     @property
     def remaining(self):
@@ -694,6 +743,7 @@ class _DeletionPlan:
         if self.control in self.snapshot:
             raw = _read(self.hub, repo, self.control, self.options.retries)
             sha = digest(raw)
+            _check_manifest_listing(self.control, raw, sha, tree, 8)
             require(
                 self.manifests and sha in self.manifests,
                 "Manifest changed before deletion",
@@ -708,6 +758,43 @@ class _DeletionPlan:
             self.snapshot == tree_snapshot(current, prefix),
             "Repository changed during deletion verification",
         )
+        self.current = current
+
+    def _before_dispatch(self, paths):
+        # A same-size swap can survive the listing at the end of preflight.
+        # Rehash unidentifiable objects in this dispatch and fence the reads
+        # with another inventory comparison before sending a destructive call.
+        weak = [n for n in paths if _needs_readback(self.current[n])]
+        if not weak and not (
+            self.control in self.current and _needs_readback(self.current[self.control])
+        ):
+            return
+        if self.baseline and any(n in BOILERPLATE for n in weak):
+            extra = {b["path"]: self.current[b["path"]] for b in self.baseline}
+            actual = boilerplate(
+                self.hub, self.loc["repo_id"], extra, self.options.retries
+            )
+            require(actual == self.baseline, "Boilerplate changed before deletion")
+        self.verify(self.current, [n for n in weak if n in self.parts])
+
+    def authorize(self, snapshots):
+        # Pin all deletion decisions, including byte proofs absent from the
+        # provider listing. Progress mutates neither the paths nor this snapshot.
+        site = self.loc["site"]
+        action = "repo_delete" if self.result["delete_repo"] else "files_only"
+        authorization = (
+            action,
+            tuple(self.result["paths"]),
+            self.snapshot.copy(),
+            self.baseline,
+        )
+        if self.result["dry_run"]:
+            snapshots[site] = authorization
+        else:
+            require(
+                snapshots.get(site) == authorization,
+                "Deletion plan changed after preflight",
+            )
 
     def _confirmed(self, deleted):
         for name in deleted:
@@ -725,18 +812,42 @@ class _DeletionPlan:
 
     def delete_repo_once(self):
         paths = sorted(self.snapshot)
+        self._before_dispatch(paths)
         self.result.update(deletion_unconfirmed=True, unconfirmed_paths=paths)
+        failure = None
         try:
             self.hub.delete_repo(self.loc["repo_id"])
-        except Exception as exc:
-            if forbidden(exc):
+        except Exception as exc:  # noqa: BLE001 - confirm even a lost acknowledgement
+            if forbidden(exc, structured_only=True):
                 self._confirmed([])  # A definitive refusal permits file fallback.
+                self.result["repo_error"] = error_details(classify_error(exc))
+                return False
+            failure = exc
+        try:
+            self._confirm_absence()
+        except (Exception, KeyboardInterrupt) as exc:
+            self.result["confirmation_error"] = error_details(classify_error(exc))
+            if failure is not None:
+                raise failure from exc
             raise
         self._confirmed(paths)
         self.result.update(repo_deleted=True, files_deleted=True)
+        if failure is not None:
+            raise failure
+        return True
+
+    def _confirm_absence(self):
+        try:
+            self.hub.verify_repo(self.loc["repo_id"], self.loc["visibility"])
+        except Exception as exc:
+            if repo_missing(exc):
+                return
+            raise
+        raise RelayError(7, "Deleted repository is still accessible")
 
     def _delete_batch(self, batch):
         repo = self.loc["repo_id"]
+        self._before_dispatch(batch)
         self.result.update(deletion_unconfirmed=True, unconfirmed_paths=batch)
         failure = None
         try:
@@ -751,7 +862,17 @@ class _DeletionPlan:
                 raise failure from exc
             raise
         deleted = [name for name in batch if name not in current]
+        replaced = [
+            n
+            for n in batch
+            if n in current and _file_snapshot(current[n]) != self.snapshot[n]
+        ]
         self._confirmed(deleted)
+        if replaced:
+            self.result.update(deletion_unconfirmed=True, unconfirmed_paths=replaced)
+            if failure is not None:
+                raise failure
+            raise RelayError(8, "Deleted path was replaced")
         if failure is not None and (
             self.manifests is not None
             or not deleted
@@ -773,50 +894,52 @@ class _DeletionPlan:
             batch = sorted(self.remaining)[:100]
             self.verify(current, batch)
         if self.control in self.snapshot:
-            self._delete_batch([self.control])
+            current = self._delete_batch([self.control])
+            require(
+                self.snapshot == tree_snapshot(current, self.loc["remote_prefix"]),
+                "Repository changed during manifest deletion",
+            )
 
 
 def _delete_repository(a, plan, url):
     result = plan.result
-    try:
-        plan.delete_repo_once()
+    if plan.delete_repo_once():
         return True
-    except Exception as exc:
-        if not forbidden(exc):
-            raise
-        if a.strict_delete:
-            result.update(skip_reason="DELETE_DATASET_FORBIDDEN", manual_delete_url=url)
-            raise RelayError(3, f"Repository deletion forbidden. {url}") from None
-        result.update(
-            paths=plan.paths,
-            delete_repo=False,
-            degraded=True,
-            degrade_reason="DELETE_DATASET_FORBIDDEN",
-            manual_delete_url=url,
-        )
-        print(
-            "WARNING: repository deletion forbidden. Clearing files only. LFS history may still consume quota.",
-            file=sys.stderr,
-        )
-        return False
+    if a.strict_delete:
+        result.update(skip_reason="DELETE_DATASET_FORBIDDEN", manual_delete_url=url)
+        raise RelayError(3, f"Repository deletion forbidden. {url}")
+    result.update(
+        paths=plan.paths,
+        delete_repo=False,
+        degraded=True,
+        degrade_reason="DELETE_DATASET_FORBIDDEN",
+        manual_delete_url=url,
+    )
+    print(
+        "WARNING: repository deletion forbidden. Clearing files only. LFS history may still consume quota.",
+        file=sys.stderr,
+    )
+    return False
 
 
 def _clean(a, h, loc, r, expected, result, mirror, snapshots):
     repo = loc["repo_id"]
     prefix = loc["remote_prefix"]
-    m, sha, parts, snapshot = _clean_inventory(
-        a, h, loc, r, expected, mirror, snapshots
+    m, sha, parts, snapshot = _clean_inventory(a, h, loc, r, expected, mirror)
+    plan = _DeletionPlan(
+        a, h, m or loc, parts, snapshot, {sha} if sha else None, result
     )
-    plan = _DeletionPlan(a, h, loc, parts, snapshot, {sha} if sha else None, result)
     if sha:
         payloads = {n for n in snapshot if n.startswith(prefix + "data/")}
         require(payloads == plan.remaining, "Foreign or changed payloads during clean")
 
     # Preview and execution run the same full preflight, even for files-only.
     tree = _files(h, repo, a.retries)
-    reason = _repo_skip_reason(a, h, loc, m, tree, plan.remaining)
+    reason, plan.baseline = _repo_eligibility(a, h, loc, m, tree, plan.remaining)
     plan.verify(tree)
     result.update(delete_repo=not reason, paths=plan.paths if reason else sorted(tree))
+    if snapshots is not None:
+        plan.authorize(snapshots)
     url = f"{loc['endpoint']}/datasets/{repo}/settings"
     if reason:
         result.update(skip_reason=reason, manual_delete_url=url)
@@ -836,15 +959,19 @@ class _UnreapedDownload(RelayError):
     """Leave the private directory untouched if the OS cannot stop the child."""
 
 
-def _staging_failure(primary, failure):
-    if primary is None:
-        raise failure
-    error = classify_error(primary)
-    error.data = dict(
-        error.data or {}, cleanup_error=error_details(classify_error(failure))
+def _unreaped(error):
+    return isinstance(error, _UnreapedDownload) or bool(
+        isinstance(error, RelayError) and error.data and error.data.get("unreaped")
     )
-    if error is not primary:
-        raise error from primary
+
+
+@contextlib.contextmanager
+def _collect_download_error(failures):
+    """Defer propagation until all workers and resources have been accounted for."""
+    try:
+        yield
+    except BaseException as exc:  # noqa: BLE001 - preserve interrupts through teardown
+        failures.append(exc)
 
 
 @contextlib.contextmanager
@@ -859,7 +986,7 @@ def _attempt_folder(parent):
         raise
     finally:
         # Never race a possibly live writer or retry against its directory.
-        if not isinstance(primary, _UnreapedDownload):
+        if not _unreaped(primary):
             try:
                 checked(folder, root=parent or folder)
                 require(
@@ -867,8 +994,8 @@ def _attempt_folder(parent):
                     "Download directory changed",
                 )
                 shutil.rmtree(folder)
-            except (OSError, RelayError, KeyboardInterrupt) as failure:
-                _staging_failure(primary, failure)
+            except (Exception, KeyboardInterrupt) as failure:  # noqa: BLE001 - preserve primary
+                cleanup_failure(primary, failure)
 
 
 def _payload_bytes(folder, remote_path):
@@ -919,10 +1046,20 @@ def _receive_part(h, repo, name, folder, part, code):
     return path
 
 
+def _release_download_link(path):
+    # exclusive_publish uses a hard link when available and a rename otherwise.
+    # Drop the private name now, even if removing the directory later fails.
+    try:
+        path.unlink(missing_ok=True)
+    except (OSError, RelayError, KeyboardInterrupt) as exc:
+        cleanup_failure(None, exc)
+
+
 def _download_child(settings, repo, name, folder, part, range_workers):
     # Spawn passes settings over a private pipe, never in argv or a temp file.
     # SDK diagnostics must not bypass the parent's redaction or JSON protocol.
     network, site, token, timeout = settings
+    status = part.get("_status", bytearray(3))
     # A replicate worker downloads only one part. Cap the SDK's merge overhead
     # and set its range concurrency in this private process before SDK import.
     if range_workers:
@@ -935,26 +1072,137 @@ def _download_child(settings, repo, name, folder, part, range_workers):
     ):
         try:
             resolved = ResolvedSite(site=site, token=token, network=network)
-            with network_isolation(network), managed_hub(Hub(resolved, timeout)) as hub:
+            with (
+                network_isolation(network),
+                managed_hub(Hub(resolved, timeout), {}) as hub,
+            ):
                 # Include our own hash pass in the bounded verification window.
-                path = _receive_part(hub, repo, name, folder, part, 7)
-                exclusive_publish(path, folder / "verified")
+                try:
+                    path = _receive_part(hub, repo, name, folder, part, 7)
+                    exclusive_publish(path, folder / "verified")
+                    _release_download_link(path)
+                except (Exception, KeyboardInterrupt) as exc:
+                    # Record integrity before close, which may itself hang.
+                    status[0] = classify_error(exc).exit_code
+                    raise
+                finally:
+                    # A watchdog kill during close must not look like an
+                    # ordinary transport stall eligible for mirror failover.
+                    status[1] = ExitCode.TRANSIENT
+            status[1] = 0
         except (Exception, KeyboardInterrupt) as exc:
-            raise SystemExit(int(classify_error(exc).exit_code)) from exc
+            error = classify_error(exc)
+            status[0] = status[0] or error.exit_code
+            data = error.data or {}
+            close = data.get("close_errors")
+            status[1] = ExitCode[close[0]["class"]] if close else 0
+            if data.get("cleanup_error"):
+                status[2] = ExitCode[data["cleanup_error"]["class"]]
+            raise SystemExit(int(status[0])) from exc
 
 
 def _reap_download(process):
-    try:
-        for stop, seconds in ((process.terminate, 2), (process.kill, 5)):
+    failures, stop_errors = [], []
+    for stop, seconds in ((process.terminate, 2), (process.kill, 5)):
+        with _collect_download_error(failures):
             if not process.is_alive():
                 break
-            with contextlib.suppress(OSError):
+            try:
                 stop()
+            except OSError as exc:
+                # Still join a child that may have exited during termination.
+                stop_errors.append(exc)
             process.join(seconds)
-    finally:
-        if process.is_alive():
-            raise _UnreapedDownload(8, "Cannot reap download. Keeping staging.")
-        process.close()
+    alive = True
+    with _collect_download_error(failures):
+        alive = process.is_alive()
+        if not alive:
+            process.close()
+    if alive:
+        failures.insert(
+            0, _UnreapedDownload(8, "Cannot reap download. Keeping staging.")
+        )
+    if failures:
+        cleanup_failure(None, *failures, *stop_errors)
+    return stop_errors
+
+
+def _child_error(status, exitcode, site, integrity_code):
+    # The child reports only small numeric classifications. Never deserialize
+    # SDK exceptions, arbitrary messages, or credentials from the worker.
+    code = status[0] or exitcode
+    code = code if code in range(1, 11) else 6
+    error = RelayError(integrity_code if code == 7 else code, "Hub download failed")
+    if status[1]:
+        close = RelayError(status[1], "Download session close failed")
+        error.data = {"close_errors": [dict(error_details(close), site=site)]}
+    if status[2]:
+        cleanup = RelayError(status[2], "Download cleanup failed")
+        record_cleanup(error, error_details(cleanup))
+    return error
+
+
+def _merge_download_diagnostics(error, other):
+    data = other.data or {}
+    if "cleanup_error" in data:
+        for details in data.get("cleanup_errors", [data["cleanup_error"]]):
+            record_cleanup(error, details)
+    if _unreaped(other):
+        error.data = dict(error.data or {}, unreaped=True)
+        if "cleanup_error" not in data:
+            record_cleanup(error, error_details(other))
+    if data.get("close_errors"):
+        if error.data is None:
+            error.data = {}
+        error.data.setdefault("close_errors", []).extend(data["close_errors"])
+
+
+def _monitor_process(process, monitor, message, status, site, folder, integrity_code):
+    def wait(seconds):
+        process.join(seconds)
+        return process.exitcode is not None
+
+    primary = exitcode = None
+    try:
+        process.start()
+        done = monitor(wait)
+        exitcode = process.exitcode
+        require(done, message, 6)
+        if not exitcode and not status[0]:
+            verified = checked(folder / "verified", root=folder)
+            require(verified.is_file(), "Missing verified download", integrity_code)
+    except BaseException as exc:  # noqa: BLE001 - propagate after reaping
+        primary = exc
+    failures = []
+    with _collect_download_error(failures):
+        if process.pid is not None:
+            failures.extend(_reap_download(process))
+        else:
+            process.close()
+    # Read after reaping. A cancellation or timeout can race the child's own
+    # integrity check or interrupt its session teardown.
+    if any(status) or exitcode:
+        error = _child_error(status, exitcode, site, integrity_code)
+        if primary is not None:
+            error.data = dict(
+                error.data or {}, watchdog_error=error_details(classify_error(primary))
+            )
+        primary = error
+    if failures:
+        cleanup = classify_error(failures[0])
+        if not (cleanup.data and "cleanup_error" in cleanup.data):
+            record_cleanup(cleanup, error_details(cleanup))
+        for secondary in failures[1:]:
+            record_cleanup(cleanup, error_details(classify_error(secondary)))
+        if primary is None:
+            raise cleanup
+        error = classify_error(primary)
+        _merge_download_diagnostics(error, cleanup)
+        if error is not primary:
+            raise error from primary
+    if primary is not None:
+        raise primary
+    return verified
 
 
 def _wait_or_cancel(wait, seconds, cancelled):
@@ -997,33 +1245,16 @@ def _download_with_stall_watchdog(
     if isinstance(h, Hub) and h.worker is not None:
         # Never fork an SDK client or live locks from the pull thread pool.
         details = {key: part[key] for key in ("size_bytes", "sha256")}
+        # One writer, three bytes: primary, close, staging cleanup.
+        status = details["_status"] = multiprocessing.RawArray("B", 3)
         process = multiprocessing.get_context("spawn").Process(
             target=_download_child,
             args=(h.worker, repo_id, remote_path, folder, details, range_workers),
         )
 
-        def wait(seconds):
-            process.join(seconds)
-            return process.exitcode is not None
-
-        try:
-            process.start()
-            require(monitor(wait), message, 6)
-            status = process.exitcode
-            if status:
-                if status == 7:
-                    status = integrity_code
-                raise RelayError(
-                    status if status in range(1, 11) else 6, "Hub download failed"
-                )
-            verified = checked(folder / "verified", root=folder)
-            require(verified.is_file(), "Missing verified download", integrity_code)
-            return verified
-        finally:
-            if process.pid is not None:
-                _reap_download(process)
-            else:
-                process.close()
+        return _monitor_process(
+            process, monitor, message, status, h.site, folder, integrity_code
+        )
 
     return _injected_download(
         h, repo_id, remote_path, folder, part, integrity_code, monitor, message
@@ -1045,26 +1276,49 @@ def _injected_download(
     if not cancel:
         return receive()
     done = threading.Event()
-    stalled = threading.Event()
+    watchdog = None
+    cleanup = []
 
     def watch():
+        nonlocal watchdog
         try:
             if monitor(done.wait):
                 return
-        except CancelledError:
-            pass
-        else:
-            stalled.set()
-        cancel()
+            watchdog = RelayError(6, message)
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - return to caller
+            watchdog = exc
+        with _collect_download_error(cleanup):
+            cancel()
 
     watcher = threading.Thread(target=watch, name="ms-relay-cancel")
     watcher.start()
+    primary = None
     try:
-        return receive()
+        path = receive()
+    except BaseException as exc:  # noqa: BLE001 - propagate after joining the watchdog
+        primary = exc
     finally:
         done.set()
-        watcher.join()
-        require(not stalled.is_set(), message, 6)
+        with _collect_download_error(cleanup):
+            watcher.join()
+    if watchdog is not None:
+        # A cancelled socket may surface as a generic OSError. Do not let a
+        # watchdog timeout replace an independent verification failure.
+        if primary is None or (
+            isinstance(primary, OSError) and classify_error(primary).exit_code == 1
+        ):
+            primary = watchdog
+        elif not isinstance(watchdog, CancelledError):
+            error = classify_error(primary)
+            error.data = dict(
+                error.data or {}, watchdog_error=error_details(classify_error(watchdog))
+            )
+            primary = error
+    if cleanup:
+        cleanup_failure(primary, *cleanup)
+    if primary is not None:
+        raise primary
+    return path
 
 
 def _check_destination(root, files):
@@ -1189,7 +1443,9 @@ def _pull_plan(a, m, root, stage):
     return records, paths, skip
 
 
-def stage_part(a, h, repo, p, stage, path, *, attempt=None, cancelled=None):
+def stage_part(
+    a, h, repo, p, stage, path, *, attempt=None, cancelled=None, on_publish=None
+):
     if attempt:
         cancelled = attempt.cancelled
 
@@ -1211,27 +1467,39 @@ def stage_part(a, h, repo, p, stage, path, *, attempt=None, cancelled=None):
             frozen = identity(file.stat())
             checked(path, root=stage)
             exclusive_publish(file, path)
+            if on_publish is not None:
+                on_publish(path, frozen, file)
+            _release_download_link(file)
             return frozen
 
     # A v2 pull must not hide corruption behind a later transport failure.
     return retry(download, a.retries, corrupt=attempt is None, cancelled=cancelled)
 
 
-def _clear_owned(stage, owned, primary=None):
-    failure = None
+def _owned_links(stage, path, info, temporary):
+    if info.st_nlink == 1:
+        return True
+    # If both unlink and rmtree failed, the second name must be the private
+    # download we just published. Never accept an unrelated extra hard link.
+    if info.st_nlink != 2 or not temporary:
+        return False
+    source = checked(temporary[path], root=stage)
+    return source.exists() and os.path.samestat(info, source.stat())
+
+
+def _clear_owned(stage, owned, primary=None, temporary=None):
+    failures = []
     for path, frozen in owned.items():
-        try:
+        with _collect_download_error(failures):
             checked(path, root=stage)
             info = path.stat()
             require(
-                info.st_nlink == 1 and identity(info) == frozen,
+                identity(info) == frozen and _owned_links(stage, path, info, temporary),
                 "Pull staging file changed",
             )
             path.unlink()
-        except (OSError, RelayError) as exc:
-            failure = failure or exc
-    if failure:
-        _staging_failure(primary, failure)
+    if failures:
+        cleanup_failure(primary, *failures)
 
 
 def _wait_for_parts(pending):
@@ -1243,38 +1511,69 @@ def _wait_for_parts(pending):
     return True
 
 
+def _raise_part_failures(failures):
+    # Worker order is stable. Integrity takes precedence over every other
+    # failure, and a peer-eligible error never masks a local failure.
+    def priority(item):
+        code = item[2].exit_code
+        return 0 if code == 7 else 2 if code in (4, 5, 6) else 1
+
+    classified = [(i, exc, classify_error(exc)) for i, exc in failures]
+    unreaped = [i for i, exc in failures if _unreaped(exc)]
+    _, primary, error = min(classified, key=priority)
+    for _, _, other in classified:
+        if other is not error:
+            _merge_download_diagnostics(error, other)
+    if unreaped:
+        error.data = dict(error.data or {}, unreaped=True, unreaped_workers=unreaped)
+        if "cleanup_error" not in error.data:
+            record_cleanup(error, error_details(error))
+    if error is primary or not error.data:
+        raise primary
+    raise error from primary
+
+
 def _run_part_workers(workers, paths, get, cancelled):
-    jobs = []
+    jobs = {}
+    interrupted = []
     completed = False
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with (
+        _collect_download_error(interrupted),
+        ThreadPoolExecutor(max_workers=workers) as pool,
+    ):
         try:
             for i in paths:
                 if cancelled.is_set():
                     break
-                jobs.append(pool.submit(get, i))
-            completed = _wait_for_parts(jobs)
+                jobs[i] = pool.submit(get, i)
+            completed = _wait_for_parts(list(jobs.values()))
         finally:
             # Signal running watchdogs before executor shutdown joins them.
             if not completed:
                 cancelled.set()
-                for job in jobs:
+                for job in jobs.values():
                     job.cancel()
-    errors = [job.exception() for job in jobs if not job.cancelled()]
-    failures = [e for e in errors if e and not isinstance(e, CancelledError)]
-    # A concurrent transport error must never hide an integrity failure.
-    for exc in failures:
-        if classify_error(exc).exit_code not in (4, 5, 6):
-            raise exc
+    failures = [(None, exc) for exc in interrupted]
+    for index, job in jobs.items():
+        if not job.cancelled():
+            failure = job.exception()
+            if failure is not None and not isinstance(failure, CancelledError):
+                failures.append((index, failure))
     if failures:
-        raise failures[0]
+        _raise_part_failures(failures)
     if cancelled.is_set():
         raise CancelledError("Pull cancelled")
 
 
 def _pull_parts(a, h, m, stage, paths, attempt):
     cancelled = attempt.cancelled if attempt else threading.Event()
-    owned = {}
+    owned, temporary = {}, {}
     lock = threading.Lock()
+
+    def published(path, frozen, file):
+        with lock:
+            owned[path] = frozen
+            temporary[path] = file
 
     def get(i):
         try:
@@ -1282,11 +1581,17 @@ def _pull_parts(a, h, m, stage, paths, attempt):
             if path.exists():
                 require(matches(path, p), "Unrecognized staging file")
                 return  # A previous operation owns this verified cache entry.
-            frozen = stage_part(
-                a, h, m["repo_id"], p, stage, path, attempt=attempt, cancelled=cancelled
+            stage_part(
+                a,
+                h,
+                m["repo_id"],
+                p,
+                stage,
+                path,
+                attempt=attempt,
+                cancelled=cancelled,
+                on_publish=published,
             )
-            with lock:
-                owned[path] = frozen
         except BaseException:
             cancelled.set()
             raise
@@ -1295,8 +1600,11 @@ def _pull_parts(a, h, m, stage, paths, attempt):
         _run_part_workers(a.workers, paths, get, cancelled)
     except BaseException as exc:
         # Preserve v1's resumable cache on ordinary download failures.
-        if not a.keep_staging and (attempt or not isinstance(exc, Exception)):
-            _clear_owned(stage, owned, exc)
+        cleanup = isinstance(exc, RelayError) and exc.unresolved_cleanup
+        if not a.keep_staging and (
+            attempt or cleanup or not isinstance(exc, Exception)
+        ):
+            _clear_owned(stage, owned, exc, temporary)
         raise
     return owned
 
@@ -1343,7 +1651,7 @@ def _list_transfers(a, h, c, redactor):
             try:
                 shared_loc = location(h.site, repo, match[1], True)
                 redactor.check(shared_loc)
-                m, _ = fetch(h, shared_loc, retries=a.retries)
+                m, _ = fetch(h, shared_loc, retries=a.retries, tree=tree)
                 items.append(summary(m, tree))
             except RelayError as exc:
                 if exc.exit_code not in (7, 8):
@@ -1392,5 +1700,6 @@ def run(a, h, c, redactor, local=None):
         return clean(a, h, loc, r)
     if a.cmd == "pull":
         return pull(a, h, loc, r, *local)
-    m, _ = fetch(h, loc, r, retries=a.retries)
-    return summary(m, _files(h, loc["repo_id"], a.retries))
+    tree = _files(h, loc["repo_id"], a.retries)
+    m, _ = fetch(h, loc, r, retries=a.retries, tree=tree)
+    return summary(m, tree)

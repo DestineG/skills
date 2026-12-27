@@ -2,6 +2,7 @@
 
 import json
 import socket
+import sys
 import tempfile
 import threading
 from functools import partial
@@ -13,7 +14,7 @@ from urllib.parse import quote
 import pytest
 from modelscope_hub.api import HubApi
 
-from ms_relay.config import SITES
+from ms_relay.config import SITES, Config, SiteProfile
 from ms_relay.manifest import digest
 from ms_relay.standalone_entry import main
 
@@ -21,6 +22,10 @@ TOKEN = "ms_TEST-secret+abc/123"
 TOKEN_AI = "ms_OTHER-secret+xyz/456"
 TOKENS = {"cn": TOKEN, "ai": TOKEN_AI}
 REPO = "alice/ms-relay-demo"
+CN = ("cn", REPO)
+AI = ("ai", "bob/ms-relay-demo")
+FIRST = "data/parts/000000.part"
+SECOND = "data/parts/000001.part"
 
 
 class HTTP(Exception):
@@ -32,6 +37,7 @@ class HTTP(Exception):
 class Store:
     def __init__(self):
         self.repos = {}
+        self.dropped = set()
         self.calls = []
         self.site_events = {site: [] for site in SITES}
         self.dirs = []
@@ -47,8 +53,15 @@ class Store:
     def _api(self, site, username):
         api = create_autospec(HubApi, instance=True, spec_set=True)
         api.whoami.return_value = SimpleNamespace(username=username)
-        api.get_repo.side_effect = lambda repo_id, repo_type: SimpleNamespace(
-            repo_id=repo_id, visibility="private"
+
+        def lookup(repo_id, repo_type):
+            if (site, repo_id) in self.dropped:
+                raise HTTP(404)
+            return SimpleNamespace(repo_id=repo_id, visibility="private")
+
+        api.get_repo.side_effect = lookup
+        api.create_repo.side_effect = lambda repo_id, **kw: self.dropped.discard(
+            (site, repo_id)
         )
         api.uploader._create_repo_fn = object()
         api.upload_file.side_effect = partial(self.upload, site=site)
@@ -133,6 +146,7 @@ class Store:
     def drop(self, *, repo_id, repo_type, site="cn"):
         assert repo_type == "dataset" and (site, repo_id) in self.repos
         del self.repos[site, repo_id]
+        self.dropped.add((site, repo_id))
 
     def delete(self, *, repo_id, repo_type, file_paths, site="cn"):
         assert repo_type == "dataset" and 0 < len(file_paths) <= 100
@@ -205,16 +219,21 @@ def assert_no_tokens(text):
         )
 
 
+def _cli_report(capsys, args, rc):
+    code = main([*map(str, args), "--json"])
+    out, err = capsys.readouterr()
+    assert_no_tokens(out + err)
+    assert len(out.splitlines()) == 1, (out, err)
+    payload = json.loads(out)
+    assert code == rc, (code, payload, err)
+    assert payload["ok"] == (rc == 0)
+    return payload
+
+
 @pytest.fixture
 def cli(store, capsys):
     def invoke(*args, rc=0):
-        code = main([str(v) for v in args] + ["--json"])
-        out, err = capsys.readouterr()
-        assert_no_tokens(out + err)
-        assert len(out.splitlines()) == 1, (out, err)
-        payload = json.loads(out)
-        assert code == rc, (code, payload, err)
-        assert payload["ok"] == (rc == 0)
+        payload = _cli_report(capsys, args, rc)
         return payload["error"] if rc else payload["data"]
 
     return invoke
@@ -232,3 +251,107 @@ def src(tmp_path):
 @pytest.fixture
 def pushed(cli, src):
     return cli("push", src, "--transfer-id", "demo")
+
+
+def reset_history(store):
+    store.calls.clear()
+    for site, api in store.apis.items():
+        api.reset_mock()
+        store.site_events[site].clear()
+
+
+def failure(capsys, *args, rc):
+    assert rc
+    return _cli_report(capsys, args, rc)
+
+
+def failed_data(capsys, *args, rc):
+    return failure(capsys, *args, rc=rc)["data"]
+
+
+def assert_no_deletion(store):
+    for api in store.apis.values():
+        api.delete_repo.assert_not_called()
+        api.delete_files.assert_not_called()
+
+
+def push_receipt(cli, store, src, tmp_path, site, *extra):
+    path = tmp_path / "original.json"
+    cli(
+        "push",
+        src,
+        "--endpoint",
+        site,
+        "--transfer-id",
+        "demo",
+        "--receipt-out",
+        path,
+        *extra,
+    )
+    reset_history(store)
+    return path
+
+
+@pytest.fixture
+def original(cli, dual_store, src, tmp_path):
+    return push_receipt(cli, dual_store, src, tmp_path, "cn")
+
+
+def make_mirror(cli, dual_store, original, tmp_path, *extra):
+    path = tmp_path / "mirror.json"
+    cli(
+        "replicate",
+        "--from-receipt",
+        original,
+        "--to",
+        "ai",
+        "--receipt-out",
+        path,
+        *extra,
+    )
+    reset_history(dual_store)
+    return path
+
+
+@pytest.fixture
+def mirror(cli, dual_store, original, tmp_path):
+    return make_mirror(cli, dual_store, original, tmp_path)
+
+
+@pytest.fixture
+def different_ids(cli, dual_store, original, tmp_path):
+    return make_mirror(cli, dual_store, original, tmp_path, "--transfer-id=copy")
+
+
+def assert_sessions_closed(api, count=1):
+    for client in (api.openapi, api.legacy):
+        assert client._session.close.call_count == count
+        assert client._read_session.close.call_count == count
+
+
+@pytest.fixture
+def automatic_config():
+    profiles = {site: SiteProfile(token, "test") for site, token in TOKENS.items()}
+    return Config("auto", "direct", profiles)
+
+
+OFFLINE_GUARD = """
+import socket
+
+def offline(*args, **kwargs):
+    raise AssertionError("Network forbidden")
+socket.socket.connect = socket.getaddrinfo = offline
+"""
+
+
+def install_probe_sdk(tmp_path, monkeypatch, source):
+    sdk = tmp_path / "modelscope_hub"
+    sdk.mkdir()
+    (sdk / "__init__.py").touch()
+    (sdk / "api.py").write_text(source)
+    (tmp_path / "sitecustomize.py").write_text(OFFLINE_GUARD)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "modelscope_hub.api")
+    monkeypatch.delitem(sys.modules, "modelscope_hub")
+    return sdk

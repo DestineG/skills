@@ -9,70 +9,23 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import HTTP, REPO, TOKENS, assert_no_tokens
+from conftest import (
+    AI,
+    CN,
+    FIRST,
+    HTTP,
+    REPO,
+    SECOND,
+    TOKENS,
+    assert_no_deletion,
+    assert_no_tokens,
+    failed_data,
+    push_receipt,
+    reset_history,
+)
 
 from ms_relay import hub, transfer
 from ms_relay.manifest import digest
-from ms_relay.standalone_entry import main
-
-CN = ("cn", REPO)
-AI = ("ai", "bob/ms-relay-demo")
-FIRST = "data/parts/000000.part"
-SECOND = "data/parts/000001.part"
-
-
-def reset_history(store):
-    store.calls.clear()
-    for site, api in store.apis.items():
-        api.reset_mock()
-        store.site_events[site].clear()
-
-
-def failed_data(capsys, *args, rc):
-    """Inspect structured recovery details as well as the public exit status."""
-    code = main([*map(str, args), "--json"])
-    out, err = capsys.readouterr()
-    assert_no_tokens(out + err)
-    assert len(out.splitlines()) == 1
-    response = json.loads(out)
-    assert code == rc and not response["ok"], (code, response, err)
-    return response["data"]
-
-
-def assert_no_deletion(store):
-    for api in store.apis.values():
-        api.delete_repo.assert_not_called()
-        api.delete_files.assert_not_called()
-
-
-def push_receipt(cli, store, src, tmp_path, site, *extra):
-    path = tmp_path / "original.json"
-    cli(
-        "push",
-        src,
-        "--endpoint",
-        site,
-        "--transfer-id",
-        "demo",
-        "--receipt-out",
-        path,
-        *extra,
-    )
-    reset_history(store)
-    return path
-
-
-@pytest.fixture
-def original(cli, dual_store, src, tmp_path):
-    return push_receipt(cli, dual_store, src, tmp_path, "cn")
-
-
-@pytest.fixture
-def mirror(cli, dual_store, original, tmp_path):
-    path = tmp_path / "mirror.json"
-    cli("replicate", "--from-receipt", original, "--to", "ai", "--receipt-out", path)
-    reset_history(dual_store)
-    return path
 
 
 @pytest.mark.parametrize("source,target,mode", [(CN, AI, "raw"), (AI, CN, "pack")])
