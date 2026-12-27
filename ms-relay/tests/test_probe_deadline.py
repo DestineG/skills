@@ -35,12 +35,20 @@ class HubApi:
 
     def whoami(self):
         (root / ("whoami-" + self.site)).touch()
+        if (root / ("interrupt-" + self.site)).exists():
+            raise KeyboardInterrupt()
+        if (root / ("wrapped-" + self.site)).exists():
+            raise TimeoutError("private wrapper") from KeyboardInterrupt()
+        if (root / ("integrity-" + self.site)).exists():
+            raise EOFError("private integrity detail") from KeyboardInterrupt()
         if (root / ("fail-whoami-" + self.site)).exists():
             raise TimeoutError("private authentication detail")
         return SimpleNamespace(username="bob")
 
     def close(self):
         (root / ("closed-" + self.site)).touch()
+        if (root / ("stall-close-" + self.site)).exists():
+            threading.Event().wait(30)
         if (root / ("fail-close-" + self.site)).exists():
             raise PermissionError("private close detail")
 """
@@ -82,6 +90,30 @@ def test_spawn_reaps_stalled_constructors_without_starving_peer(
     assert diagnostics["sites"]["cn"]["error"]["class"] == "TRANSIENT"
     assert set(multiprocessing.active_children()) <= children
     assert set(threading.enumerate()) <= threads
+
+
+@pytest.mark.parametrize("failure", ["interrupt", "wrapped", "integrity"])
+def test_spawn_terminal_failure_survives_blocked_close_before_promotion(
+    automatic_config, tmp_path, monkeypatch, failure
+):
+    sdk = install_probe_sdk(tmp_path, monkeypatch, SLOW_SDK)
+    (sdk / f"{failure}-cn").touch()
+    (sdk / "stall-close-cn").touch()
+    children = set(multiprocessing.active_children())
+    promote = Mock(wraps=routing._promote_probe)
+    monkeypatch.setattr(routing, "_promote_probe", promote)
+    start = time.monotonic()
+    with pytest.raises((KeyboardInterrupt, RelayError)) as caught:
+        routing.probe_ranked(automatic_config, SITES, 2)
+    assert time.monotonic() - start < 3
+    assert (sdk / "closed-cn").exists() and (sdk / "closed-ai").exists()
+    assert set(multiprocessing.active_children()) <= children
+    promote.assert_not_called()
+    if failure == "integrity":
+        assert caught.value.exit_code == 7
+        assert "private" not in str(caught.value)
+    else:
+        assert isinstance(caught.value, KeyboardInterrupt)
 
 
 @pytest.mark.parametrize("healthy_peer", [False, True])

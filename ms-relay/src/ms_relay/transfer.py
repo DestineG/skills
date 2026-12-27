@@ -368,9 +368,15 @@ def checkpoint(a, h, redactor, loc, m, *, inventory=None):
     )
     raw = validate(m, loc).encode(redactor)
     sha = digest(raw)
-    if inventory is not None:
-        inventory.manifests.add(sha)
-    retry(lambda: h.upload(repo, control, raw, m["visibility"]), a.retries)
+
+    def on_dispatch():
+        if inventory is not None:
+            inventory.manifests.add(sha)
+
+    retry(
+        lambda: h.upload(repo, control, raw, m["visibility"], on_dispatch=on_dispatch),
+        a.retries,
+    )
     confirmation = (
         inventory.confirm_write(h, repo, control, a.retries)
         if inventory is not None
@@ -427,8 +433,10 @@ def push(a, h, c, redactor, source):
         "Push staging overlaps source",
     )
     require(not dest or not dest.is_relative_to(folder), "Receipt overlaps staging")
-    with staging_lock(folder):
-        return _push_locked(a, h, redactor, loc, root, sources, folder, dest)
+    result = {}
+    with staging_lock(folder, result=result):
+        result.update(_push_locked(a, h, redactor, loc, root, sources, folder, dest))
+    return result
 
 
 def _check_resume(a, m, root, sources, tree):
@@ -724,9 +732,22 @@ def _file_snapshot(item):
     )
 
 
+def _strong_identifier(value):
+    # Keep opaque IDs intact in snapshots, but never trust weak or malformed tags.
+    if not isinstance(value, str) or value.lower().startswith("w/"):
+        return False
+    if value.startswith('"') and value.endswith('"'):
+        value = value[1:-1]
+    # Visible ASCII except the double quote that delimits a quoted tag.
+    return bool(re.fullmatch(r"[!#-~]+", value))
+
+
 def _needs_readback(item):
     # A repository revision alone does not identify an individual object.
-    return not any(_object_ids(item))
+    sha, *identifiers = _object_ids(item)
+    if isinstance(sha, str) and valid_sha(sha.lower()):
+        return False
+    return not any(_strong_identifier(value) for value in identifiers)
 
 
 def tree_snapshot(tree, prefix):
@@ -892,6 +913,17 @@ class _DeletionPlan:
             raise
         raise RelayError(7, "Deleted repository is still accessible")
 
+    def _check_final_inventory(self, current, deleted):
+        # Even a missing manifest cannot prove completion if a payload returned.
+        if not deleted or deleted != self.paths:
+            return
+        expected = self.snapshot.copy()
+        for name in deleted:
+            del expected[name]
+        if expected != tree_snapshot(current, self.loc["remote_prefix"]):
+            self.result["partial_deletion"] = True
+            raise RelayError(8, "Repository changed during final file deletion")
+
     def _delete_batch(self, batch):
         repo = self.loc["repo_id"]
         self._before_dispatch(batch)
@@ -905,6 +937,8 @@ class _DeletionPlan:
             failure = exc
         try:
             current = _files(self.hub, repo, self.options.retries)
+            deleted = [name for name in batch if name not in current]
+            self._check_final_inventory(current, deleted)
         except (Exception, KeyboardInterrupt) as exc:
             self.result["confirmation_error"] = error_details(classify_error(exc))
             if failure is None or is_interrupted(exc):
@@ -912,7 +946,6 @@ class _DeletionPlan:
             current = None
         if current is None:
             raise failure
-        deleted = [name for name in batch if name not in current]
         # Matching length and repository revision cannot prove that a surviving
         # object is the one we tried to delete. Keep the lost ACK unresolved.
         unconfirmed = [
@@ -951,11 +984,7 @@ class _DeletionPlan:
             batch = sorted(self.remaining)[:100]
             self.verify(current, batch)
         if self.control in self.snapshot:
-            current = self._delete_batch([self.control])
-            require(
-                self.snapshot == tree_snapshot(current, self.loc["remote_prefix"]),
-                "Repository changed during manifest deletion",
-            )
+            self._delete_batch([self.control])
 
 
 def _delete_repository(a, plan, url):
@@ -1060,7 +1089,7 @@ def _attempt_folder(parent):
                 )
                 shutil.rmtree(folder)
             except (Exception, KeyboardInterrupt) as failure:  # noqa: BLE001 - preserve primary
-                cleanup_failure(primary, failure)
+                cleanup_failure(None if _only_cancelled(primary) else primary, failure)
 
 
 def _payload_bytes(folder, remote_path):
@@ -1517,11 +1546,12 @@ def pull(a, h, loc, r, persistent_root, credentials, *, attempt=None):
         and (base == root / STAGE or not stage.is_relative_to(root)),
         "Staging overlaps destination",
     )
-    with staging_lock(stage, operation="pull"):
-        result = _pull_locked(a, h, m, sha, root, stage, attempt)
+    result = {}
+    with staging_lock(stage, operation="pull", result=result):
+        result.update(_pull_locked(a, h, m, sha, root, stage, attempt))
         if a.clean and not attempt:
             clean_after_pull(result, clean, a, h, loc, r, sha)
-        return result
+    return result
 
 
 def _pull_plan(a, m, root, stage):
@@ -1650,12 +1680,12 @@ def _raise_part_failures(failures):
     raise error from primary
 
 
-def _run_part_workers(workers, paths, get, cancelled):
+def _run_part_workers(workers, paths, get, cancelled, *, interrupted=None):
     jobs = {}
-    interrupted = []
+    pool_failures = []
     completed = False
     with (
-        _collect_download_error(interrupted),
+        _collect_download_error(pool_failures),
         ThreadPoolExecutor(max_workers=workers) as pool,
     ):
         try:
@@ -1670,13 +1700,16 @@ def _run_part_workers(workers, paths, get, cancelled):
                 cancelled.set()
                 for job in jobs.values():
                     job.cancel()
-    failures = [(None, exc) for exc in interrupted]
+    failures = [(None, exc) for exc in pool_failures]
     for index, job in jobs.items():
         if not job.cancelled():
             failure = job.exception()
             if failure is not None and not _only_cancelled(failure):
                 failures.append((index, failure))
     if failures:
+        # The winning integrity error can come from a different worker.
+        if interrupted is not None and any(is_interrupted(exc) for _, exc in failures):
+            interrupted.set()
         _raise_part_failures(failures)
     if cancelled.is_set():
         raise CancelledError("Pull cancelled")
@@ -1684,6 +1717,7 @@ def _run_part_workers(workers, paths, get, cancelled):
 
 def _pull_parts(a, h, m, stage, paths, attempt):
     cancelled = attempt.cancelled if attempt else threading.Event()
+    interrupted = threading.Event()
     owned, temporary = {}, {}
     lock = threading.Lock()
 
@@ -1714,12 +1748,16 @@ def _pull_parts(a, h, m, stage, paths, attempt):
             raise
 
     try:
-        _run_part_workers(a.workers, paths, get, cancelled)
+        _run_part_workers(a.workers, paths, get, cancelled, interrupted=interrupted)
     except BaseException as exc:
         # Preserve v1's resumable cache on ordinary download failures.
         cleanup = isinstance(exc, RelayError) and exc.unresolved_cleanup
         if not a.keep_staging and (
-            attempt or cleanup or is_interrupted(exc) or not isinstance(exc, Exception)
+            attempt
+            or cleanup
+            or interrupted.is_set()
+            or is_interrupted(exc)
+            or not isinstance(exc, Exception)
         ):
             _clear_owned(stage, owned, exc, temporary)
         raise

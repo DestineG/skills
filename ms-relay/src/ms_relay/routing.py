@@ -16,6 +16,7 @@ from .errors import (
     RelayError,
     classify_error,
     error_details,
+    integrity_failure,
     is_interrupted,
     require,
 )
@@ -24,6 +25,8 @@ from .manifest import MirrorReceipt, Receipt, read_receipt_entries
 from .network import network_isolation
 
 _SDK_HUB = Hub
+_PROBE_INTERRUPTED = 1
+_PROBE_INTEGRITY = 2
 
 
 @dataclass(frozen=True)
@@ -236,7 +239,17 @@ def _check_probe_deadline(deadline):
     require(time.monotonic() < deadline, "Probe timed out", 6)
 
 
-def _probe_identity(resolved, budget, deadline, local):
+def _record_probe_failure(status, exc):
+    """One writer per probe. Ordinary SDK errors still allow a healthy peer."""
+    if status is None or status[0] == _PROBE_INTEGRITY:
+        return
+    if integrity_failure(exc):
+        status[0] = _PROBE_INTEGRITY
+    elif is_interrupted(exc):
+        status[0] = _PROBE_INTERRUPTED
+
+
+def _probe_identity(resolved, budget, deadline, local, status):
     with ExitStack() as scope, ExitStack() as owner:
         if local is None:
             sink = scope.enter_context(open(os.devnull, "w"))
@@ -245,23 +258,31 @@ def _probe_identity(resolved, budget, deadline, local):
             scope.enter_context(network_isolation(resolved.network))
         _check_probe_deadline(deadline)
         h = owner.enter_context(managed_hub(Hub(resolved, budget), {}))
-        if local is not None:
-            local.attach(h, owner)
-        _check_probe_deadline(deadline)
-        _authenticate_hub(h, probe=True)
-        return h.user, h.rtt_s
+        try:
+            if local is not None:
+                local.attach(h, owner)
+            _check_probe_deadline(deadline)
+            _authenticate_hub(h, probe=True)
+            return h.user, h.rtt_s
+        except (Exception, KeyboardInterrupt) as exc:
+            # managed_hub may block in close() until the parent kills us.
+            _record_probe_failure(status, exc)
+            raise
 
 
-def _probe_worker(sender, resolved, budget, deadline, local=None, *, scratch=None):
+def _probe_worker(
+    sender, resolved, budget, deadline, local=None, *, scratch=None, status=None
+):
     if scratch is not None:
         # Only set this in the isolated child. The parent removes unfinished
         # SDK setup directories even if the constructor must be killed.
         tempfile.tempdir = scratch
     with sender:
         try:
-            user, rtt = _probe_identity(resolved, budget, deadline, local)
+            user, rtt = _probe_identity(resolved, budget, deadline, local, status)
             result = 0, user, rtt, ()
         except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - only send classified SDK errors
+            _record_probe_failure(status, exc)
             error = classify_error(exc)
             if is_interrupted(exc) and error.exit_code != ExitCode.INTEGRITY:
                 # A wrapped interrupt must stop selection even with a healthy peer.
@@ -318,7 +339,7 @@ def _use_local_probe():
     )
 
 
-def _start_probe(resolved, budget, deadline, waiting, threads):
+def _start_probe(resolved, budget, deadline, waiting, threads, processes):
     _check_probe_deadline(deadline)
     receiver, sender = multiprocessing.Pipe(duplex=False)
     waiting.enter_context(receiver)
@@ -328,19 +349,24 @@ def _start_probe(resolved, budget, deadline, waiting, threads):
         # SDK imports, constructors and DNS may all ignore socket timeouts.
         # Spawn passes only this site's profile through a private pipe.
         with sender:
+            status = multiprocessing.RawArray("B", 1)
             scratch = waiting.enter_context(tempfile.TemporaryDirectory())
             process = multiprocessing.get_context("spawn").Process(
-                target=_probe_worker, args=args, kwargs={"scratch": scratch}
+                target=_probe_worker,
+                args=args,
+                kwargs={"scratch": scratch, "status": status},
             )
-            waiting.callback(_reap_probe, process)
+            processes.callback(_reap_probe, process)
             _check_probe_deadline(deadline)
             process.start()
     else:
+        status = bytearray(1)
         local = _LocalProbe()
         waiting.push(local.close)
         worker = threading.Thread(
             target=_probe_worker,
             args=(*args, local),
+            kwargs={"status": status},
             daemon=True,
             name=f"whoami-{resolved.site}",
         )
@@ -351,7 +377,7 @@ def _start_probe(resolved, budget, deadline, waiting, threads):
             sender.close()
             raise
         threads.append(worker)
-    return receiver, local
+    return receiver, local, status
 
 
 def _join_probes(threads):
@@ -382,38 +408,63 @@ def _ready_probes(pending, deadline):
             yield reader, resolved, local
 
 
-def _probe_connections(config, candidates, budget, cleanup):
-    """Use one deadline. Promote ownership only for successful probes."""
+def _reconcile_probes(statuses, primary):
+    """Check terminal failures after reaping, even if a pipe reply was lost."""
+    codes = {status[0] for status in statuses}
+    if integrity_failure(primary):
+        return
+    if _PROBE_INTEGRITY in codes:
+        raise RelayError(7, "Probe integrity check failed") from primary
+    if _PROBE_INTERRUPTED in codes and not is_interrupted(primary):
+        raise KeyboardInterrupt from primary
+
+
+def _collect_probes(config, candidates, budget, waiting, processes):
     deadline = time.monotonic() + budget
-    pending, healthy, failures = {}, {}, {}
-    threads = []
+    pending, replies, failures = {}, [], {}
+    threads, statuses = [], []
+    waiting.callback(_join_probes, threads)
+    # LIFO ensures the last status check follows every kill and join.
+    processes.push(lambda _, exc, tb: _reconcile_probes(statuses, exc))
+    for site in candidates:
+        try:
+            _check_probe_deadline(deadline)
+            resolved = config.resolve(site)
+            reader, local, status = _start_probe(
+                resolved, budget, deadline, waiting, threads, processes
+            )
+            statuses.append(status)
+            pending[reader] = resolved, local
+        except Exception as exc:
+            if is_interrupted(exc):
+                raise
+            failures[site] = classify_error(exc)
+    for reader, resolved, local in _ready_probes(pending, deadline):
+        try:
+            user, rtt = _receive_probe(reader, resolved.site)
+        except RelayError as exc:
+            if is_interrupted(exc) or exc.exit_code == ExitCode.INTEGRITY:
+                raise
+            failures[resolved.site] = exc
+            continue
+        replies.append((resolved, local, user, rtt))
+    for resolved, _ in pending.values():
+        failures[resolved.site] = RelayError(6, "Probe timed out")
+    return replies, failures
+
+
+def _probe_connections(config, candidates, budget, cleanup):
+    """Keep local clients alive until all child processes have been checked."""
+    healthy = {}
     with ExitStack() as waiting:
-        waiting.callback(_join_probes, threads)
-        for site in candidates:
-            try:
-                _check_probe_deadline(deadline)
-                resolved = config.resolve(site)
-                reader, local = _start_probe(
-                    resolved, budget, deadline, waiting, threads
-                )
-                pending[reader] = resolved, local
-            except Exception as exc:
-                if is_interrupted(exc):
-                    raise
-                failures[site] = classify_error(exc)
-        for reader, resolved, local in _ready_probes(pending, deadline):
-            try:
-                user, rtt = _receive_probe(reader, resolved.site)
-            except RelayError as exc:
-                if is_interrupted(exc) or exc.exit_code == ExitCode.INTEGRITY:
-                    raise
-                failures[resolved.site] = exc
-                continue
+        with ExitStack() as processes:
+            replies, failures = _collect_probes(
+                config, candidates, budget, waiting, processes
+            )
+        for resolved, local, user, rtt in replies:
             h = _promote_probe(resolved, local, budget, cleanup)
             h.user, h.rtt_s = user, rtt
             healthy[h.site] = h
-        for resolved, _ in pending.values():
-            failures[resolved.site] = RelayError(6, "Probe timed out")
         sites = _probe_diagnostics(config, candidates, healthy, failures)
     return healthy, sites
 

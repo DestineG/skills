@@ -52,13 +52,12 @@ def _checked_stream(response, control, partial, size, expected, on_integrity=Non
     from modelscope_hub._download import _checkable_content_length
     from modelscope_hub.constants import DOWNLOAD_CHUNK_SIZE
 
-    def check(condition, message):
-        # File and response teardown can both block past the watchdog deadline.
+    def check_header(condition, message):
         if not condition and on_integrity is not None:
             on_integrity()
         require(condition, message, 7)
 
-    check(
+    check_header(
         response.status_code == 200 and "Content-Range" not in response.headers,
         "Unexpected partial download",
     )
@@ -66,22 +65,38 @@ def _checked_stream(response, control, partial, size, expected, on_integrity=Non
     if size is None:
         size = announced
     elif announced is not None:
-        check(announced == size, "Download size mismatch")
+        check_header(announced == size, "Download size mismatch")
     linked = response.headers.get("X-Linked-ETag", "").strip('"').lower()
     if expected is None and valid_sha(linked):
         expected = linked
     digest = hashlib.sha256() if expected else None
+
+    def verify_hash():
+        if digest is not None:
+            require(digest.hexdigest() == expected, "Download hash mismatch", 7)
+
     received = 0
     with partial.open("xb") as stream:
-        for chunk in control.chunks(response, DOWNLOAD_CHUNK_SIZE):
-            received += len(chunk)
-            check(size is None or received <= size, "Download size exceeded")
-            stream.write(chunk)
-            if digest is not None:
-                digest.update(chunk)
-        check(size is None or received == size, "Download size mismatch")
-        if digest is not None:
-            check(digest.hexdigest() == expected, "Download hash mismatch")
+        try:
+            if size == 0:
+                verify_hash()
+            for chunk in control.chunks(response, DOWNLOAD_CHUNK_SIZE):
+                received += len(chunk)
+                require(size is None or received <= size, "Download size exceeded", 7)
+                if digest is not None:
+                    digest.update(chunk)
+                if received == size:
+                    # The next read may time out or reveal excess bytes.
+                    verify_hash()
+                stream.write(chunk)
+            require(size is None or received == size, "Download size mismatch", 7)
+            if size is None:
+                verify_hash()
+        except Exception as exc:
+            # Both file and response teardown can block past the watchdog deadline.
+            if on_integrity is not None and integrity_failure(exc):
+                on_integrity()
+            raise
 
 
 def _strict_sdk_downloads(manager, on_integrity=None):
@@ -369,7 +384,10 @@ def _listing_page(response):
     }:
         raise RelayError(3, "Repository listing denied")
     require(
-        body.get("success", True) is True and code in (200, "200"),
+        body.get("success", True) is True
+        and code in (200, "200")
+        and not body.get("error")
+        and str(body.get("errorcode", "")).strip().upper() in ("", "0", "OK"),
         "Repository listing failed",
         6,
     )
@@ -417,7 +435,7 @@ def _listing_item(raw):
         size = int(size)
     lfs = fields.get("lfs")
     return SimpleNamespace(
-        path=fields.get("path", fields.get("name")),
+        path=fields.get("path"),
         type=fields.get("type") or "blob",
         size=size,
         sha256=fields.get("sha256"),
@@ -502,14 +520,18 @@ class Hub:
         self.verify_repo(repo, visibility)
         return created
 
-    def upload(self, repo, path, source, visibility):
+    def upload(self, repo, path, source, visibility, *, on_dispatch=None):
         self.verify_repo(repo, visibility)
         uploader = self.api.uploader
         require(
             hasattr(uploader, "_create_repo_fn"), "Unsupported SDK auto-create hook"
         )
         uploader._create_repo_fn = None
-        self.api.upload_file(
+        upload = self.api.upload_file
+        require(callable(upload), "Unsupported SDK upload method")
+        if on_dispatch is not None:
+            on_dispatch()
+        upload(
             repo_id=repo,
             repo_type="dataset",
             path_or_fileobj=source,

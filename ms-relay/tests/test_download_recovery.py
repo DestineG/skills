@@ -84,6 +84,63 @@ def test_unlock_failure_preserves_integrity(
     dual_store.apis["ai"].download_file.assert_not_called()
 
 
+@pytest.fixture
+def failed_unlock(monkeypatch):
+    lock = transfer.push_lock
+
+    @contextmanager
+    def fail(folder, *, operation):
+        with lock(folder, operation=operation):
+            yield
+        raise TimeoutError
+
+    monkeypatch.setattr(transfer, "push_lock", fail)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_completed_pull_survives_unlock_failure(
+    dual_store, original, pull_options, capsys, failed_unlock, version
+):
+    sha = digest(dual_store.data["manifest.json"])
+    if version == 1:
+        pull_options[-1] = original
+        pull_options.extend(["--clean", "--yes"])
+    result = failure(capsys, *pull_options, rc=6)
+    data = result["data"]
+    assert not result["error"]["retryable"]
+    assert data["cleanup_error"]["class"] == "TRANSIENT"
+    assert data["schema_version"] == version and data["manifest_sha256"] == sha
+    assert data["restored"] == 2 and (pull_options[1] / "a").read_bytes() == b"alpha"
+    if version == 1:
+        assert data["clean"]["repo_deleted"]
+    else:
+        assert data["sites"]["cn"]["error"]["class"] == "TRANSIENT"
+        assert "failover" not in data
+    dual_store.apis["ai"].download_file.assert_not_called()
+
+
+def test_completed_push_survives_unlock_failure(store, src, capsys, failed_unlock):
+    args = ["push", src, "--transfer-id", "demo", "--consume"]
+    result = failure(capsys, *args, rc=6)
+    data = result["data"]
+    assert not result["error"]["retryable"]
+    assert data["cleanup_error"]["class"] == "TRANSIENT"
+    assert data["manifest_sha256"] == digest(store.data["manifest.json"])
+    assert data["consumed_files"] == ["a", "manifest.json"]
+    assert not list(src.iterdir())
+
+
+@pytest.mark.parametrize("operation", ["push", "pull"])
+def test_staging_contention_has_no_cleanup_report(tmp_path, operation):
+    with (
+        transfer.push_lock(tmp_path, operation=operation),
+        pytest.raises(RelayError) as caught,
+        transfer.staging_lock(tmp_path, operation=operation, result={}),
+    ):
+        pytest.fail("Contending lock was granted")
+    assert caught.value.exit_code == 8 and caught.value.data is None
+
+
 @pytest.mark.parametrize("version", [1, 2])
 def test_verified_report_survives_owned_shard_cleanup_failure(
     dual_store, original, pull_options, capsys, monkeypatch, version

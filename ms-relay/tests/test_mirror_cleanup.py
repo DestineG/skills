@@ -18,7 +18,7 @@ from ms_relay.errors import RelayError
 from ms_relay.manifest import digest
 
 
-def omit_identity(api, path):
+def omit_identity(api, path, etag=None):
     listing = api.list_repo_files.side_effect
 
     def list_files(**kw):
@@ -26,6 +26,7 @@ def omit_identity(api, path):
         for item in items:
             if item.path == path:
                 item.sha256 = None
+                item.etag = etag
         return items
 
     api.list_repo_files.side_effect = list_files
@@ -58,9 +59,12 @@ def test_files_only_preflight_locks_action_and_boilerplate_digest(
     assert_no_deletion(dual_store)
 
 
+@pytest.mark.parametrize("etag", [None, True, "   ", 'W/"same"'])
 @pytest.mark.parametrize("flags", [[], ["--files-only"]])
-def test_immediate_predelete_rehash_blocks_unidentified_swap(cli, store, pushed, flags):
-    omit_identity(store.api, FIRST)
+def test_immediate_predelete_rehash_blocks_unidentified_swap(
+    cli, store, pushed, flags, etag
+):
+    omit_identity(store.api, FIRST, etag)
 
     def swap_after_read(**kw):
         path = store.download(**kw)
@@ -157,15 +161,16 @@ def test_lost_repo_ack_confirms_absence_but_stops(dual_store, mirror, capsys):
     assert set(dual_store.repos) == {AI}
 
 
+@pytest.mark.parametrize("etag", [None, True, "   ", 'W/"same"'])
 @pytest.mark.parametrize("survivor", ["manifest.json", FIRST])
 def test_lost_ack_keeps_identityless_replacement_uncertain(
-    dual_store, mirror, capsys, survivor
+    dual_store, mirror, capsys, survivor, etag
 ):
     api = dual_store.api
     if survivor == "manifest.json":
         # Resume a cleanup that already deleted the payloads.
         dual_store.data = {survivor: dual_store.data[survivor]}
-    omit_identity(api, survivor)
+    omit_identity(api, survivor, etag)
     replacement = b"x" * len(dual_store.data[survivor])
 
     def replace_and_disconnect(**kw):

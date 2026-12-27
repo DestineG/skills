@@ -62,6 +62,10 @@ def _response(request, body, status=200):
     [
         {"Success": False, "Code": 503, "Data": None},
         {"Success": False, "Data": []},
+        {"Error": "OperationNotAllowed", "Data": []},
+        {"ErrorCode": 10020301011, "Data": {"Files": []}},
+        {"success": True, "error_code": "QuotaLimitExceed", "data": []},
+        {"Success": True, "Error": {"Code": "Unavailable"}, "Data": []},
         {"success": True, "code": "503", "data": {"files": []}},
         {"Success": True, "Code": 200, "Data": None},
         {"Data": {}},
@@ -103,6 +107,8 @@ def test_failed_second_page_never_returns_a_partial_listing(sdk, bad):
         (200, {"Success": 1, "success": True, "Data": []}, False),
         (200, b'{"Data":{"Files":[{}],"Files":[]}}', False),
         (200, {"Data": [{"Type": "tree"}]}, False),
+        (200, {"Data": [{"Type": "blob", "Name": "manifest.json"}]}, False),
+        (200, {"Data": [{"Type": "tree", "Name": "data"}]}, False),
         (200, {"Data": [{"Type": "tree", "Path": 42}]}, False),
         (200, {"Data": [{"Type": "tree", "Path": " "}]}, False),
         (200, {"Data": [{"Type": "blob", "Path": []}]}, False),
@@ -124,6 +130,15 @@ def test_incomplete_or_ambiguous_listing_cannot_prove_absence(
         client.files(REPO)
     assert caught.value.exit_code == 6
     send.assert_called_once()
+
+
+@pytest.mark.parametrize("code", [0, "0", "OK"])
+def test_recursive_listing_uses_full_path_with_success_fields(sdk, code):
+    client, send = sdk
+    entry = {"Name": "000000.part", "Path": FIRST, "Size": 5}
+    body = {"Error": "", "ErrorCode": code, "Data": {"Files": [entry]}}
+    send.side_effect = lambda request, **kwargs: _response(request, body)
+    assert list(client.files(REPO)) == [FIRST]
 
 
 def test_tree_and_file_cannot_claim_the_same_path(sdk):

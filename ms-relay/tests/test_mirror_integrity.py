@@ -143,8 +143,9 @@ def test_whitespace_only_credentials_do_not_block_text(
     assert dual_store.repos[AI][FIRST] == payload
 
 
+@pytest.mark.parametrize("etag", [None, True, "   ", 'W/"same"'])
 def test_post_publication_rehash_detects_same_size_replacement(
-    dual_store, original, tmp_path, capsys
+    dual_store, original, tmp_path, capsys, etag
 ):
     api = dual_store.apis["ai"]
     listing = api.list_repo_files.side_effect
@@ -156,6 +157,7 @@ def test_post_publication_rehash_detects_same_size_replacement(
         for item in items:
             if item.path == FIRST:
                 item.sha256 = None
+                item.etag = etag
                 item.revision = "master"
         return items
 

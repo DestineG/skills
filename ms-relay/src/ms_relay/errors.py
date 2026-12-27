@@ -27,6 +27,9 @@ _RETRYABLE_CLASSES = {
     ErrorClass.TRANSIENT,
     ErrorClass.WAIT_TIMEOUT,
 }
+TEARDOWN_KEYS = frozenset(
+    {"cleanup_error", "cleanup_errors", "close_errors", "unreaped"}
+)
 
 
 def _unresolved_cleanup(data):
@@ -37,11 +40,7 @@ def _unresolved_cleanup(data):
         if not isinstance(report, dict) or id(report) in seen:
             continue
         seen.add(id(report))
-        if (
-            report.get("unresolved_cleanup")
-            or {"cleanup_error", "cleanup_errors", "close_errors", "unreaped"}
-            & report.keys()
-        ):
+        if report.get("unresolved_cleanup") or TEARDOWN_KEYS & report.keys():
             return True
         # Some aggregates retain only error_details(). A normally retryable
         # class with retryable=False carries the same teardown restriction.
@@ -50,7 +49,10 @@ def _unresolved_cleanup(data):
             and report.get("class") in _RETRYABLE_CLASSES
         ):
             return True
-        pending.extend((report.get("clean"), report.get("error")))
+        pending.extend(
+            report.get(key)
+            for key in ("clean", "error", "rollback", "confirmation_error")
+        )
         sites = report.get("sites")
         if isinstance(sites, dict):
             pending.extend(sites.values())
@@ -120,6 +122,9 @@ class SecretRedactor:
                 self.check(v)
 
 
+_URL = re.compile(r"""(?i)https?://[^\s<>"']+""")
+
+
 def http_status(exc, *, structured_only=False):
     code = getattr(exc, "status_code", None) or getattr(
         getattr(exc, "response", None), "status_code", None
@@ -129,7 +134,8 @@ def http_status(exc, *, structured_only=False):
     if structured_only:
         return None
     m = re.search(
-        r"(?i)(?:HTTP(?: error)?\s+|status(?:_code)?[=: ]+|\[)([45]\d\d)\b", str(exc)
+        r"(?i)(?:HTTP(?: error)?\s+|status(?:_code)?[=: ]+|\[)([45]\d\d)\b",
+        _URL.sub("", str(exc)),
     )
     return int(m[1]) if m else None
 
@@ -137,28 +143,41 @@ def http_status(exc, *, structured_only=False):
 _DENIAL = re.compile(
     r"(?i)operation[\s_-]*not[\s_-]*allowed|(?:access|permission)[\s_-]*denied"
     r"|forbidden|(?:un|not[\s_-]*)authori[sz]ed|invalid[\s_-]*authentication"
+    r"|not[\s_-]*logged[\s_-]*in|unauthenticated|(?:login|authentication) required"
     r"|(?:no|insufficient|not have)[\s_-]*permissions?"
     r"|\b(?:401|403|10020301011|10010103009|E300[12])\b"
-    r"|无权限|没有权限|权限不足|拒绝访问|无权访问"
+    r"|无权限|没有权限|权限不足|拒绝访问|无权访问|未登录|请先登录"
 )
+_MESSAGE_FIELDS = {"error", "errors", "message", "msg", "detail", "details", "reason"}
+
+
+def _response_codes(body):
+    """Inspect response fields without treating echoed request URLs as denials."""
+    pending, seen = [("message", body)], set()
+    while pending:
+        field, value = pending.pop()
+        if isinstance(value, (dict, list)):
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            if isinstance(value, dict):
+                pending.extend((str(k).casefold(), v) for k, v in value.items())
+            else:
+                pending.extend((field, item) for item in value)
+        elif field in ("code", "error_code", "errorcode"):
+            yield value
+        elif field in _MESSAGE_FIELDS and _DENIAL.search(_URL.sub("", str(value))):
+            # Free text only vetoes absence. Never authorize a fallback or
+            # classify credentials or quota from a substring in a message.
+            yield "OperationNotAllowed"
 
 
 def structured_codes(exc):
     # SDK exception text includes the request URL, which can contain any code.
     body = getattr(exc, "response_body", None)
     codes = [getattr(exc, "error_code", None), getattr(exc, "code", None)]
-    if isinstance(body, dict):
-        for key, value in body.items():
-            field = str(key).casefold()
-            if field in ("code", "error_code", "errorcode"):
-                codes.append(value)
-            elif field in ("error", "message", "msg", "detail") and _DENIAL.search(
-                str(value)
-            ):
-                # A message can veto absence, but cannot authorize delete
-                # fallback or change the quota/authentication classification.
-                codes.append("OperationNotAllowed")
-    return {str(code) for code in codes if code is not None}
+    codes.extend(_response_codes(body))
+    return {str(code).strip() for code in codes if code is not None}
 
 
 AUTH_CODES = {"10010103009", "InvalidAuthentication"}
@@ -174,9 +193,11 @@ QUOTA_CODES = {
 }
 
 
-def quota_error(exc):
-    return "QuotaExceeded" in type(exc).__name__ or bool(
-        QUOTA_CODES & structured_codes(exc)
+def quota_error(exc, *, chained=False):
+    errors = _exception_graph(exc) if chained else (exc,)
+    return any(
+        "QuotaExceeded" in type(e).__name__ or QUOTA_CODES & structured_codes(e)
+        for e in errors
     )
 
 
@@ -196,7 +217,7 @@ def auth_rejected(exc):
 def _absence_result(exc):
     # SDK business codes can override HTTP 404. Do not turn an ambiguous
     # response (especially a private repository denial) into proof of deletion.
-    codes = {value.strip() for value in structured_codes(exc)}
+    codes = structured_codes(exc)
     if codes - {"404", "ResourceNotFound", "E3020", "E9001"}:
         return False
     if type(exc).__name__ in (
@@ -217,15 +238,19 @@ def _absence_result(exc):
     return status == 404 or type(exc).__name__ == "NotExistError"
 
 
-def forbidden(exc, *, structured_only=False):
-    status = http_status(exc, structured_only=structured_only)
+def _permission_denied(exc, status):
     if status == 404 or (status is not None and status >= 500):
         return False
-    return not quota_error(exc) and (
+    return (
         status == 403
         or type(exc).__name__ == "PermissionDeniedError"
         or (status in (None, 400) and "10020301011" in structured_codes(exc))
     )
+
+
+def forbidden(exc, *, structured_only=False):
+    status = http_status(exc, structured_only=structured_only)
+    return _permission_denied(exc, status) and not quota_error(exc, chained=True)
 
 
 def _exception_graph(exc):
@@ -289,16 +314,19 @@ def classify_error(exc, *, chained=True):
         return exc
     s = http_status(exc)
     kind = type(exc).__name__
-    return RelayError(_error_code(exc, s), f"{kind} (HTTP {s})" if s else kind)
+    return RelayError(
+        _error_code(exc, s, chained=chained), f"{kind} (HTTP {s})" if s else kind
+    )
 
 
-def _error_code(exc, s):
+def _error_code(exc, s, *, chained):
     kind = type(exc).__name__
     if _is_integrity_error(exc):
         return 7
-    if quota_error(exc):
+    denied = _permission_denied(exc, s)
+    if quota_error(exc, chained=chained and denied):
         return 4
-    if forbidden(exc) or auth_rejected(exc):
+    if denied or auth_rejected(exc):
         return 3
     if s == 404 or kind == "NotExistError":
         return 5

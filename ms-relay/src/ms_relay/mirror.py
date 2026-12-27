@@ -6,6 +6,7 @@ from copy import copy, deepcopy
 
 from .config import MIB, SITES
 from .errors import (
+    TEARDOWN_KEYS,
     RelayError,
     classify_error,
     cleanup_failure,
@@ -331,14 +332,23 @@ class _ReplicaInventory:
 def _copy_part(a, src, dst, original, p, m, stage, inventory, check):
     repo, name = m["repo_id"], p["remote_path"]
     source = original["parts"][p["index"]]
+
+    def on_dispatch():
+        # The SDK may commit this part even if it never returns an acknowledgement.
+        inventory.written[name] = dict(p, state="uploaded")
+
     with _attempt_folder(stage) as folder:
         path = folder / "part"
         stage_part(a, src, original["repo_id"], source, folder, path)
         check(path, source)
         p.update(sha256=source["sha256"])
-        # Remember an attempted write even if the SDK loses its acknowledgement.
-        inventory.written[name] = dict(p, state="uploaded")
-        retry(lambda: dst.upload(repo, name, path, m["visibility"]), a.retries, True)
+        retry(
+            lambda: dst.upload(
+                repo, name, path, m["visibility"], on_dispatch=on_dispatch
+            ),
+            a.retries,
+            True,
+        )
         with inventory.confirm_write(dst, repo, name, a.retries) as tree:
             require(present(p, tree), "Uploaded part not confirmed", 7)
         p.update(state="uploaded", uploaded_at=now())
@@ -413,10 +423,17 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
         try:
             _rollback(a, dst, m, stage, inventory, rollback)
         except (Exception, KeyboardInterrupt) as cleanup:  # noqa: BLE001 - keep the primary error
-            rollback["error"] = error_details(classify_error(cleanup))
+            rollback_error = classify_error(cleanup)
+            rollback.update(
+                error=error_details(rollback_error), unresolved_cleanup=True
+            )
+            details = rollback_error.data or {}
+            rollback.update(
+                {key: details[key] for key in TEARDOWN_KEYS & details.keys()}
+            )
             # Keep a definitive upload rejection. A cancelled rollback must
             # never leave the operation eligible for automatic retry.
-            if error.retryable and is_interrupted(cleanup):
+            if error.exit_code in (4, 6, 10) and is_interrupted(cleanup):
                 cleanup_failure(error, cleanup)
     if error is primary:
         raise primary

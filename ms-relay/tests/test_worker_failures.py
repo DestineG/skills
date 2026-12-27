@@ -1,7 +1,10 @@
 """Failure precedence when a download is stopped or its resources are closed."""
 
+import gzip
+import io
 import multiprocessing
 import threading
+import zlib
 from concurrent.futures import CancelledError
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -10,6 +13,7 @@ import pytest
 import requests
 from conftest import FIRST, REPO, SECOND, TOKEN, TOKENS, failure
 from modelscope_hub import _download
+from urllib3.exceptions import DecodeError
 
 from ms_relay import hub, transfer
 from ms_relay.config import ResolvedSite
@@ -184,7 +188,34 @@ def test_v1_wrapped_interrupt_reclaims_owned_shards(store, original, tmp_path, c
     assert not list(stage.rglob("000000"))
 
 
-@pytest.mark.parametrize("worker", ["unreaped", "close", "injected"])
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, _interrupt])
+def test_v1_integrity_wins_but_peer_interrupt_still_reclaims_shard(
+    cli, src, store, tmp_path, capsys, interrupt
+):
+    (src / "third").write_bytes(b"third")
+    cli("push", src, "--transfer-id", "demo")
+    failures = threading.Barrier(2)
+
+    def download(**kwargs):
+        name = kwargs["file_path"]
+        if name in ("manifest.json", FIRST):
+            return store.download(**kwargs)
+        # With two workers, the first part is published before both can get here.
+        failures.wait(5)
+        if name == SECOND:
+            raise EOFError
+        raise interrupt()
+
+    store.api.download_file.side_effect = download
+    stage = tmp_path / "stage"
+    args = ["pull", REPO, tmp_path / "out", "--tmp-dir", stage, "--workers", 2]
+    result = failure(capsys, *args, "--retries", 0, rc=7)
+    assert result["error"]["class"] == "INTEGRITY"
+    assert ("download", FIRST) in store.events
+    assert not list(stage.rglob("000000"))
+
+
+@pytest.mark.parametrize("worker", ["unreaped", "close", "injected", "folder"])
 def test_cancelled_sibling_reports_actual_teardown_failure(tmp_path, worker):
     started = threading.Barrier(2)
     cancelled = threading.Event()
@@ -197,6 +228,12 @@ def test_cancelled_sibling_reports_actual_teardown_failure(tmp_path, worker):
         started.wait(5)
         if index == 0:
             raise TimeoutError()
+        if worker == "folder":
+            with (
+                patch.object(transfer.shutil, "rmtree", side_effect=PermissionError),
+                transfer._attempt_folder(tmp_path),
+            ):
+                monitor(None)
         if worker == "injected":
             client = SimpleNamespace(
                 download=Mock(side_effect=CancelledError()),
@@ -254,6 +291,33 @@ def test_sibling_cancellation_cannot_hide_a_decisive_cause(cause, expected):
     assert transfer.classify_error(caught.value).exit_code == expected
 
 
+@pytest.mark.parametrize("failure", [EOFError(), gzip.BadGzipFile(), b"extra"])
+def test_stream_integrity_marked_before_file_close(failure):
+    stream = io.BytesIO()
+    partial = Mock()
+    partial.open.return_value = stream
+    response = SimpleNamespace(status_code=200, headers={})
+    marked = []
+
+    def chunks(response, chunk_size):
+        yield b"ok"
+        if isinstance(failure, Exception):
+            raise failure
+        yield failure
+
+    with pytest.raises((EOFError, gzip.BadGzipFile, RelayError)) as caught:
+        hub._checked_stream(
+            response,
+            SimpleNamespace(chunks=chunks),
+            partial,
+            2,
+            digest(b"ok"),
+            lambda: marked.append(stream.closed),
+        )
+    assert hub.classify_error(caught.value).exit_code == 7
+    assert marked == [False] and stream.closed
+
+
 def _blocked_response_child(settings, repo, name, folder, part, workers):
     """Run the installed SDK in the worker with a completely offline transport."""
     ready, mismatch = settings
@@ -261,6 +325,12 @@ def _blocked_response_child(settings, repo, name, folder, part, workers):
     def block():
         ready.set()
         threading.Event().wait(30)
+
+    def chunks(chunk_size):
+        if mismatch == "decode":
+            raise DecodeError() from zlib.error()
+        yield b"x" * part["size_bytes"]
+        raise TimeoutError()
 
     def send(self, request, **kwargs):
         response = requests.Response()
@@ -270,6 +340,8 @@ def _blocked_response_child(settings, repo, name, folder, part, workers):
         response.headers["Content-Length"] = str(len(response._content))
         response._content_consumed = True
         response.close = block
+        if mismatch in ("decode", "hash_then_timeout"):
+            response.iter_content = chunks
         return response
 
     with (
@@ -283,7 +355,7 @@ def _blocked_response_child(settings, repo, name, folder, part, workers):
         )
 
 
-@pytest.mark.parametrize("mismatch", ["size", "hash"])
+@pytest.mark.parametrize("mismatch", ["size", "hash", "hash_then_timeout", "decode"])
 def test_corruption_published_before_blocked_response_close(
     dual_store, mirror, tmp_path, capsys, monkeypatch, mismatch
 ):
