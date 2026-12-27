@@ -154,6 +154,12 @@ def receipt(m, sha):
 
 def read_locator(path, *, resume=False, legacy=False):
     """Return (location, receipt), with no single location for a v2 mirror."""
+    entries, mirror = read_receipt_entries(path, resume=resume, legacy=legacy)
+    return (None, mirror) if mirror else next(iter(entries.values()))
+
+
+def read_receipt_entries(path, *, resume=False, legacy=False):
+    """Keep the location and receipt validated together for each site."""
     try:
         file = checked(path)
         if not file.exists():
@@ -168,10 +174,11 @@ def read_locator(path, *, resume=False, legacy=False):
     version = obj.get("schema_version")
     require(type(version) is int and version in (1, 2), "Unsupported schema", 7)
     if version == 2:
-        mirror = validate_mirror(obj)
+        entries = _mirror_entries(obj)
         require(not resume, "Cannot resume a push from a mirror receipt")
-        return None, mirror
-    return validate_receipt(obj, resume=resume, legacy=legacy)
+        return entries, obj
+    loc, entry = validate_receipt(obj, resume=resume, legacy=legacy)
+    return {loc["site"]: (loc, entry)}, None
 
 
 def validate_receipt(obj, *, resume=False, legacy=False):
@@ -219,6 +226,11 @@ def _receipt_timestamp(value):
 
 def validate_mirror(obj: dict) -> MirrorReceipt:
     """Check every endpoint locally, including sites the caller will not use."""
+    _mirror_entries(obj)
+    return obj
+
+
+def _mirror_entries(obj):
     require(
         isinstance(obj, dict)
         and type(obj.get("schema_version")) is int
@@ -244,6 +256,7 @@ def validate_mirror(obj: dict) -> MirrorReceipt:
         isinstance(endpoints, dict) and endpoints and endpoints.keys() <= SITES.keys(),
         "Invalid mirror endpoints",
     )
+    entries = {}
     for site, entry in endpoints.items():
         loc, r = validate_receipt(entry)
         require(
@@ -252,7 +265,8 @@ def validate_mirror(obj: dict) -> MirrorReceipt:
             and r["total_source_bytes"] == obj["total_source_bytes"],
             "Mirror endpoint mismatch",
         )
-    return obj
+        entries[site] = loc, r
+    return entries
 
 
 def auto_mode(kind, files):

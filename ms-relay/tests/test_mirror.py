@@ -1090,3 +1090,364 @@ def test_local_guardrails_never_switch_site(
     cli("pull", dest, "--from-receipt", mirror, *flags, rc=8)
     dual_store.apis["ai"].download_file.assert_not_called()
     assert not (dest / "manifest.json").exists()
+
+
+def test_corrupt_hashless_target_never_publishes_complete(
+    dual_store, original, tmp_path, capsys
+):
+    api = dual_store.apis["ai"]
+    omit_hashes(api)
+    upload = api.upload_file.side_effect
+    published = []
+
+    def corrupt(**kw):
+        upload(**kw)
+        if kw["path_in_repo"] == SECOND:
+            dual_store.repos[AI][SECOND] = b"x" * len(dual_store.repos[AI][SECOND])
+        if kw["path_in_repo"] == "manifest.json":
+            published.append(json.loads(kw["path_or_fileobj"])["state"])
+
+    api.upload_file.side_effect = corrupt
+    path = tmp_path / "result.json"
+    data = failed_data(
+        capsys,
+        "replicate",
+        "--from-receipt",
+        original,
+        "--to",
+        "ai",
+        "--receipt-out",
+        path,
+        "--retries",
+        0,
+        rc=7,
+    )
+    assert set(published) == {"in_progress"}
+    assert json.loads(dual_store.repos[AI]["manifest.json"])["state"] == "in_progress"
+    assert data["rollback"]["error"]["class"] == "GUARDRAIL"
+    assert_no_deletion(dual_store)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("when", ["during_readback", "after_publication", "final_read"])
+def test_replicate_rechecks_target_inventory(cli, dual_store, original, tmp_path, when):
+    api = dual_store.apis["ai"]
+    omit_hashes(api)
+    listing = api.list_repo_files.side_effect
+    download = api.download_file.side_effect
+    replaced = False
+    complete_reads = 0
+
+    def with_ids(**kw):
+        items = listing(**kw)
+        for item in items:
+            if item.path == FIRST:
+                item.blob_id = "new" if replaced else "original"
+        return items
+
+    def change_earlier_part(**kw):
+        nonlocal replaced, complete_reads
+        path = download(**kw)
+        if when == "during_readback" and kw["file_path"] == SECOND:
+            dual_store.repos[AI].pop(FIRST, None)
+        if (
+            kw["file_path"] == "manifest.json"
+            and json.loads(path.read_bytes())["state"] == "complete"
+        ):
+            complete_reads += 1
+            replaced = when == "after_publication" or complete_reads >= 2
+        return path
+
+    api.list_repo_files.side_effect = with_ids
+    api.download_file.side_effect = change_earlier_part
+    dest = tmp_path / "new.json"
+    cli(
+        "replicate",
+        "--from-receipt",
+        original,
+        "--to",
+        "ai",
+        "--receipt-out",
+        dest,
+        rc=7,
+    )
+    assert not dest.exists()
+    if when != "during_readback":
+        assert replaced
+        assert_no_deletion(dual_store)
+
+
+def test_replicate_blocks_credential_digest_before_mutation(
+    cli, dual_store, src, tmp_path
+):
+    raw = b'endpoint="auto"\n'
+    (src / "a").write_bytes(raw)
+    path = push_receipt(cli, dual_store, src, tmp_path, "cn")
+    cfg = tmp_path / "new-config"
+    cfg.write_bytes(raw)
+    cli("replicate", "--from-receipt", path, "--to", "ai", "--config", cfg, rc=8)
+    dual_store.apis["ai"].create_repo.assert_not_called()
+    dual_store.apis["ai"].upload_file.assert_not_called()
+    assert dual_store.events == [("download", "manifest.json")]
+
+
+@pytest.mark.parametrize(
+    "payload", ["raw", "split", "tar", "gzip", "zstd", "config", "encoded"]
+)
+def test_replicate_scans_payload_before_upload(cli, dual_store, tmp_path, payload):
+    secret = b"never+publish/credential"
+    needle = secret
+    if payload == "config":
+        needle = b'endpoint="auto"\n'
+    if payload == "encoded":
+        needle = b"never%2Bpublish%2Fcredential"
+    source = tmp_path / "file"
+    prefix = b"x" * ((1 << 20) - 7) if payload == "split" else b"prefix"
+    source.write_bytes(prefix + needle + b"suffix")
+    opts = ["--part-size", "1MiB"]
+    if payload in ("tar", "gzip", "zstd"):
+        opts += [
+            "--mode",
+            "pack",
+            "--compress",
+            "none" if payload == "tar" else payload,
+        ]
+    path = push_receipt(cli, dual_store, source, tmp_path, "cn", *opts)
+    # Simulate a receiver whose local credentials differ from the uploader.
+    legacy = tmp_path / ".config" / "ms-relay" / "token.txt"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(secret)
+    args = []
+    if payload == "config":
+        cfg = tmp_path / "settings"
+        cfg.write_bytes(needle)
+        args = ["--config", cfg]
+    error = cli("replicate", "--from-receipt", path, "--to", "ai", *args, rc=8)
+    assert "Credential embedded" in error["message"]
+    assert all(
+        name == "manifest.json"
+        for op, name in dual_store.site_events["ai"]
+        if op == "upload"
+    )
+    assert AI not in dual_store.repos
+
+
+@pytest.mark.parametrize(
+    "flag", ["--namespace", "--repo", "default_repo", "--transfer-id"]
+)
+def test_replicate_checks_target_options_locally(
+    cli, dual_store, original, tmp_path, flag
+):
+    cfg = tmp_path / "settings"
+    cfg.write_text('[sites.ai]\ndefault_repo="bad"')
+    args = [flag, "bad/name/path"]
+    if flag == "default_repo":
+        args = ["--config", cfg]
+    if flag == "--transfer-id":
+        legacy = tmp_path / ".config" / "ms-relay" / "token.txt"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_bytes(b"private-key")
+        args = [flag, "private-key"]
+    cli("replicate", "--from-receipt", original, "--to", "ai", *args, rc=8)
+    assert not dual_store.calls
+
+
+def test_replicate_preview_checks_visibility(cli, dual_store, original):
+    api = dual_store.apis["ai"]
+    api.get_repo.side_effect = lambda repo_id, repo_type: SimpleNamespace(
+        repo_id=repo_id, visibility="public"
+    )
+    args = ["replicate", "--from-receipt", original, "--dry-run", "--to", "ai"]
+    cli(*args, rc=8)
+    api.get_repo.side_effect = HTTP(404)
+    assert cli(*args)["dry_run"]
+    api.create_repo.assert_not_called()
+    api.upload_file.assert_not_called()
+
+
+def test_status_leaves_hashless_parts_unverified(cli, dual_store, mirror):
+    omit_hashes(dual_store.apis["ai"])
+    dual_store.repos[AI][FIRST] = b"other"
+    report = cli("status", "--from-receipt", mirror)
+    ai = report["sites"]["ai"]
+    assert not ai["complete"] and not ai["missing_parts"]
+    assert ai["unverified_parts"] == [0, 1]
+    assert report["any_complete"] and not report["all_complete"]
+    assert dual_store.site_events["ai"] == [("download", "manifest.json")]
+
+
+@pytest.mark.parametrize(
+    "failure,code",
+    [(TimeoutError, 6), (KeyboardInterrupt, 1), (EOFError, 7), (PermissionError, 8)],
+)
+def test_destructive_failure_skips_remaining_sites(
+    dual_store, mirror, capsys, failure, code
+):
+    dual_store.api.delete_repo.side_effect = failure
+    result = failed_data(
+        capsys, "clean", "--from-receipt", mirror, "--site", "all", "--yes", rc=code
+    )
+    assert result["selected_sites"] == ["cn", "ai"]
+    assert result["partial_site_cleanup"] and result["skipped_sites"] == ["ai"]
+    assert result["sites"]["cn"]["deletion_unconfirmed"]
+    assert result["deletion_unconfirmed"] and result["sites"]["ai"]["skipped"]
+    assert result["deleted_count"] == 0
+    dual_store.apis["ai"].delete_repo.assert_not_called()
+    dual_store.apis["ai"].delete_files.assert_not_called()
+
+
+@pytest.mark.parametrize("cmd", ["status", "clean"])
+def test_interrupt_overrides_previous_transient(cli, dual_store, mirror, cmd):
+    dual_store.api.whoami.side_effect = TimeoutError
+    dual_store.apis["ai"].download_file.side_effect = KeyboardInterrupt
+    error = cli(cmd, "--from-receipt", mirror, rc=1)
+    assert error["class"] == "UNKNOWN" and not error["retryable"]
+    assert_no_deletion(dual_store)
+
+
+def test_pull_reports_broken_explicit_credential(cli, dual_store, mirror, tmp_path):
+    args = ["pull", tmp_path / "out", "--from-receipt", mirror]
+    data = cli(*args, "--token-file-cn", tmp_path / "missing")
+    assert data["sites"]["cn"]["error"]["class"] == "AUTH"
+    assert data["sites"]["cn"]["token_source"] == "--token-file-cn"
+    assert data["selection_reason"] == "fallback_only_healthy"
+    assert dual_store.calls == [("ai", TOKENS["ai"])]
+    single = cli(*args, "--endpoint", "ai")
+    assert single["sites"]["ai"].keys() == data["sites"]["ai"].keys()
+    assert single["sites"]["ai"]["username"] == "bob"
+
+
+def test_clean_failure_preserves_successful_failover(
+    dual_store, mirror, capsys, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(hub, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    dual_store.api.download_file.side_effect = HTTP(404)
+    dual_store.apis["ai"].delete_repo.side_effect = TimeoutError
+    dest = tmp_path / "out"
+    dest.mkdir()
+    (dest / "a").write_bytes(b"alpha")
+    report = failed_data(
+        capsys,
+        "pull",
+        dest,
+        "--from-receipt",
+        mirror,
+        "--clean",
+        "--yes",
+        "--site",
+        "ai",
+        "--retries",
+        0,
+        rc=6,
+    )
+    assert report["site"] == report["failover"]["to"] == "ai"
+    assert report["restored"] == report["skipped"] == 1
+    assert (dest / "manifest.json").read_bytes() == b"user payload"
+    assert report["clean"]["sites"]["ai"]["deletion_unconfirmed"]
+    assert report["clean"]["error"]["class"] == "TRANSIENT"
+
+
+def test_close_failures_preserve_replication_rollback(dual_store, original, capsys):
+    dual_store.repos[CN][FIRST] = b"other"
+    for api in dual_store.apis.values():
+        api.openapi._session.close.side_effect = TimeoutError
+    report = failed_data(
+        capsys,
+        "replicate",
+        "--from-receipt",
+        original,
+        "--to",
+        "ai",
+        "--retries",
+        0,
+        rc=7,
+    )
+    assert report["rollback"]["repo_deleted"] and report["target"]["site"] == "ai"
+    assert {e["site"] for e in report["close_errors"]} == {"cn", "ai"}
+    assert all(e["class"] == "TRANSIENT" for e in report["close_errors"])
+
+
+@pytest.mark.parametrize("cmd", ["pull", "status", "clean"])
+def test_close_failure_preserves_site_error(dual_store, mirror, capsys, cmd, tmp_path):
+    dual_store.api.openapi._read_session.close.side_effect = TimeoutError
+    dual_store.data["manifest.json"] += b" "
+    args = [tmp_path / "out"] if cmd == "pull" else []
+    report = failed_data(
+        capsys, cmd, *args, "--from-receipt", mirror, "--endpoint", "cn", rc=8
+    )
+    assert report["sites"]["cn"]["error"]["class"] == "GUARDRAIL"
+    assert report["close_errors"][0]["class"] == "TRANSIENT"
+    assert_no_deletion(dual_store)
+
+
+def test_restore_error_survives_foreign_staging_replacement(
+    dual_store, mirror, capsys, tmp_path, monkeypatch
+):
+    stage = tmp_path / "stage"
+
+    def replace_and_fail(root, parts, records, paths, *args):
+        paths[0].write_bytes(b"foreign")
+        raise EOFError
+
+    monkeypatch.setattr(transfer, "restore", replace_and_fail)
+    report = failed_data(
+        capsys,
+        "pull",
+        tmp_path / "out",
+        "--from-receipt",
+        mirror,
+        "--endpoint",
+        "cn",
+        "--tmp-dir",
+        stage,
+        rc=7,
+    )
+    assert report["sites"]["cn"]["error"]["class"] == "INTEGRITY"
+    assert report["cleanup_error"]["class"] == "GUARDRAIL"
+    assert next(stage.rglob("000000")).read_bytes() == b"foreign"
+    assert not list(stage.rglob("000001"))
+    assert_no_deletion(dual_store)
+
+
+def test_v1_cleanup_failure_preserves_restored_files(
+    dual_store, original, capsys, tmp_path
+):
+    dual_store.api.delete_repo.side_effect = TimeoutError
+    dest = tmp_path / "restored"
+    report = failed_data(
+        capsys, "pull", dest, "--from-receipt", original, "--clean", "--yes", rc=6
+    )
+    assert report["site"] == "cn" and report["restored"] == 2
+    assert report["clean"]["deletion_unconfirmed"]
+    assert (dest / "a").read_bytes() == b"alpha"
+
+
+def test_part_cleanup_error_cannot_trigger_failover(
+    dual_store, mirror, capsys, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(hub, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    dual_store.data[FIRST] = b"other"
+    stage = tmp_path / "stage"
+    remove = transfer.shutil.rmtree
+
+    def fail_staging_only(folder, *args, **kwargs):
+        if Path(folder).is_relative_to(stage):
+            raise TimeoutError
+        return remove(folder, *args, **kwargs)
+
+    monkeypatch.setattr(transfer.shutil, "rmtree", fail_staging_only)
+    report = failed_data(
+        capsys,
+        "pull",
+        tmp_path / "out",
+        "--from-receipt",
+        mirror,
+        "--tmp-dir",
+        stage,
+        "--workers",
+        1,
+        rc=7,
+    )
+    assert report["cleanup_error"]["class"] == "TRANSIENT"
+    assert dual_store.events.count(("download", FIRST)) == 1
+    dual_store.apis["ai"].download_file.assert_not_called()

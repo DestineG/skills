@@ -105,6 +105,7 @@ class Config:
     credential_paths: set[Path] = field(default_factory=set, repr=False)
     token_hashes: set[str] = field(default_factory=set, repr=False)
     secret_values: set[str] = field(default_factory=set, repr=False)
+    credential_bytes: set[bytes] = field(default_factory=set, repr=False)
 
     def resolve(self, site):
         require(site in SITES, "Choose --endpoint cn or --endpoint ai", 2)
@@ -158,14 +159,23 @@ class Config:
 
         c = cls(endpoint, network)
         c.credential_paths.update((path, default_config))
-        if raw:
-            c.token_hashes.add(hashlib.sha256(raw).hexdigest())
+        c._protect_bytes(raw)
+        c._load_profiles(a, settings, home, path, legacy)
+        return c
+
+    def _protect_bytes(self, data):
+        if data:
+            self.token_hashes.add(hashlib.sha256(data).hexdigest())
+            self.credential_bytes.add(data)
+
+    def _load_profiles(self, a, settings, home, path, legacy):
+        default_config = home / "config.toml"
 
         def protect_value(value):
             value = value.strip()
             if value:
-                c.secret_values.add(value)
-                c.token_hashes.add(hashlib.sha256(value.encode()).hexdigest())
+                self.secret_values.add(value)
+                self.token_hashes.add(hashlib.sha256(value.encode()).hexdigest())
             return value
 
         def protect_file(value, *, base=None, optional=False, config=False):
@@ -177,18 +187,21 @@ class Config:
                 raise RelayError(2, "Cannot expand token file path") from None
             if base is not None:
                 p = base / p
-            c.credential_paths.add(p)
+            self.credential_paths.add(p)
             try:
                 data = p.read_bytes()
-                if data:
-                    c.token_hashes.add(hashlib.sha256(data).hexdigest())
+                self._protect_bytes(data)
                 if not config:
                     return data.decode("utf-8-sig")
             except FileNotFoundError:
                 # An explicitly selected, missing file must not fall through.
                 return None if optional else ""
             except (OSError, ValueError):
-                require(a.cmd != "push", "Cannot inspect credential file", 3)
+                require(
+                    a.cmd not in ("push", "replicate"),
+                    "Cannot inspect credential file",
+                    3,
+                )
                 return ""
 
         if path != default_config:
@@ -226,8 +239,8 @@ class Config:
                 token = protect_value(value)
                 if token:
                     discovered[site].add(token)
-                if site not in c.sites:
-                    c.sites[site] = SiteProfile(
+                if site not in self.sites:
+                    self.sites[site] = SiteProfile(
                         token, source, profile.get("default_repo")
                     )
 
@@ -235,4 +248,3 @@ class Config:
             discovered["cn"].isdisjoint(discovered["ai"]),
             "Use different credentials for cn and ai",
         )
-        return c

@@ -1,27 +1,53 @@
 """Local routing and bounded parallel authentication of eligible sites."""
 
+import multiprocessing
+import os
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
+from dataclasses import dataclass, replace
+from multiprocessing.connection import wait as wait_probes
 
 from .config import SITES, new_id
 from .errors import RelayError, classify_error, error_details, require
-from .hub import Hub, connect
-from .manifest import read_locator, validate_receipt
+from .hub import Hub, _authenticate_hub, connect, managed_hub
+from .manifest import MirrorReceipt, Receipt, read_receipt_entries
+from .network import network_isolation
 
 
-def replication_source(a):
-    loc, receipt = getattr(a, "locator", None) or read_locator(a.from_receipt)
-    mirror = receipt if loc is None else None
-    entries = mirror["endpoints"] if mirror else {loc["site"]: receipt}
-    require(a.to not in entries, "Target site already in receipt", 2)
-    if mirror:
-        loc, receipt = validate_receipt(next(iter(entries.values())))
-    return loc, receipt, mirror
+@dataclass(frozen=True)
+class ReceiptRoute:
+    """Validated identities and independent scopes for one local receipt."""
+
+    entries: dict[str, tuple[dict, Receipt | None]]
+    mirror: MirrorReceipt | None
+    source: tuple[dict, Receipt | None] | None = None
+    download_sites: tuple[str, ...] = ()
+    status_sites: tuple[str, ...] = ()
+    cleanup_sites: tuple[str, ...] = ()
+
+    def check_id(self, transfer_id, sites):
+        if transfer_id:
+            require(
+                all(self.entries[s][0]["transfer_id"] == transfer_id for s in sites),
+                "Conflicting ID",
+            )
+
+    def configured(self, a, config, redactor):
+        """Only automatic downloads may omit entries without credentials."""
+        redactor.check(self.mirror or self.source[1] or self.source[0])
+        if not self.download_sites:
+            return self
+        sites = self.download_sites
+        if a.endpoint not in SITES:
+            sites = tuple(s for s in sites if s in config.sites)
+        require(sites, "No configured mirror site", 3)
+        self.check_id(a.transfer_id, sites)
+        return replace(self, download_sites=sites)
 
 
-def mirror_scope(a, r2):
-    """Only explicit CLI selectors authorize a mirror deletion."""
+def _mirror_route(a, route):
+    """A cleanup selector never pins the download or its possible failover."""
     site = getattr(a, "site", None)
     cleaning = a.cmd == "clean" or (a.cmd == "pull" and a.clean)
     require(not site or cleaning, "--site requires a v2 clean operation", 2)
@@ -31,61 +57,75 @@ def mirror_scope(a, r2):
         "--force-no-manifest cannot use a v2 receipt",
         2,
     )
+    sites = tuple(s for s in SITES if s in route.entries)
     selected = site or a.endpoint
-    entries = r2["endpoints"]
     if selected in SITES:
-        require(selected in entries, "Site absent from mirror receipt")
+        require(selected in sites, "Site absent from mirror receipt")
+    if a.endpoint in SITES:
+        sites = (a.endpoint,)
+    if a.cmd == "status":
+        route.check_id(a.transfer_id, sites)
+        return replace(route, status_sites=sites)
     if cleaning and a.yes and not getattr(a, "dry_run", False):
         require(
             site or (a.cmd == "clean" and a.endpoint in SITES),
             "Choose --site cn|ai|all for mirror cleanup",
             2,
         )
-    sites = [selected] if selected in SITES else [s for s in SITES if s in entries]
-    if a.transfer_id:
-        require(
-            all(entries[s]["transfer_id"] == a.transfer_id for s in sites),
-            "Conflicting ID",
-        )
-    return sites
+    cleanup = ()
+    if cleaning:
+        cleanup = (site,) if site in SITES else sites
+        route.check_id(a.transfer_id, cleanup)
+    downloads = sites if a.cmd == "pull" else ()
+    return replace(route, download_sites=downloads, cleanup_sites=cleanup)
 
 
-def prepare_routes(a, config, redactor):
-    """Return candidate sites without opening an SDK client."""
-    dual = config.endpoint == "auto" and len(config.sites) > 1
+def resolve_receipt(a):
+    """Read and validate once, before loading credentials or opening clients."""
     path = getattr(a, "from_receipt", None) or getattr(a, "resume_from", None)
-    a.locator = getattr(a, "locator", None)
-    if path is not None:
-        loc, r = a.locator or read_locator(
+    a.locator = None
+    if path:
+        entries, mirror = read_receipt_entries(
             path, resume=a.cmd == "push", legacy=a.cmd == "pull"
         )
-        require(loc is not None, "Expected a single-site receipt")
-        redactor.check(loc)
+        if a.cmd == "replicate":
+            require(a.to not in entries, "Target site already in receipt", 2)
+            return ReceiptRoute(entries, mirror, source=next(iter(entries.values())))
+        if mirror:
+            return _mirror_route(a, ReceiptRoute(entries, mirror))
+    require(not getattr(a, "site", None), "--site requires a v2 clean operation", 2)
+    if a.cmd == "clean" and a.force_no_manifest:
+        require(a.endpoint in SITES and a.yes, "Explicit endpoint and --yes required")
+    if not path:
+        return None
+    a.locator = next(iter(entries.values()))
+    loc, _ = a.locator
+    require(
+        a.endpoint not in SITES or a.endpoint == loc["site"],
+        "--endpoint conflicts with receipt site",
+    )
+    require(not a.transfer_id or a.transfer_id == loc["transfer_id"], "Conflicting ID")
+    a.transfer_id = loc["transfer_id"]
+    if a.cmd == "push":
+        require(a.resume, "--no-resume conflicts with --resume-from", 2)
         require(
-            a.endpoint not in SITES or a.endpoint == loc["site"],
-            "--endpoint conflicts with receipt site",
+            not a.repo or (loc["repo_mode"] == "shared" and a.repo == loc["repo_id"]),
+            "Conflicting repository or mode",
         )
         require(
-            not a.transfer_id or a.transfer_id == loc["transfer_id"], "Conflicting ID"
+            not a.namespace
+            or (
+                loc["repo_mode"] == "ephemeral"
+                and a.namespace == loc["repo_id"].split("/")[0]
+            ),
+            "Conflicting namespace",
         )
-        if a.cmd == "push":
-            require(a.resume, "--no-resume conflicts with --resume-from", 2)
-            require(
-                not a.repo
-                or (loc["repo_mode"] == "shared" and a.repo == loc["repo_id"]),
-                "Conflicting repository or mode",
-            )
-            require(
-                not a.namespace
-                or (
-                    loc["repo_mode"] == "ephemeral"
-                    and a.namespace == loc["repo_id"].split("/")[0]
-                ),
-                "Conflicting namespace",
-            )
-        a.locator = loc, r
-        a.transfer_id = loc["transfer_id"]
+    return ReceiptRoute(entries, None, source=a.locator)
 
+
+def prepare_routes(a, config):
+    """Return candidate sites for a single-repository command."""
+    dual = config.endpoint == "auto" and len(config.sites) > 1
     if a.cmd == "push":
         if dual:
             require(
@@ -130,61 +170,123 @@ def _recommend(healthy, count):
     return min(healthy, key=lambda s: healthy[s].rtt_s), "lowest_latency"
 
 
-def _probe_connections(config, candidates, budget, cleanup):
-    """One deadline across all whoami calls. Never join a blocked resolver."""
-    deadline = time.monotonic() + budget
-    ready = threading.Condition()
-    pending = set(candidates)
-    results = {}
+def _isolated_probe(resolved, budget):
+    # A DNS lookup can outlive both the socket timeout and Session.close().
+    # Spawn passes only this site's profile through a private pipe.
+    with (
+        open(os.devnull, "w") as sink,
+        redirect_stdout(sink),
+        redirect_stderr(sink),
+        network_isolation(resolved.network),
+        managed_hub(connect(resolved, budget, probe=True)) as h,
+    ):
+        return h.user, h.rtt_s
 
-    def probe(site):
+
+def _probe_worker(sender, resolved, budget, hub=None):
+    with sender:
         try:
-            result = connect(config.resolve(site), budget, probe=True)
-        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - report each SDK failure in the caller
-            result = exc
-        with ready:
-            if site in pending and time.monotonic() <= deadline:
-                if not isinstance(result, BaseException):
-                    cleanup.callback(result.close)
-                results[site] = result
-                pending.remove(site)
-                ready.notify()
-                return
-        # The caller has stopped waiting. This worker still owns the session.
-        if not isinstance(result, BaseException):
-            result.close()
+            if hub is None:
+                user, rtt = _isolated_probe(resolved, budget)
+            else:
+                _authenticate_hub(hub, probe=True)
+                user, rtt = hub.user, hub.rtt_s
+            result = 0, user, rtt
+        except KeyboardInterrupt:
+            result = None, None, None
+        except Exception as exc:  # noqa: BLE001 - only send classified SDK errors
+            error = classify_error(exc)
+            result = int(error.exit_code), str(error), None
+        with suppress(OSError):  # The deadline may already have closed the receiver.
+            sender.send(result)
 
-    try:
-        # A ThreadPoolExecutor unconditionally waits for hung workers at exit.
+
+def _reap_probe(process):
+    if process.pid is not None:
+        if process.is_alive():
+            with suppress(OSError):
+                process.kill()
+        process.join(0.2)
+        require(not process.is_alive(), "Cannot stop site probe")
+    process.close()
+
+
+def _start_probe(resolved, budget, waiting, threads):
+    owner = waiting.enter_context(ExitStack())
+    h = owner.enter_context(managed_hub(Hub(resolved, budget)))
+    receiver, sender = multiprocessing.Pipe(duplex=False)
+    waiting.enter_context(receiver)
+    args = sender, resolved, budget
+    if h.worker and type(h.api).__module__ == "modelscope_hub.api":
+        with sender:
+            process = multiprocessing.get_context("spawn").Process(
+                target=_probe_worker, args=args
+            )
+            waiting.callback(_reap_probe, process)
+            process.start()
+    else:
+        # Injected clients have process-local state. The caller owns the Hub
+        # before whoami starts, so closing it can interrupt a blocked call.
+        worker = threading.Thread(
+            target=_probe_worker, args=(*args, h), daemon=True, name=f"whoami-{h.site}"
+        )
+        try:
+            worker.start()
+        except (Exception, KeyboardInterrupt):
+            sender.close()
+            raise
+        threads.append(worker)
+    return receiver, h, owner
+
+
+def _join_probes(threads):
+    # Run after closing every cancelled client. Bound even an injected SDK
+    # that ignores close(), without another per-site authentication timeout.
+    until = time.monotonic() + 0.05
+    for worker in threads:
+        worker.join(max(0, until - time.monotonic()))
+
+
+def _probe_connections(config, candidates, budget, cleanup):
+    """Use one deadline. Promote ownership only for successful probes."""
+    deadline = time.monotonic() + budget
+    pending, healthy, failures = {}, {}, {}
+    threads = []
+    with ExitStack() as waiting:
+        waiting.callback(_join_probes, threads)
         for site in candidates:
-            threading.Thread(
-                target=probe, args=(site,), daemon=True, name=f"whoami-{site}"
-            ).start()
-        with ready:
-            while pending and not any(
-                isinstance(r, KeyboardInterrupt) for r in results.values()
-            ):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+            try:
+                reader, h, owner = _start_probe(
+                    config.resolve(site), budget, waiting, threads
+                )
+                pending[reader] = h, owner
+            except Exception as exc:  # noqa: BLE001 - a peer may still be usable
+                failures[site] = classify_error(exc)
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            # Short waits let Windows deliver KeyboardInterrupt promptly.
+            for reader in wait_probes(pending, min(0.1, remaining)):
+                if time.monotonic() > deadline:
                     break
-                # Short waits let Windows deliver KeyboardInterrupt promptly.
-                ready.wait(min(0.1, remaining))
-    finally:
-        with ready:
-            pending.clear()
-
-    healthy, failures = {}, {}
-    for site in candidates:
-        result = results.get(site)
-        if isinstance(result, KeyboardInterrupt):
-            raise result
-        if result is None:
-            failures[site] = RelayError(6, "Probe timed out")
-        elif isinstance(result, Exception):
-            failures[site] = classify_error(result)
-        else:
-            healthy[site] = result
-    return healthy, failures
+                h, owner = pending.pop(reader)
+                try:
+                    code, value, rtt = reader.recv()
+                except (OSError, EOFError):
+                    code, value, rtt = 6, "Probe connection lost", None
+                if code is None:
+                    raise KeyboardInterrupt
+                if code:
+                    failures[h.site] = RelayError(code, value)
+                else:
+                    h.user, h.rtt_s = value, rtt
+                    healthy[h.site] = h
+                    cleanup.enter_context(owner.pop_all())
+        for h, _ in pending.values():
+            failures[h.site] = RelayError(6, "Probe timed out")
+        sites = _probe_diagnostics(config, candidates, healthy, failures)
+    return healthy, sites
 
 
 def _probe_diagnostics(config, candidates, healthy, failures):
@@ -224,10 +326,9 @@ def probe_ranked(config, candidates, timeout) -> tuple[list[Hub], dict]:
     candidates = list(dict.fromkeys(candidates))
     require(candidates, "No eligible sites", 3)
     with ExitStack() as cleanup:
-        healthy, failures = _probe_connections(
+        healthy, sites = _probe_connections(
             config, candidates, min(5.0, timeout), cleanup
         )
-        sites = _probe_diagnostics(config, candidates, healthy, failures)
         first, reason = _recommend(healthy, len(candidates))
         ranked = [healthy.pop(first), *healthy.values()]
         for hub in ranked:
@@ -238,8 +339,12 @@ def probe_ranked(config, candidates, timeout) -> tuple[list[Hub], dict]:
 
 def probe_sites(config, candidates, timeout):
     ranked, diagnostics = probe_ranked(config, candidates, timeout)
-    if config.endpoint in SITES:
-        diagnostics["selection_reason"] = "explicit"
-    for hub in ranked[1:]:
-        hub.close()
+    with ExitStack() as selected:
+        selected.enter_context(managed_hub(ranked[0]))
+        with ExitStack() as others:
+            for hub in ranked[1:]:
+                others.enter_context(managed_hub(hub))
+            if config.endpoint in SITES:
+                diagnostics["selection_reason"] = "explicit"
+        selected.pop_all()
     return ranked[0], diagnostics

@@ -350,7 +350,8 @@ class HubApi:
             if path.is_file():
                 name = path.relative_to(repo).as_posix()
                 # Force a real readback in the target worker.
-                missing = self.site == 'ai' and name.endswith('.part')
+                missing = (self.site == 'ai' and name.endswith('.part')
+                           and not (root / 'list-hashes').exists())
                 sha = None if missing else sha256(path.read_bytes()).hexdigest()
                 items.append(SimpleNamespace(
                     path=name, type='blob', size=path.stat().st_size, sha256=sha,
@@ -529,6 +530,13 @@ def test_mirror_execution_parity(offline_sdk, mirror_cli):
     check_mirror_rejections(mirror_cli, both)
     assert not (base / "dest").exists()
     status = mirror_cli("status", *both)
+    assert not status["all_complete"] and status["any_complete"]
+    assert status["sites"]["cn"]["complete"]
+    assert not status["sites"]["ai"]["complete"]
+    assert status["sites"]["ai"]["unverified_parts"] == [0, 1]
+    (base / "list-hashes").touch()
+    status = mirror_cli("status", *both)
+    (base / "list-hashes").unlink()
     assert status["all_complete"] and status["any_complete"]
     assert set(status["sites"]) == {"cn", "ai"}
     # Fail the first selected site, independent of RTT and scheduling.

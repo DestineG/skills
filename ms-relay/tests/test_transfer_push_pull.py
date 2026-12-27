@@ -393,6 +393,9 @@ def test_pull_stall_watchdog_retries_and_succeeds(
         return old_rmtree(folder, *args, **kwargs)
 
     def cancel(self):
+        if hook == "close" and threading.current_thread() is threading.main_thread():
+            log.append("close")
+            return
         log.append("cancel")
         stopped.set()
 
@@ -415,7 +418,11 @@ def test_pull_stall_watchdog_retries_and_succeeds(
         "pull", REPO, out, "--workers", 1, "--retries", 1, "--stall-timeout", 0.15
     )
     assert res["restored"] == 2
-    assert log == ["cancel", "exit", "cleanup", "retry"]
+    expected = ["cancel", "exit", "cleanup", "retry"]
+    if hook == "close":
+        # The successful retry reuses the client. The command still owns it.
+        expected.append("close")
+    assert log == expected
     assert not set(threading.enumerate()) - before
     assert (out / "a").read_bytes() == b"alpha"
 

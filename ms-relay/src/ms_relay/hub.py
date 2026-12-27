@@ -2,25 +2,56 @@
 
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from inspect import signature
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from .config import SITES, ResolvedSite
-from .errors import RelayError, auth_rejected, classify_error, http_status, require
+from .errors import (
+    RelayError,
+    auth_rejected,
+    classify_error,
+    error_details,
+    http_status,
+    require,
+)
 from .guardrails import checked
 
 
-def retry(fn, count, corrupt=False):
+def retry(fn, count, corrupt=False, *, cancelled=None):
     for n in range(count + 1):
         try:
             return fn()
         except Exception as exc:
             e = classify_error(exc)
+            if e.data and "cleanup_error" in e.data:
+                raise
             if n == count or not (e.exit_code == 6 or corrupt and e.exit_code == 7):
                 raise
-            time.sleep(min(2**n, 30))
+            delay = min(2**n, 30)
+            if cancelled is None:
+                time.sleep(delay)
+            elif cancelled.wait(delay):
+                raise
+
+
+def _strict_sdk_downloads(manager):
+    """Expose the first integrity error before the SDK can retry the file."""
+    from modelscope_hub.errors import FileIntegrityError
+
+    download = getattr(manager, "_download_with_resume", None)
+    require(callable(download), "Unsupported SDK download integrity hook")
+
+    def download_once(*args, **kwargs):
+        try:
+            return download(*args, **kwargs)
+        except FileIntegrityError as exc:
+            # In 0.7.3 this includes size mismatches. A later SDK retry could
+            # hide either behind a timeout and allow an unsafe mirror switch.
+            raise RelayError(7, "Download integrity check failed") from exc
+
+    manager._download_with_resume = download_once
 
 
 def _https_host(url):
@@ -142,10 +173,31 @@ def _site_api(resolved):
     return api, type(api) is HubApi
 
 
+@contextmanager
+def managed_hub(hub):
+    """Keep the operation's error and recovery data if closing also fails."""
+    try:
+        yield hub
+    except (Exception, KeyboardInterrupt) as primary:
+        try:
+            hub.close()
+        except (Exception, KeyboardInterrupt) as secondary:  # noqa: BLE001 - retain both errors
+            error = classify_error(primary)
+            error.data = error.data or {}
+            details = error_details(classify_error(secondary))
+            error.data.setdefault("close_errors", []).append(
+                dict(details, site=hub.site)
+            )
+            if error is not primary:
+                raise error from primary
+        raise
+    else:
+        hub.close()
+
+
 def connect(resolved: ResolvedSite, timeout, *, probe=False):
-    hub = Hub(resolved, timeout)
     with ExitStack() as cleanup:
-        cleanup.callback(hub.close)
+        hub = cleanup.enter_context(managed_hub(Hub(resolved, timeout)))
         _authenticate_hub(hub, probe)
         cleanup.pop_all()
     return hub
@@ -181,7 +233,12 @@ class Hub:
         self._resolved = resolved
         self.site = resolved.site
         self.user = self.rtt_s = None
-        self.set_timeout(timeout)
+        with ExitStack() as cleanup:
+            cleanup.enter_context(managed_hub(self))
+            if self._spawnable and hasattr(self.api, "downloader"):
+                _strict_sdk_downloads(self.api.downloader)
+            self.set_timeout(timeout)
+            cleanup.pop_all()
 
     def set_timeout(self, timeout):
         self.api.openapi._timeout = self.api.legacy._timeout = (timeout, timeout)
@@ -253,6 +310,7 @@ class Hub:
 
     def files(self, repo):
         # recursive=True routes datasets to list_dataset_files_paginated.
+        # Keep each SDK item intact, including blob_id and provider-specific IDs.
         found = {}
         for item in self.api.list_repo_files(
             repo_id=repo, repo_type="dataset", recursive=True

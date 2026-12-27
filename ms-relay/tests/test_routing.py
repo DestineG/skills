@@ -43,29 +43,30 @@ def test_ranked_promotes_every_healthy_connection(
         assert_sessions_closed(h.api)
 
 
-def test_late_success_releases_sessions_after_deadline(dual_store, probe_config):
+def test_deadline_closes_stalled_session_and_joins_worker(dual_store, probe_config):
     api = dual_store.apis["ai"]
     started = threading.Event()
-    release = threading.Event()
     closed = threading.Event()
+    workers = []
 
     def stuck():
+        workers.append(threading.current_thread())
         started.set()
-        assert release.wait(4)
+        assert closed.wait(4)
         return api.whoami.return_value
 
     api.whoami.side_effect = stuck
     api.openapi._max_retries = 4
     api.openapi._session.close.side_effect = closed.set
+    ranked, diagnostics = probe_ranked(probe_config, SITES, 0.2)
     try:
-        ranked, diagnostics = probe_ranked(probe_config, SITES, 0.2)
-        assert started.is_set() and not closed.is_set()
+        assert started.is_set() and closed.is_set()
+        assert not workers[0].is_alive()
         assert diagnostics["sites"]["ai"]["error"]["class"] == "TRANSIENT"
         assert [h.site for h in ranked] == ["cn"]
-        ranked[0].close()
     finally:
-        release.set()
-        assert closed.wait(2)
+        for h in ranked:
+            h.close()
     assert api.openapi._max_retries == 4
     assert_sessions_closed(api)
 
@@ -119,8 +120,7 @@ def test_parallel_rtt_new_push(cli, dual_store, src, monkeypatch, cn, ai, site, 
     for name, api in dual_store.apis.items():
         api.whoami.assert_called_once()
         assert api.openapi._max_retries == 4
-        if name != site:
-            assert_sessions_closed(api)
+        assert_sessions_closed(api)
         assert api.upload_file.called == (name == site)
         assert api.create_repo.called == (name == site)
     owner = "alice" if site == "cn" else "bob"

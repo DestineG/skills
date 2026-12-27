@@ -19,12 +19,12 @@ from .errors import (
     make_success_payload,
     require,
 )
-from .hub import connect
-from .manifest import read_locator, repo_name
+from .hub import connect, managed_hub
+from .manifest import repo_name
 from .mirror import clean_mirror, pull_mirror, replicate, status_mirror
 from .network import network_isolation
 from .recipes import recipe
-from .routing import mirror_scope, prepare_routes, probe_sites, replication_source
+from .routing import prepare_routes, probe_sites, resolve_receipt
 from .transfer import preflight, push_location, run
 
 COMMANDS = ("doctor", "push", "replicate", "pull", "status", "ls", "clean", "recipe")
@@ -243,6 +243,7 @@ def arguments(argv):
             "--config",
             "--endpoint",
             "--site",
+            "--to",
         ):
             require(key not in supplied, f"Specify {key} only once", 2)
             supplied.add(key)
@@ -274,28 +275,6 @@ def arguments(argv):
         a.strict_resume = a.resume is True or bool(a.resume_from)
         a.resume = a.resume is not False
     return a
-
-
-def _local_receipt(a):
-    """Resolve and validate the entire local request before opening credential files."""
-    path = getattr(a, "from_receipt", None) or getattr(a, "resume_from", None)
-    a.locator = (
-        read_locator(path, resume=a.cmd == "push", legacy=a.cmd == "pull")
-        if path
-        else None
-    )
-    mirror = a.locator[1] if a.locator and a.locator[0] is None else None
-    if a.cmd == "replicate":
-        replication_source(a)
-    elif mirror:
-        mirror_scope(a, mirror)
-    else:
-        require(not getattr(a, "site", None), "--site requires a v2 clean operation", 2)
-        if a.cmd == "clean" and a.force_no_manifest:
-            require(
-                a.endpoint in SITES and a.yes, "Explicit endpoint and --yes required"
-            )
-    return mirror
 
 
 @contextmanager
@@ -376,14 +355,16 @@ def list_sites(a, c, sites, redactor):
     failure = None
     for profile in profiles:
         try:
-            h = connect(profile, a.timeout)
-            groups[profile.site] = run(a, h, profile, redactor)
+            with managed_hub(connect(profile, a.timeout)) as h:
+                groups[profile.site] = run(a, h, profile, redactor)
         except Exception as exc:
             if not a.all_sites:
                 raise
             error = classify_error(exc)
             failure = failure or error
-            groups[profile.site] = {"site": profile.site, "error": error_details(error)}
+            groups[profile.site] = dict(
+                error.data or {}, site=profile.site, error=error_details(error)
+            )
     if failure:
         raise RelayError(
             failure.exit_code, "Some sites could not be listed", data={"sites": groups}
@@ -398,21 +379,22 @@ class _CommandRun:
         self.hub = self.site = None
         self.diagnostics = {}
 
-    def execute(self, a, c, redactor, mirror):
+    def execute(self, a, c, redactor, route):
         if a.cmd == "recipe":
             return recipe(a, c, redactor)
-        if a.cmd == "replicate" or mirror:
+        if route:
+            route = route.configured(a, c, redactor)
+        if a.cmd == "replicate" or (route and route.mirror):
             with network_isolation(c.network):
-                if a.cmd == "replicate":
-                    return replicate(a, c, redactor)
                 handlers = {
+                    "replicate": replicate,
                     "pull": pull_mirror,
                     "clean": clean_mirror,
                     "status": status_mirror,
                 }
-                return handlers[a.cmd](a, c, redactor, mirror)
+                return handlers[a.cmd](a, c, redactor, route)
 
-        candidates = prepare_routes(a, c, redactor)
+        candidates = prepare_routes(a, c)
         if len(candidates) == 1:
             self.site = candidates[0]
         with network_isolation(c.network):
@@ -420,10 +402,11 @@ class _CommandRun:
             if a.cmd == "ls":
                 return list_sites(a, c, candidates, redactor)
             self.hub, self.diagnostics = _select_hub(a, c, candidates)
-            self.site = self.hub.site
-            data = run(a, self.hub, c.resolve(self.site), redactor, local)
-            data.update(self.diagnostics)
-            return data
+            with managed_hub(self.hub):
+                self.site = self.hub.site
+                data = run(a, self.hub, c.resolve(self.site), redactor, local)
+                data.update(self.diagnostics)
+                return data
 
 
 def _select_hub(a, c, candidates):
@@ -463,22 +446,21 @@ def main(argv=None, render=None):
     verbose = "--verbose" in argv or "-v" in argv
     a = c = None
     command = _CommandRun()
-    redactor = SecretRedactor()
+    redactor = SecretRedactor(
+        os.getenv("MODELSCOPE_API_TOKEN" + suffix, "").strip()
+        for suffix in ("", "_CN", "_AI")
+    )
     code = 0
     try:
         a = arguments(argv)
         machine, verbose = a.json, a.verbose
         cmd = a.cmd
-        mirror = _local_receipt(a)
-        redactor = SecretRedactor(
-            os.getenv("MODELSCOPE_API_TOKEN" + suffix, "").strip()
-            for suffix in ("", "_CN", "_AI")
-        )
+        route = resolve_receipt(a)
         c = Config.load(a)
         redactor = SecretRedactor(c.secret_values)
         diag = Diagnostics(sys.stderr, redactor)
         with redirect_stdout(diag), redirect_stderr(diag), redact_logs(redactor):
-            data = command.execute(a, c, redactor, mirror)
+            data = command.execute(a, c, redactor, route)
         payload = make_success_payload(cmd, data, time.monotonic() - start)
     except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - always emit recovery data
         error = classify_error(exc)
