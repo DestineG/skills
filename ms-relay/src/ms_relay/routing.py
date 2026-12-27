@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from multiprocessing.connection import wait as wait_probes
 
 from .config import SITES, new_id
-from .errors import RelayError, classify_error, error_details, require
+from .errors import ExitCode, RelayError, classify_error, error_details, require
 from .hub import Hub, _authenticate_hub, managed_hub
 from .manifest import MirrorReceipt, Receipt, read_receipt_entries
 from .network import network_isolation
@@ -237,7 +237,7 @@ def _probe_identity(resolved, budget, deadline, local):
             scope.enter_context(redirect_stderr(sink))
             scope.enter_context(network_isolation(resolved.network))
         _check_probe_deadline(deadline)
-        h = owner.enter_context(managed_hub(Hub(resolved, budget)))
+        h = owner.enter_context(managed_hub(Hub(resolved, budget), {}))
         if local is not None:
             local.attach(h, owner)
         _check_probe_deadline(deadline)
@@ -253,14 +253,36 @@ def _probe_worker(sender, resolved, budget, deadline, local=None, *, scratch=Non
     with sender:
         try:
             user, rtt = _probe_identity(resolved, budget, deadline, local)
-            result = 0, user, rtt
+            result = 0, user, rtt, ()
         except KeyboardInterrupt:
-            result = None, None, None
+            result = None, None, None, ()
         except Exception as exc:  # noqa: BLE001 - only send classified SDK errors
             error = classify_error(exc)
-            result = int(error.exit_code), str(error), None
+            # No SDK exceptions or close messages should cross the pipe.
+            close = (error.data or {}).get("close_errors", ())
+            codes = tuple(int(ExitCode[item["class"]]) for item in close)
+            result = int(error.exit_code), str(error), None, codes
         with suppress(OSError):  # The deadline may already have closed the receiver.
             sender.send(result)
+
+
+def _receive_probe(reader, site):
+    try:
+        code, value, rtt, close_codes = reader.recv()
+    except (OSError, EOFError):
+        raise RelayError(6, "Probe connection lost") from None
+    if code is None:
+        raise KeyboardInterrupt
+    if not code:
+        return value, rtt
+    error = RelayError(code, value)
+    if close_codes:
+        errors = []
+        for close_code in close_codes:
+            close = RelayError(close_code, "Probe session close failed")
+            errors.append(dict(error_details(close), site=site))
+        error.data = {"close_errors": errors}
+    raise error
 
 
 def _reap_probe(process):
@@ -362,16 +384,12 @@ def _probe_connections(config, candidates, budget, cleanup):
                     break
                 resolved, local = pending.pop(reader)
                 try:
-                    code, value, rtt = reader.recv()
-                except (OSError, EOFError):
-                    code, value, rtt = 6, "Probe connection lost", None
-                if code is None:
-                    raise KeyboardInterrupt
-                if code:
-                    failures[resolved.site] = RelayError(code, value)
+                    user, rtt = _receive_probe(reader, resolved.site)
+                except RelayError as exc:
+                    failures[resolved.site] = exc
                     continue
                 h = _promote_probe(resolved, local, budget, cleanup)
-                h.user, h.rtt_s = value, rtt
+                h.user, h.rtt_s = user, rtt
                 healthy[h.site] = h
         for resolved, _ in pending.values():
             failures[resolved.site] = RelayError(6, "Probe timed out")
@@ -381,6 +399,7 @@ def _probe_connections(config, candidates, budget, cleanup):
 
 def _probe_diagnostics(config, candidates, healthy, failures):
     sites = {}
+    close_errors = []
     for site in candidates:
         ok = site in healthy
         info = sites[site] = {
@@ -394,7 +413,11 @@ def _probe_diagnostics(config, candidates, healthy, failures):
             h = healthy[site]
             info.update(username=h.user, rtt_ms=round(h.rtt_s * 1000, 2))
         else:
-            info["error"] = error_details(failures[site])
+            failure = failures[site]
+            info["error"] = error_details(failure)
+            if close := (failure.data or {}).get("close_errors"):
+                info["close_errors"] = close
+                close_errors.extend(close)
     if not healthy:
         # Safety failures take priority. A transient failure on either site
         # makes a later retry useful even when the other rejected its token.
@@ -405,9 +428,10 @@ def _probe_diagnostics(config, candidates, healthy, failures):
         message = (
             str(failures[candidates[0]]) if len(candidates) == 1 else "No healthy site"
         )
-        raise RelayError(
-            code, message, data={"sites": sites, "network": config.network}
-        )
+        data = {"sites": sites, "network": config.network}
+        if close_errors:
+            data["close_errors"] = close_errors
+        raise RelayError(code, message, data=data)
     return sites
 
 

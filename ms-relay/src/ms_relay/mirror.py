@@ -5,7 +5,14 @@ import hashlib
 from copy import copy, deepcopy
 
 from .config import MIB, SITES
-from .errors import RelayError, classify_error, error_details, repo_missing, require
+from .errors import (
+    RelayError,
+    classify_error,
+    error_details,
+    is_interrupted,
+    repo_missing,
+    require,
+)
 from .guardrails import disk_check, freeze
 from .hub import connect, managed_hub, retry
 from .manifest import (
@@ -19,7 +26,7 @@ from .manifest import (
     validate,
     validate_mirror,
 )
-from .packer import codec, push_lock, tar_pass
+from .packer import codec, tar_pass
 from .routing import _probe_diagnostics, probe_ranked
 from .transfer import (
     PullAttempt,
@@ -43,6 +50,7 @@ from .transfer import (
     record_boilerplate,
     stage_part,
     staging_base,
+    staging_lock,
     summary,
     tree_snapshot,
     upload_stage,
@@ -158,7 +166,7 @@ def replicate(a, config, redactor, route):
                 visibility=replica["visibility"],
             )
             return recovery
-        with push_lock(stage, operation="replicate"):
+        with staging_lock(stage, operation="replicate"):
             disk_check(stage, max(p["size_bytes"] for p in m["parts"]))
             secrets = {value.encode().lower() for value in redactor.secrets}
             secrets.update(data.lower() for data in config.credential_bytes)
@@ -267,6 +275,18 @@ class _ReplicaInventory:
         self.written = {}
         self.manifests = set()
 
+    @contextlib.contextmanager
+    def confirm_write(self, hub, repo, name, retries):
+        """A listed replacement is ours only after the write is verified."""
+        try:
+            tree = _files(hub, repo, retries)
+            yield tree
+            self.observe(tree, name)
+        except BaseException:
+            # Even a later return to the old bytes or ETag cannot undo this.
+            self.changed = True
+            raise
+
     def observe(self, tree, write=None):
         current = tree_snapshot(tree, self.prefix)
         expected = self.known.copy()
@@ -300,17 +320,14 @@ def _copy_part(a, src, dst, original, p, m, stage, inventory, check):
         # Remember an attempted write even if the SDK loses its acknowledgement.
         inventory.written[name] = dict(p, state="uploaded")
         retry(lambda: dst.upload(repo, name, path, m["visibility"]), a.retries, True)
-        tree = _files(dst, repo, a.retries)
-        inventory.observe(tree, name)
-        require(present(p, tree), "Uploaded part not confirmed", 7)
+        with inventory.confirm_write(dst, repo, name, a.retries) as tree:
+            require(present(p, tree), "Uploaded part not confirmed", 7)
         p.update(state="uploaded", uploaded_at=now())
 
 
 def _verify_replica(a, dst, m, inventory, stage, checkpoint_sha, *, published=False):
     repo, prefix = m["repo_id"], m["remote_prefix"]
     control = prefix + "manifest.json"
-    tree = _files(dst, repo, a.retries)
-    inventory.observe(tree)
 
     def verify_control():
         raw = _read(dst, repo, control, a.retries)
@@ -318,17 +335,19 @@ def _verify_replica(a, dst, m, inventory, stage, checkpoint_sha, *, published=Fa
         _check_manifest_listing(control, raw, checkpoint_sha, tree, 7)
 
     try:
+        tree = _files(dst, repo, a.retries)
+        inventory.observe(tree)
         verify_control()
         for name, part in inventory.written.items():
             if not published or _needs_readback(tree[name]):
                 _verify_remote_part(a, dst, repo, part, tree, code=7, folder=stage)
         if _needs_readback(tree[control]):
             verify_control()
+        inventory.observe(_files(dst, repo, a.retries))
     except Exception as exc:
-        if classify_error(exc).exit_code == 7:
+        if classify_error(exc).exit_code in (5, 7, 8):
             inventory.changed = True
         raise
-    inventory.observe(_files(dst, repo, a.retries))
 
 
 def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
@@ -365,18 +384,20 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
         sha = publish()
         _verify_replica(a, dst, m, inventory, stage, sha, published=True)
         return receipt(m, sha), csha
-    except (Exception, KeyboardInterrupt) as exc:
-        error = classify_error(exc)
-        rollback = {"repo_deleted": False, "files_deleted": False}
-        if created or inventory.manifests:
-            try:
-                _rollback(a, dst, m, stage, inventory, rollback)
-            except (Exception, KeyboardInterrupt) as cleanup:  # noqa: BLE001 - keep the primary error
-                rollback["error"] = error_details(classify_error(cleanup))
-        error.data = dict(error.data or {}, target=loc, rollback=rollback)
-        if error is exc:
-            raise
-        raise error from exc
+    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - re-raise after rollback
+        primary = exc
+    # Keep the original failure out of the rollback's own exception chain.
+    error = classify_error(primary)
+    rollback = {"repo_deleted": False, "files_deleted": False}
+    if created or inventory.manifests:
+        try:
+            _rollback(a, dst, m, stage, inventory, rollback)
+        except (Exception, KeyboardInterrupt) as cleanup:  # noqa: BLE001 - keep the primary error
+            rollback["error"] = error_details(classify_error(cleanup))
+    error.data = dict(error.data or {}, target=loc, rollback=rollback)
+    if error is primary:
+        raise primary
+    raise error from primary
 
 
 def _rollback(a, dst, m, stage, inventory, result):
@@ -409,15 +430,17 @@ def _rollback(a, dst, m, stage, inventory, result):
 
 
 def _pull_candidates(a, config, sites, stack, result):
+    def own(h):
+        # Until attempted, each session belongs to the outer cleanup stack.
+        owner = stack.enter_context(contextlib.ExitStack())
+        owner.enter_context(managed_hub(h, result))
+        return h, owner
+
     if len(sites) > 1:
         ranked, diagnostics = probe_ranked(config, sites, a.timeout)
-        for h in ranked:
-            stack.enter_context(managed_hub(h, result))
-        return ranked, diagnostics
-    h = stack.enter_context(
-        managed_hub(connect(config.resolve(sites[0]), a.timeout), result)
-    )
-    return [h], {
+        return [own(h) for h in ranked], diagnostics
+    h = connect(config.resolve(sites[0]), a.timeout)
+    return [own(h)], {
         "selection_reason": "explicit" if a.endpoint in SITES else "single_site",
         "sites": _probe_diagnostics(config, sites, {h.site: h}, {}),
     }
@@ -429,11 +452,14 @@ def pull_mirror(a, config, redactor, route):
     result = {}
     with contextlib.ExitStack() as stack:
         ranked, info = _pull_candidates(a, config, route.download_sites, stack, result)
-        for index, h in enumerate(ranked):
+        info.update(schema_version=2, content_sha256=r2["content_sha256"])
+        for index, (h, owner) in enumerate(ranked):
             attempt = PullAttempt(r2)
             loc, r = route.entries[h.site]
             try:
-                result.update(pull(a, h, loc, r, *local, attempt=attempt))
+                with owner.pop_all():
+                    result.update(pull(a, h, loc, r, *local, attempt=attempt))
+                    result.update(info)
                 break
             except (Exception, KeyboardInterrupt) as exc:
                 error = classify_error(exc)
@@ -442,33 +468,20 @@ def pull_mirror(a, config, redactor, route):
                 if (
                     attempt.restoring
                     or error.unresolved_cleanup
-                    or _interrupted(exc)
+                    or is_interrupted(exc)
                     or error.exit_code not in (4, 5, 6)
                     or index + 1 == len(ranked)
                 ):
-                    info.update(error.data or {})
-                    raise RelayError(error.exit_code, str(error), data=info) from exc
+                    report = dict(error.data or {}, **info)
+                    raise RelayError(error.exit_code, str(error), data=report) from exc
                 info["failover"] = {
                     "from": h.site,
-                    "to": ranked[index + 1].site,
+                    "to": ranked[index + 1][0].site,
                     "error": details,
                 }
-        result.update(info, schema_version=2, content_sha256=r2["content_sha256"])
     if a.clean:
         clean_after_pull(result, clean_mirror, a, config, redactor, route)
     return result
-
-
-def _interrupted(exc):
-    pending, seen = [exc], set()
-    while pending:
-        current = pending.pop()
-        if isinstance(current, KeyboardInterrupt):
-            return True
-        if current is not None and id(current) not in seen:
-            seen.add(id(current))
-            pending.extend((current.__cause__, current.__context__))
-    return False
 
 
 def _visit_mirrors(
@@ -486,7 +499,7 @@ def _visit_mirrors(
             results[site] = dict(
                 error.data or {}, site=site, error=error_details(error)
             )
-            if _interrupted(exc):
+            if is_interrupted(exc):
                 code = 1
                 break
             code = max(code, error.exit_code)

@@ -234,6 +234,57 @@ def test_dry_run_propagates_listing_not_found(cli, dual_store, original):
     api.create_repo.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "contradiction", ["listing", "readback", "reverted", "duplicate"]
+)
+def test_replaced_checkpoint_never_authorizes_rollback(
+    dual_store, original, capsys, contradiction
+):
+    api = dual_store.apis["ai"]
+    upload, listing = api.upload_file.side_effect, api.list_repo_files.side_effect
+    remote = dual_store.repos[AI] = {}
+    name = "manifest.json"
+    complete = previous = None
+    observed = []
+
+    def replace_checkpoint(**kw):
+        nonlocal previous, complete
+        raw = kw["path_or_fileobj"]
+        if kw["path_in_repo"] == name and json.loads(raw)["state"] == "complete":
+            previous, complete = remote[name], raw
+        upload(**kw)
+        if complete:
+            remote[name] = previous
+
+    def replaced_identity(**kw):
+        items = listing(**kw)
+        for item in items:
+            if item.path != name:
+                continue
+            item.etag = "checkpoint"
+            if complete and (
+                not observed or contradiction not in ("reverted", "duplicate")
+            ):
+                item.etag = "replacement"
+                observed.append(item.etag)
+                if contradiction == "duplicate":
+                    return [*items, item]
+                if contradiction == "readback" and len(observed) == 1:
+                    # Only the byte read contradicts the completed publication.
+                    item.size, item.sha256 = len(complete), digest(complete)
+        return items
+
+    api.upload_file.side_effect = replace_checkpoint
+    api.list_repo_files.side_effect = replaced_identity
+    code = 8 if contradiction == "duplicate" else 7
+    data = failed_data(
+        capsys, "replicate", "--from-receipt", original, "--to", "ai", rc=code
+    )
+    assert observed and remote[name] == previous != complete
+    assert data["rollback"]["error"]["class"] == "GUARDRAIL"
+    assert_no_deletion(dual_store)
+
+
 def test_hashless_manifest_swapped_during_final_part_read(
     cli, dual_store, original, tmp_path
 ):

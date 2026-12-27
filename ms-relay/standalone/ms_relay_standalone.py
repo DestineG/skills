@@ -150,12 +150,28 @@ def auth_rejected(exc):
     )
 
 
-def repo_missing(exc):
-    """Only explicit provider results can establish repository absence."""
+def _absence_result(exc):
+    # SDK business codes can override HTTP 404. Do not turn an ambiguous
+    # response (especially a private repository denial) into proof of deletion.
+    codes = {value.strip() for value in structured_codes(exc)}
+    if codes - {"404", "ResourceNotFound", "E3020", "E9001"}:
+        return False
+    if type(exc).__name__ in (
+        "AuthenticationError",
+        "InvalidAuthentication",
+        "PermissionDeniedError",
+        "OperationNotAllowed",
+    ):
+        return False
+    if isinstance(exc, (ConnectionError, TimeoutError, PermissionError)):
+        return False
+    status = http_status(exc, structured_only=True)
+    response_status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status not in (None, 404) or response_status not in (None, 404):
+        return False
     if isinstance(exc, RelayError):
         return exc.exit_code == ExitCode.NOT_FOUND
-    status = http_status(exc, structured_only=True)
-    return status == 404 or (status is None and type(exc).__name__ == "NotExistError")
+    return status == 404 or type(exc).__name__ == "NotExistError"
 
 
 def forbidden(exc, *, structured_only=False):
@@ -169,20 +185,70 @@ def forbidden(exc, *, structured_only=False):
     )
 
 
-def classify_error(exc):
+def _exception_graph(exc):
+    """Walk explicit causes, implicit contexts and groups, including cycles."""
+    pending, seen = [exc], set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        pending.extend((current.__context__, current.__cause__))
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+
+
+def repo_missing(exc):
+    """Require unambiguous absence across SDK wrappers and legacy fallbacks."""
+    return exc is not None and all(_absence_result(e) for e in _exception_graph(exc))
+
+
+def is_interrupted(exc):
+    return any(isinstance(e, KeyboardInterrupt) for e in _exception_graph(exc))
+
+
+def integrity_failure(exc):
+    return any(
+        getattr(e, "exit_code", None) == ExitCode.INTEGRITY
+        or any(
+            cls.__name__ in ("FileIntegrityError", "FileSizeMismatchError")
+            for cls in type(e).__mro__
+        )
+        for e in _exception_graph(exc)
+    )
+
+
+def classify_error(exc, *, chained=True):
+    # A response close or SDK wrapper can mask the first, decisive failure.
+    # Secondary diagnostics must not inherit that failure via __context__.
+    data = exc.data if isinstance(exc, RelayError) else None
+    if chained and integrity_failure(exc):
+        if isinstance(exc, RelayError) and exc.exit_code == ExitCode.INTEGRITY:
+            return exc
+        return RelayError(7, "Download integrity check failed", data=data)
+    if chained and is_interrupted(exc):
+        if isinstance(exc, RelayError) and exc.exit_code == ExitCode.UNKNOWN:
+            return exc
+        return RelayError(1, "KeyboardInterrupt", data=data)
     if isinstance(exc, RelayError):
         return exc
     s = http_status(exc)
     kind = type(exc).__name__
+    return RelayError(_error_code(exc, s), f"{kind} (HTTP {s})" if s else kind)
+
+
+def _error_code(exc, s):
+    kind = type(exc).__name__
     if isinstance(exc, BrokenPipeError):
-        code = 7
-    elif quota_error(exc):
-        code = 4
-    elif forbidden(exc) or auth_rejected(exc):
-        code = 3
-    elif s == 404 or kind == "NotExistError":
-        code = 5
-    elif (
+        return 7
+    if quota_error(exc):
+        return 4
+    if forbidden(exc) or auth_rejected(exc):
+        return 3
+    if s == 404 or kind == "NotExistError":
+        return 5
+    if (
         s == 429
         or kind
         in (
@@ -198,10 +264,10 @@ def classify_error(exc):
             kind,
         )
     ):
-        code = 6
-    elif s in (400, 409, 412, 413):
-        code = 4
-    elif kind in (
+        return 6
+    if s in (400, 409, 412, 413):
+        return 4
+    if kind in (
         "FileIntegrityError",
         "FileSizeMismatchError",
         "CorruptedCacheException",
@@ -210,14 +276,10 @@ def classify_error(exc):
         "BadGzipFile",
         "ZstdError",
     ):
-        code = 7
-    elif (
-        isinstance(exc, PermissionError) or getattr(exc, "errno", None) == errno.ENOSPC
-    ):
-        code = 8
-    else:
-        code = 1
-    return RelayError(code, f"{kind} (HTTP {s})" if s else kind)
+        return 7
+    if isinstance(exc, PermissionError) or getattr(exc, "errno", None) == errno.ENOSPC:
+        return 8
+    return 1
 
 
 def make_success_payload(cmd, data, duration_s):
@@ -248,7 +310,7 @@ def cleanup_failure(primary, failure, *others):
     original = primary if primary is not None else failure
     error = classify_error(original)
     for exc in (failure, *others):
-        record_cleanup(error, error_details(classify_error(exc)))
+        record_cleanup(error, error_details(classify_error(exc, chained=False)))
     if error is original:
         raise error
     raise error from original
@@ -427,9 +489,13 @@ class Config:
         return c
 
     def _protect_bytes(self, data):
-        if data.lstrip(b"\xef\xbb\xbf").strip():
-            self.token_hashes.add(hashlib.sha256(data).hexdigest())
-            self.credential_bytes.add(data)
+        try:
+            if not data.decode("utf-8-sig").strip():
+                return
+        except UnicodeDecodeError:
+            pass  # Protect binary files verbatim, even an incomplete BOM.
+        self.token_hashes.add(hashlib.sha256(data).hexdigest())
+        self.credential_bytes.add(data)
 
     def _load_profiles(self, a, settings, home, path, legacy):
         default_config = home / "config.toml"
@@ -1446,32 +1512,95 @@ def retry(fn, count, corrupt=False, *, cancelled=None):
         try:
             return fn()
         except Exception as exc:
+            if is_interrupted(exc):
+                raise
             e = classify_error(exc)
             if e.unresolved_cleanup:
                 raise
             if n == count or not (e.exit_code == 6 or corrupt and e.exit_code == 7):
                 raise
             delay = min(2**n, 30)
+            if cancelled is not None and cancelled.wait(delay):
+                raise
             if cancelled is None:
                 time.sleep(delay)
-            elif cancelled.wait(delay):
-                raise
+
+
+def _checked_stream(response, control, partial, size, expected):
+    """Verify while the response is open so a close timeout cannot hide corruption."""
+    from modelscope_hub._download import _checkable_content_length
+    from modelscope_hub.constants import DOWNLOAD_CHUNK_SIZE
+
+    require(
+        response.status_code == 200 and "Content-Range" not in response.headers,
+        "Unexpected partial download",
+        7,
+    )
+    announced = _checkable_content_length(response)
+    if size is None:
+        size = announced
+    elif announced is not None:
+        require(announced == size, "Download size mismatch", 7)
+    linked = response.headers.get("X-Linked-ETag", "").strip('"').lower()
+    if expected is None and valid_sha(linked):
+        expected = linked
+    digest = hashlib.sha256() if expected else None
+    received = 0
+    with partial.open("xb") as stream:
+        for chunk in control.chunks(response, DOWNLOAD_CHUNK_SIZE):
+            received += len(chunk)
+            require(size is None or received <= size, "Download size exceeded", 7)
+            stream.write(chunk)
+            if digest is not None:
+                digest.update(chunk)
+        require(size is None or received == size, "Download size mismatch", 7)
+        if digest is not None:
+            require(digest.hexdigest() == expected, "Download hash mismatch", 7)
 
 
 def _strict_sdk_downloads(manager):
-    """Expose the first integrity error before the SDK can retry the file."""
-    from modelscope_hub.errors import FileIntegrityError
+    """Use the SDK's bounded read session once per relay attempt.
 
-    download = getattr(manager, "_download_with_resume", None)
-    require(callable(download), "Unsupported SDK download integrity hook")
+    SDK 0.7.3's retry and range settings are module globals. Replace only
+    this manager's transfer step so sibling range errors cannot be discarded.
+    """
+    from modelscope_hub._download import _incomplete_path
 
-    def download_once(*args, **kwargs):
+    require(
+        callable(getattr(manager, "_download_with_resume", None)),
+        "Unsupported SDK download integrity hook",
+    )
+
+    def download_once(
+        repo_id,
+        repo_type,
+        file_path,
+        revision,
+        target,
+        *,
+        control,
+        file_size=None,
+        expected_sha256=None,
+        user_agent=None,
+        **kwargs,
+    ):
+        partial = _incomplete_path(target)
+        headers = manager._build_download_headers(user_agent, accelerate=False)
         try:
-            return download(*args, **kwargs)
-        except FileIntegrityError as exc:
-            # In 0.7.3 this includes size mismatches. A later SDK retry could
-            # hide either behind a timeout and allow an unsafe mirror switch.
-            raise RelayError(7, "Download integrity check failed") from exc
+            # DownloadManager.download_file already entered client.read_context.
+            response = manager._client.download_stream(
+                repo_id, repo_type, file_path, revision, headers=headers
+            )
+            with control.response(response):
+                _checked_stream(response, control, partial, file_size, expected_sha256)
+            control.check()
+            partial.replace(target)
+            return target
+        except Exception as exc:
+            # The SDK's outer loop also retries FileIntegrityError.
+            if integrity_failure(exc) and not isinstance(exc, RelayError):
+                raise classify_error(exc) from exc
+            raise
 
     manager._download_with_resume = download_once
 
@@ -1618,7 +1747,7 @@ def _close_hub(hub, primary, result):
             error.data = result
         elif error.data is None:
             error.data = {}
-        details = error_details(classify_error(secondary))
+        details = error_details(classify_error(secondary, chained=False))
         error.data.setdefault("close_errors", []).append(dict(details, site=hub.site))
         if error is secondary:
             raise
@@ -1675,17 +1804,75 @@ def _authenticate_hub(hub, probe):
     hub.user = user.username
 
 
-def _listing_fields(raw):
+def _listing_fields(raw, *, code=8):
     """Match provider keys such as BlobId/blob_id and ETag/etag without data loss."""
-    require(isinstance(raw, dict), "Invalid repository listing")
+    require(isinstance(raw, dict), "Invalid repository listing", code)
     fields = {}
     for key, value in raw.items():
         name = key.replace("_", "").replace("-", "").lower()
         require(
-            name not in fields or fields[name] == value, "Ambiguous repository listing"
+            name not in fields or fields[name] == value,
+            "Ambiguous repository listing",
+            code,
         )
         fields[name] = value
     return fields
+
+
+def _listing_page(response):
+    """A successful HTTP request alone does not establish an empty page."""
+    try:
+        body = _listing_fields(response.json(), code=6)
+    except ValueError as exc:
+        raise RelayError(6, "Invalid repository listing response") from exc
+    code = body.get("code", 200)
+    if str(code).strip() in AUTH_CODES | {
+        "401",
+        "403",
+        "OperationNotAllowed",
+        "10020301011",
+    }:
+        raise RelayError(3, "Repository listing denied")
+    require(
+        body.get("success", True) is True and code in (200, "200"),
+        "Repository listing failed",
+        6,
+    )
+    files = body.get("data")
+    if isinstance(files, dict):
+        files = _listing_fields(files, code=6).get("files")
+    require(
+        isinstance(files, list) and all(isinstance(entry, dict) for entry in files),
+        "Invalid repository listing data",
+        6,
+    )
+    return files
+
+
+def _dataset_entries(client, repo):
+    # SDK 0.7.3 list_dataset_files_paginated drops business failures and
+    # treats null Data as the final page. Check every raw page instead.
+    from modelscope_hub.constants import REPO_TREE_MAX_REQUESTS
+
+    size = 200
+    for number in range(1, REPO_TREE_MAX_REQUESTS + 1):
+        response = client._request_repo_tree(
+            f"datasets/{repo}/repo/tree",
+            {
+                "Revision": "master",
+                "Recursive": "True",
+                "PageNumber": number,
+                "PageSize": size,
+            },
+            repo_id=repo,
+            authorized=False,
+            max_attempts=1,
+        )
+        entries = _listing_page(response)
+        yield from entries
+        if len(entries) < size:
+            return
+    raise RelayError(6, "Repository listing page limit exceeded")
 
 
 def _listing_item(raw):
@@ -1794,13 +1981,16 @@ class Hub:
         )
 
     def files(self, repo):
-        # Keep SDK dataset pagination, but intercept the raw records before
-        # HubApi converts them to FileInfo and discards ETag, Oid and revision.
-        source = self.api.legacy if self._native_sdk else self.api
+        # HubApi's FileInfo conversion drops ETag, Oid and revision.
+        entries = (
+            _dataset_entries(self.api.legacy, repo)
+            if self._native_sdk
+            else self.api.list_repo_files(
+                repo_id=repo, repo_type="dataset", recursive=True
+            )
+        )
         found = {}
-        for item in source.list_repo_files(
-            repo_id=repo, repo_type="dataset", recursive=True
-        ):
+        for item in entries:
             if isinstance(item, dict):
                 item = _listing_item(item)
             if item.type == "tree":
@@ -2122,7 +2312,7 @@ def _probe_identity(resolved, budget, deadline, local):
             scope.enter_context(redirect_stderr(sink))
             scope.enter_context(network_isolation(resolved.network))
         _check_probe_deadline(deadline)
-        h = owner.enter_context(managed_hub(Hub(resolved, budget)))
+        h = owner.enter_context(managed_hub(Hub(resolved, budget), {}))
         if local is not None:
             local.attach(h, owner)
         _check_probe_deadline(deadline)
@@ -2138,14 +2328,36 @@ def _probe_worker(sender, resolved, budget, deadline, local=None, *, scratch=Non
     with sender:
         try:
             user, rtt = _probe_identity(resolved, budget, deadline, local)
-            result = 0, user, rtt
+            result = 0, user, rtt, ()
         except KeyboardInterrupt:
-            result = None, None, None
+            result = None, None, None, ()
         except Exception as exc:  # noqa: BLE001 - only send classified SDK errors
             error = classify_error(exc)
-            result = int(error.exit_code), str(error), None
+            # No SDK exceptions or close messages should cross the pipe.
+            close = (error.data or {}).get("close_errors", ())
+            codes = tuple(int(ExitCode[item["class"]]) for item in close)
+            result = int(error.exit_code), str(error), None, codes
         with suppress(OSError):  # The deadline may already have closed the receiver.
             sender.send(result)
+
+
+def _receive_probe(reader, site):
+    try:
+        code, value, rtt, close_codes = reader.recv()
+    except (OSError, EOFError):
+        raise RelayError(6, "Probe connection lost") from None
+    if code is None:
+        raise KeyboardInterrupt
+    if not code:
+        return value, rtt
+    error = RelayError(code, value)
+    if close_codes:
+        errors = []
+        for close_code in close_codes:
+            close = RelayError(close_code, "Probe session close failed")
+            errors.append(dict(error_details(close), site=site))
+        error.data = {"close_errors": errors}
+    raise error
 
 
 def _reap_probe(process):
@@ -2247,16 +2459,12 @@ def _probe_connections(config, candidates, budget, cleanup):
                     break
                 resolved, local = pending.pop(reader)
                 try:
-                    code, value, rtt = reader.recv()
-                except (OSError, EOFError):
-                    code, value, rtt = 6, "Probe connection lost", None
-                if code is None:
-                    raise KeyboardInterrupt
-                if code:
-                    failures[resolved.site] = RelayError(code, value)
+                    user, rtt = _receive_probe(reader, resolved.site)
+                except RelayError as exc:
+                    failures[resolved.site] = exc
                     continue
                 h = _promote_probe(resolved, local, budget, cleanup)
-                h.user, h.rtt_s = value, rtt
+                h.user, h.rtt_s = user, rtt
                 healthy[h.site] = h
         for resolved, _ in pending.values():
             failures[resolved.site] = RelayError(6, "Probe timed out")
@@ -2266,6 +2474,7 @@ def _probe_connections(config, candidates, budget, cleanup):
 
 def _probe_diagnostics(config, candidates, healthy, failures):
     sites = {}
+    close_errors = []
     for site in candidates:
         ok = site in healthy
         info = sites[site] = {
@@ -2279,7 +2488,11 @@ def _probe_diagnostics(config, candidates, healthy, failures):
             h = healthy[site]
             info.update(username=h.user, rtt_ms=round(h.rtt_s * 1000, 2))
         else:
-            info["error"] = error_details(failures[site])
+            failure = failures[site]
+            info["error"] = error_details(failure)
+            if close := (failure.data or {}).get("close_errors"):
+                info["close_errors"] = close
+                close_errors.extend(close)
     if not healthy:
         # Safety failures take priority. A transient failure on either site
         # makes a later retry useful even when the other rejected its token.
@@ -2290,9 +2503,10 @@ def _probe_diagnostics(config, candidates, healthy, failures):
         message = (
             str(failures[candidates[0]]) if len(candidates) == 1 else "No healthy site"
         )
-        raise RelayError(
-            code, message, data={"sites": sites, "network": config.network}
-        )
+        data = {"sites": sites, "network": config.network}
+        if close_errors:
+            data["close_errors"] = close_errors
+        raise RelayError(code, message, data=data)
     return sites
 
 
@@ -2978,14 +3192,37 @@ def checkpoint(a, h, redactor, loc, m, *, inventory=None):
     if inventory is not None:
         inventory.manifests.add(sha)
     retry(lambda: h.upload(repo, control, raw, m["visibility"]), a.retries)
-    tree = _files(h, repo, a.retries)
-    if inventory is not None:
-        inventory.observe(tree, control)
-    _check_manifest_listing(control, raw, sha, tree, 7)
-    require(_read(h, repo, control, a.retries) == raw, "Checkpoint not confirmed", 7)
+    confirmation = (
+        inventory.confirm_write(h, repo, control, a.retries)
+        if inventory is not None
+        else contextlib.nullcontext(_files(h, repo, a.retries))
+    )
+    with confirmation as tree:
+        _check_manifest_listing(control, raw, sha, tree, 7)
+        require(
+            _read(h, repo, control, a.retries) == raw, "Checkpoint not confirmed", 7
+        )
     if inventory is not None:
         inventory.manifests = {sha}
     return sha
+
+
+@contextlib.contextmanager
+def staging_lock(folder, *, operation="push"):
+    """Release the lock before propagating a failure from the locked operation."""
+    primary = None
+    try:
+        with push_lock(folder, operation=operation):
+            try:
+                yield
+            except BaseException as exc:  # noqa: BLE001 - defer until unlock
+                primary = exc
+    except (Exception, KeyboardInterrupt) as failure:
+        if primary is None:
+            raise
+        cleanup_failure(primary, failure)
+    if primary is not None:
+        raise primary
 
 
 def push(a, h, c, redactor, source):
@@ -3006,7 +3243,7 @@ def push(a, h, c, redactor, source):
         "Push staging overlaps source",
     )
     require(not dest or not dest.is_relative_to(folder), "Receipt overlaps staging")
-    with push_lock(folder):
+    with staging_lock(folder):
         return _push_locked(a, h, redactor, loc, root, sources, folder, dest)
 
 
@@ -3136,7 +3373,7 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
         try:
             retry(lambda: h.verify_repo(repo, a.visibility), a.retries)
         except Exception as exc:
-            if classify_error(exc).exit_code == 5:
+            if repo_missing(exc):
                 raise RelayError(2, "Compression requires pack mode") from None
             raise
     else:
@@ -3435,7 +3672,9 @@ class _DeletionPlan:
         failure = None
         try:
             self.hub.delete_repo(self.loc["repo_id"])
-        except Exception as exc:  # noqa: BLE001 - confirm even a lost acknowledgement
+        except Exception as exc:
+            if is_interrupted(exc):
+                raise
             if forbidden(exc, structured_only=True):
                 self._confirmed([])  # A definitive refusal permits file fallback.
                 self.result["repo_error"] = error_details(classify_error(exc))
@@ -3445,11 +3684,12 @@ class _DeletionPlan:
             self._confirm_absence()
         except (Exception, KeyboardInterrupt) as exc:
             self.result["confirmation_error"] = error_details(classify_error(exc))
-            if failure is not None:
-                raise failure from exc
-            raise
-        self._confirmed(paths)
-        self.result.update(repo_deleted=True, files_deleted=True)
+            if failure is None or is_interrupted(exc):
+                raise
+        else:
+            self._confirmed(paths)
+            self.result.update(repo_deleted=True, files_deleted=True)
+        # Confirmation is a separate operation, never the cause of the lost ACK.
         if failure is not None:
             raise failure
         return True
@@ -3470,27 +3710,37 @@ class _DeletionPlan:
         failure = None
         try:
             self.hub.delete_files(repo, batch)
-        except Exception as exc:  # noqa: BLE001 - verify even a lost acknowledgment
+        except Exception as exc:
+            if is_interrupted(exc):
+                raise
             failure = exc
         try:
             current = _files(self.hub, repo, self.options.retries)
         except (Exception, KeyboardInterrupt) as exc:
             self.result["confirmation_error"] = error_details(classify_error(exc))
-            if failure is not None:
-                raise failure from exc
-            raise
+            if failure is None or is_interrupted(exc):
+                raise
+            current = None
+        if current is None:
+            raise failure
         deleted = [name for name in batch if name not in current]
-        replaced = [
+        # Matching length and repository revision cannot prove that a surviving
+        # object is the one we tried to delete. Keep the lost ACK unresolved.
+        unconfirmed = [
             n
             for n in batch
-            if n in current and _file_snapshot(current[n]) != self.snapshot[n]
+            if n in current
+            and (
+                _needs_readback(current[n])
+                or _file_snapshot(current[n]) != self.snapshot[n]
+            )
         ]
         self._confirmed(deleted)
-        if replaced:
-            self.result.update(deletion_unconfirmed=True, unconfirmed_paths=replaced)
+        if unconfirmed:
+            self.result.update(deletion_unconfirmed=True, unconfirmed_paths=unconfirmed)
             if failure is not None:
                 raise failure
-            raise RelayError(8, "Deleted path was replaced")
+            raise RelayError(8, "Cannot confirm identity of surviving path")
         if failure is not None and (
             self.manifests is not None
             or not deleted
@@ -3678,8 +3928,8 @@ def _download_child(settings, repo, name, folder, part, range_workers):
     # SDK diagnostics must not bypass the parent's redaction or JSON protocol.
     network, site, token, timeout = settings
     status = part.get("_status", bytearray(3))
-    # A replicate worker downloads only one part. Cap the SDK's merge overhead
-    # and set its range concurrency in this private process before SDK import.
+    # Limit range workers for injected clients in this private process.
+    # Strict native SDK downloads disable parallel ranges at the manager.
     if range_workers:
         os.environ["MODELSCOPE_DOWNLOAD_PARALLEL_WORKERS"] = str(range_workers)
         os.environ["MODELSCOPE_DOWNLOAD_PART_SIZE_MB"] = "32"
@@ -3710,7 +3960,10 @@ def _download_child(settings, repo, name, folder, part, range_workers):
             status[1] = 0
         except (Exception, KeyboardInterrupt) as exc:
             error = classify_error(exc)
-            status[0] = status[0] or error.exit_code
+            # Teardown can expose a chained integrity failure after the initial
+            # classification. Keep it across the numeric process boundary.
+            if not status[0] or error.exit_code == ExitCode.INTEGRITY:
+                status[0] = error.exit_code
             data = error.data or {}
             close = data.get("close_errors")
             status[1] = ExitCode[close[0]["class"]] if close else 0
@@ -3800,11 +4053,20 @@ def _monitor_process(process, monitor, message, status, site, folder, integrity_
     # Read after reaping. A cancellation or timeout can race the child's own
     # integrity check or interrupt its session teardown.
     if any(status) or exitcode:
-        error = _child_error(status, exitcode, site, integrity_code)
-        if primary is not None:
-            error.data = dict(
-                error.data or {}, watchdog_error=error_details(classify_error(primary))
-            )
+        child = _child_error(status, exitcode, site, integrity_code)
+        if isinstance(primary, KeyboardInterrupt) and not status[0]:
+            # A close or cleanup marker alone cannot supersede Ctrl-C.
+            error = classify_error(primary)
+            _merge_download_diagnostics(error, child)
+        else:
+            error = child
+            if primary is not None:
+                error.data = dict(
+                    error.data or {},
+                    watchdog_error=error_details(classify_error(primary)),
+                )
+        if primary is not None and error is not primary:
+            error.__cause__ = primary
         primary = error
     if failures:
         cleanup = classify_error(failures[0])
@@ -3813,9 +4075,14 @@ def _monitor_process(process, monitor, message, status, site, folder, integrity_
         for secondary in failures[1:]:
             record_cleanup(cleanup, error_details(classify_error(secondary)))
         if primary is None:
+            if cleanup is not failures[0]:
+                raise cleanup from failures[0]
             raise cleanup
         error = classify_error(primary)
         _merge_download_diagnostics(error, cleanup)
+        if _unreaped(cleanup) and error.exit_code in (4, 5, 6, 10):
+            # The worker may still be writing. Keep staging and block retries.
+            raise RelayError(8, str(cleanup), data=error.data) from primary
         if error is not primary:
             raise error from primary
     if primary is not None:
@@ -3923,7 +4190,9 @@ def _injected_download(
         # A cancelled socket may surface as a generic OSError. Do not let a
         # watchdog timeout replace an independent verification failure.
         if primary is None or (
-            isinstance(primary, OSError) and classify_error(primary).exit_code == 1
+            isinstance(primary, OSError)
+            and not is_interrupted(primary)
+            and classify_error(primary).exit_code == 1
         ):
             primary = watchdog
         elif not isinstance(watchdog, CancelledError):
@@ -3931,6 +4200,8 @@ def _injected_download(
             error.data = dict(
                 error.data or {}, watchdog_error=error_details(classify_error(watchdog))
             )
+            if error is not primary:
+                error.__cause__ = primary
             primary = error
     if cleanup:
         cleanup_failure(primary, *cleanup)
@@ -4018,7 +4289,7 @@ def pull(a, h, loc, r, persistent_root, credentials, *, attempt=None):
         and (base == root / STAGE or not stage.is_relative_to(root)),
         "Staging overlaps destination",
     )
-    with push_lock(stage, operation="pull"):
+    with staging_lock(stage, operation="pull"):
         result = _pull_locked(a, h, m, sha, root, stage, attempt)
         if a.clean and not attempt:
             clean_after_pull(result, clean, a, h, loc, r, sha)
@@ -4231,7 +4502,7 @@ def _pull_locked(a, h, m, sha, root, stage, attempt):
     parts = m["parts"]
     records, paths, skip = _pull_plan(a, m, root, stage)
     owned = _pull_parts(a, h, m, stage, paths, attempt)
-    primary = None
+    result = {}
     try:
         if attempt:
             attempt.restoring = True
@@ -4245,18 +4516,23 @@ def _pull_locked(a, h, m, sha, root, stage, attempt):
             for name, f in records.items():
                 if name not in skip and not f["mode"] & 0o400:
                     output_path(root, name).chmod(f["mode"])
-    except (Exception, KeyboardInterrupt) as exc:
-        primary = exc
-        raise
-    finally:
+        result.update(
+            receipt(m, sha),
+            restored=len(records) - len(skip),
+            skipped=len(skip),
+            state=m["state"],
+        )
+    except BaseException as exc:
         if not a.keep_staging:
-            _clear_owned(stage, owned, primary)
-    return dict(
-        receipt(m, sha),
-        restored=len(records) - len(skip),
-        skipped=len(skip),
-        state=m["state"],
-    )
+            _clear_owned(stage, owned, exc)
+        raise
+    if not a.keep_staging:
+        try:
+            _clear_owned(stage, owned)
+        except RelayError as error:
+            error.data = dict(result, **(error.data or {}))
+            raise
+    return result
 
 
 def _list_transfers(a, h, c, redactor):
@@ -4436,7 +4712,7 @@ def replicate(a, config, redactor, route):
                 visibility=replica["visibility"],
             )
             return recovery
-        with push_lock(stage, operation="replicate"):
+        with staging_lock(stage, operation="replicate"):
             disk_check(stage, max(p["size_bytes"] for p in m["parts"]))
             secrets = {value.encode().lower() for value in redactor.secrets}
             secrets.update(data.lower() for data in config.credential_bytes)
@@ -4545,6 +4821,18 @@ class _ReplicaInventory:
         self.written = {}
         self.manifests = set()
 
+    @contextlib.contextmanager
+    def confirm_write(self, hub, repo, name, retries):
+        """A listed replacement is ours only after the write is verified."""
+        try:
+            tree = _files(hub, repo, retries)
+            yield tree
+            self.observe(tree, name)
+        except BaseException:
+            # Even a later return to the old bytes or ETag cannot undo this.
+            self.changed = True
+            raise
+
     def observe(self, tree, write=None):
         current = tree_snapshot(tree, self.prefix)
         expected = self.known.copy()
@@ -4578,17 +4866,14 @@ def _copy_part(a, src, dst, original, p, m, stage, inventory, check):
         # Remember an attempted write even if the SDK loses its acknowledgement.
         inventory.written[name] = dict(p, state="uploaded")
         retry(lambda: dst.upload(repo, name, path, m["visibility"]), a.retries, True)
-        tree = _files(dst, repo, a.retries)
-        inventory.observe(tree, name)
-        require(present(p, tree), "Uploaded part not confirmed", 7)
+        with inventory.confirm_write(dst, repo, name, a.retries) as tree:
+            require(present(p, tree), "Uploaded part not confirmed", 7)
         p.update(state="uploaded", uploaded_at=now())
 
 
 def _verify_replica(a, dst, m, inventory, stage, checkpoint_sha, *, published=False):
     repo, prefix = m["repo_id"], m["remote_prefix"]
     control = prefix + "manifest.json"
-    tree = _files(dst, repo, a.retries)
-    inventory.observe(tree)
 
     def verify_control():
         raw = _read(dst, repo, control, a.retries)
@@ -4596,17 +4881,19 @@ def _verify_replica(a, dst, m, inventory, stage, checkpoint_sha, *, published=Fa
         _check_manifest_listing(control, raw, checkpoint_sha, tree, 7)
 
     try:
+        tree = _files(dst, repo, a.retries)
+        inventory.observe(tree)
         verify_control()
         for name, part in inventory.written.items():
             if not published or _needs_readback(tree[name]):
                 _verify_remote_part(a, dst, repo, part, tree, code=7, folder=stage)
         if _needs_readback(tree[control]):
             verify_control()
+        inventory.observe(_files(dst, repo, a.retries))
     except Exception as exc:
-        if classify_error(exc).exit_code == 7:
+        if classify_error(exc).exit_code in (5, 7, 8):
             inventory.changed = True
         raise
-    inventory.observe(_files(dst, repo, a.retries))
 
 
 def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
@@ -4643,18 +4930,20 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
         sha = publish()
         _verify_replica(a, dst, m, inventory, stage, sha, published=True)
         return receipt(m, sha), csha
-    except (Exception, KeyboardInterrupt) as exc:
-        error = classify_error(exc)
-        rollback = {"repo_deleted": False, "files_deleted": False}
-        if created or inventory.manifests:
-            try:
-                _rollback(a, dst, m, stage, inventory, rollback)
-            except (Exception, KeyboardInterrupt) as cleanup:  # noqa: BLE001 - keep the primary error
-                rollback["error"] = error_details(classify_error(cleanup))
-        error.data = dict(error.data or {}, target=loc, rollback=rollback)
-        if error is exc:
-            raise
-        raise error from exc
+    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - re-raise after rollback
+        primary = exc
+    # Keep the original failure out of the rollback's own exception chain.
+    error = classify_error(primary)
+    rollback = {"repo_deleted": False, "files_deleted": False}
+    if created or inventory.manifests:
+        try:
+            _rollback(a, dst, m, stage, inventory, rollback)
+        except (Exception, KeyboardInterrupt) as cleanup:  # noqa: BLE001 - keep the primary error
+            rollback["error"] = error_details(classify_error(cleanup))
+    error.data = dict(error.data or {}, target=loc, rollback=rollback)
+    if error is primary:
+        raise primary
+    raise error from primary
 
 
 def _rollback(a, dst, m, stage, inventory, result):
@@ -4687,15 +4976,17 @@ def _rollback(a, dst, m, stage, inventory, result):
 
 
 def _pull_candidates(a, config, sites, stack, result):
+    def own(h):
+        # Until attempted, each session belongs to the outer cleanup stack.
+        owner = stack.enter_context(contextlib.ExitStack())
+        owner.enter_context(managed_hub(h, result))
+        return h, owner
+
     if len(sites) > 1:
         ranked, diagnostics = probe_ranked(config, sites, a.timeout)
-        for h in ranked:
-            stack.enter_context(managed_hub(h, result))
-        return ranked, diagnostics
-    h = stack.enter_context(
-        managed_hub(connect(config.resolve(sites[0]), a.timeout), result)
-    )
-    return [h], {
+        return [own(h) for h in ranked], diagnostics
+    h = connect(config.resolve(sites[0]), a.timeout)
+    return [own(h)], {
         "selection_reason": "explicit" if a.endpoint in SITES else "single_site",
         "sites": _probe_diagnostics(config, sites, {h.site: h}, {}),
     }
@@ -4707,11 +4998,14 @@ def pull_mirror(a, config, redactor, route):
     result = {}
     with contextlib.ExitStack() as stack:
         ranked, info = _pull_candidates(a, config, route.download_sites, stack, result)
-        for index, h in enumerate(ranked):
+        info.update(schema_version=2, content_sha256=r2["content_sha256"])
+        for index, (h, owner) in enumerate(ranked):
             attempt = PullAttempt(r2)
             loc, r = route.entries[h.site]
             try:
-                result.update(pull(a, h, loc, r, *local, attempt=attempt))
+                with owner.pop_all():
+                    result.update(pull(a, h, loc, r, *local, attempt=attempt))
+                    result.update(info)
                 break
             except (Exception, KeyboardInterrupt) as exc:
                 error = classify_error(exc)
@@ -4720,33 +5014,20 @@ def pull_mirror(a, config, redactor, route):
                 if (
                     attempt.restoring
                     or error.unresolved_cleanup
-                    or _interrupted(exc)
+                    or is_interrupted(exc)
                     or error.exit_code not in (4, 5, 6)
                     or index + 1 == len(ranked)
                 ):
-                    info.update(error.data or {})
-                    raise RelayError(error.exit_code, str(error), data=info) from exc
+                    report = dict(error.data or {}, **info)
+                    raise RelayError(error.exit_code, str(error), data=report) from exc
                 info["failover"] = {
                     "from": h.site,
-                    "to": ranked[index + 1].site,
+                    "to": ranked[index + 1][0].site,
                     "error": details,
                 }
-        result.update(info, schema_version=2, content_sha256=r2["content_sha256"])
     if a.clean:
         clean_after_pull(result, clean_mirror, a, config, redactor, route)
     return result
-
-
-def _interrupted(exc):
-    pending, seen = [exc], set()
-    while pending:
-        current = pending.pop()
-        if isinstance(current, KeyboardInterrupt):
-            return True
-        if current is not None and id(current) not in seen:
-            seen.add(id(current))
-            pending.extend((current.__cause__, current.__context__))
-    return False
 
 
 def _visit_mirrors(
@@ -4764,7 +5045,7 @@ def _visit_mirrors(
             results[site] = dict(
                 error.data or {}, site=site, error=error_details(error)
             )
-            if _interrupted(exc):
+            if is_interrupted(exc):
                 code = 1
                 break
             code = max(code, error.exit_code)
@@ -5204,7 +5485,7 @@ def _transfer_options(cmd, p):
             type=int,
             choices=range(1, 17),
             default={"pull": 4, "replicate": 1}.get(cmd),
-            help="Parallel range streams per part (default 1)"
+            help="Range worker limit (default 1). Strict SDK downloads use one stream."
             if cmd == "replicate"
             else "Concurrent shard downloads for pull (default 4)",
         )

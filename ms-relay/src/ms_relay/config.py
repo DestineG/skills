@@ -164,9 +164,13 @@ class Config:
         return c
 
     def _protect_bytes(self, data):
-        if data.lstrip(b"\xef\xbb\xbf").strip():
-            self.token_hashes.add(hashlib.sha256(data).hexdigest())
-            self.credential_bytes.add(data)
+        try:
+            if not data.decode("utf-8-sig").strip():
+                return
+        except UnicodeDecodeError:
+            pass  # Protect binary files verbatim, even an incomplete BOM.
+        self.token_hashes.add(hashlib.sha256(data).hexdigest())
+        self.credential_bytes.add(data)
 
     def _load_profiles(self, a, settings, home, path, legacy):
         default_config = home / "config.toml"

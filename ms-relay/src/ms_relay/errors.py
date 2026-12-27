@@ -144,12 +144,28 @@ def auth_rejected(exc):
     )
 
 
-def repo_missing(exc):
-    """Only explicit provider results can establish repository absence."""
+def _absence_result(exc):
+    # SDK business codes can override HTTP 404. Do not turn an ambiguous
+    # response (especially a private repository denial) into proof of deletion.
+    codes = {value.strip() for value in structured_codes(exc)}
+    if codes - {"404", "ResourceNotFound", "E3020", "E9001"}:
+        return False
+    if type(exc).__name__ in (
+        "AuthenticationError",
+        "InvalidAuthentication",
+        "PermissionDeniedError",
+        "OperationNotAllowed",
+    ):
+        return False
+    if isinstance(exc, (ConnectionError, TimeoutError, PermissionError)):
+        return False
+    status = http_status(exc, structured_only=True)
+    response_status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status not in (None, 404) or response_status not in (None, 404):
+        return False
     if isinstance(exc, RelayError):
         return exc.exit_code == ExitCode.NOT_FOUND
-    status = http_status(exc, structured_only=True)
-    return status == 404 or (status is None and type(exc).__name__ == "NotExistError")
+    return status == 404 or type(exc).__name__ == "NotExistError"
 
 
 def forbidden(exc, *, structured_only=False):
@@ -163,20 +179,70 @@ def forbidden(exc, *, structured_only=False):
     )
 
 
-def classify_error(exc):
+def _exception_graph(exc):
+    """Walk explicit causes, implicit contexts and groups, including cycles."""
+    pending, seen = [exc], set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        pending.extend((current.__context__, current.__cause__))
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+
+
+def repo_missing(exc):
+    """Require unambiguous absence across SDK wrappers and legacy fallbacks."""
+    return exc is not None and all(_absence_result(e) for e in _exception_graph(exc))
+
+
+def is_interrupted(exc):
+    return any(isinstance(e, KeyboardInterrupt) for e in _exception_graph(exc))
+
+
+def integrity_failure(exc):
+    return any(
+        getattr(e, "exit_code", None) == ExitCode.INTEGRITY
+        or any(
+            cls.__name__ in ("FileIntegrityError", "FileSizeMismatchError")
+            for cls in type(e).__mro__
+        )
+        for e in _exception_graph(exc)
+    )
+
+
+def classify_error(exc, *, chained=True):
+    # A response close or SDK wrapper can mask the first, decisive failure.
+    # Secondary diagnostics must not inherit that failure via __context__.
+    data = exc.data if isinstance(exc, RelayError) else None
+    if chained and integrity_failure(exc):
+        if isinstance(exc, RelayError) and exc.exit_code == ExitCode.INTEGRITY:
+            return exc
+        return RelayError(7, "Download integrity check failed", data=data)
+    if chained and is_interrupted(exc):
+        if isinstance(exc, RelayError) and exc.exit_code == ExitCode.UNKNOWN:
+            return exc
+        return RelayError(1, "KeyboardInterrupt", data=data)
     if isinstance(exc, RelayError):
         return exc
     s = http_status(exc)
     kind = type(exc).__name__
+    return RelayError(_error_code(exc, s), f"{kind} (HTTP {s})" if s else kind)
+
+
+def _error_code(exc, s):
+    kind = type(exc).__name__
     if isinstance(exc, BrokenPipeError):
-        code = 7
-    elif quota_error(exc):
-        code = 4
-    elif forbidden(exc) or auth_rejected(exc):
-        code = 3
-    elif s == 404 or kind == "NotExistError":
-        code = 5
-    elif (
+        return 7
+    if quota_error(exc):
+        return 4
+    if forbidden(exc) or auth_rejected(exc):
+        return 3
+    if s == 404 or kind == "NotExistError":
+        return 5
+    if (
         s == 429
         or kind
         in (
@@ -192,10 +258,10 @@ def classify_error(exc):
             kind,
         )
     ):
-        code = 6
-    elif s in (400, 409, 412, 413):
-        code = 4
-    elif kind in (
+        return 6
+    if s in (400, 409, 412, 413):
+        return 4
+    if kind in (
         "FileIntegrityError",
         "FileSizeMismatchError",
         "CorruptedCacheException",
@@ -204,14 +270,10 @@ def classify_error(exc):
         "BadGzipFile",
         "ZstdError",
     ):
-        code = 7
-    elif (
-        isinstance(exc, PermissionError) or getattr(exc, "errno", None) == errno.ENOSPC
-    ):
-        code = 8
-    else:
-        code = 1
-    return RelayError(code, f"{kind} (HTTP {s})" if s else kind)
+        return 7
+    if isinstance(exc, PermissionError) or getattr(exc, "errno", None) == errno.ENOSPC:
+        return 8
+    return 1
 
 
 def make_success_payload(cmd, data, duration_s):
@@ -242,7 +304,7 @@ def cleanup_failure(primary, failure, *others):
     original = primary if primary is not None else failure
     error = classify_error(original)
     for exc in (failure, *others):
-        record_cleanup(error, error_details(classify_error(exc)))
+        record_cleanup(error, error_details(classify_error(exc, chained=False)))
     if error is original:
         raise error
     raise error from original

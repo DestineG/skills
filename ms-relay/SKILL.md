@@ -57,7 +57,7 @@ default_repo = "alice_global/transfer"
 ## 双站镜像（v2）
 
 - 确认允许跨站复制后，在有两站独立凭据的机器执行 `ms-relay replicate --from-receipt cn.json --to ai --receipt-out both.json --dry-run --json`。预演检查暂存与回执路径、已有目标仓可见性和前缀冲突，列举失败即停，不下载数据卷。核对目标仓、ID 与卷大小后去掉 `--dry-run`。反向用 `--to cn`。禁用 `--endpoint`、`--consume`。
-- 输入完整 v1 或仅含源站的 v2，默认沿用源 ID 和可见性。上传前扫描凭据，逐文件核验 SHA-256（tar 逐成员校验，分片文件额外下载一遍跨卷扫描），据此重算内容摘要。`--workers` 限单卷内下载并发（默认 1）。目标卷全部通过校验后才发布 `complete`，缺哈希时回读。发布后再次回读无稳定标识的卷并复查列表和对象身份，再原子写 v2（可同路径）。失败查 `data.target`、`data.rollback`、`data.receipt`。v2 不可用于 `push --resume-from`。
+- 输入完整 v1 或仅含源站的 v2，默认沿用源 ID 和可见性。上传前扫描凭据，逐文件核验 SHA-256（tar 逐成员校验，分片文件额外下载一遍跨卷扫描），据此重算内容摘要。严格校验时 SDK 每卷只用单流下载，调高 `--workers` 也不会并行分段。目标卷全部通过校验后才发布 `complete`，缺哈希时回读。发布后再次回读无稳定标识的卷并复查列表和对象身份，再原子写 v2（可同路径）。失败查 `data.target`、`data.rollback`、`data.receipt`。v2 不可用于 `push --resume-from`。
 - `status --from-receipt both.json` 默认查全部站，`--endpoint cn|ai` 可固定单站。清单须与列表中的路径、大小和可用哈希一致。缺哈希的卷列入 `unverified_parts`，该站 `complete=false`。`pull DEST --from-receipt both.json` 按 RTT 选站，显式配置失效的站点报告 `AUTH`。仅自动选站且还原前遇 4/5/6 可切换一次，卷校验失败保留退出码 7。任一任务清理、回收或关闭失败均阻止切换。
 - `clean --from-receipt both.json` 默认预演所有站。实删须 `--yes --site cn|ai|all`，单站也可用 `--endpoint cn|ai` 代替 `--site`。所选站全部预检通过才逐站复核删除方式、路径、对象身份和已验证的平台文件摘要。只删文件的计划不能升级为整仓删除。失败或中断即停。仅跳过站点不会标为部分删除。查 `sites`、`skipped_sites`、`partial_site_cleanup` 与 `deletion_unconfirmed`。禁用 `--force-no-manifest`。
 - `--site` 仅用于 v2 清理，与 `--endpoint` 互斥。不得用于 v1 或 `TARGET`（退出 2）。

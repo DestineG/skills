@@ -111,7 +111,7 @@ def _transfer_options(cmd, p):
             type=int,
             choices=range(1, 17),
             default={"pull": 4, "replicate": 1}.get(cmd),
-            help="Parallel range streams per part (default 1)"
+            help="Range worker limit (default 1). Strict SDK downloads use one stream."
             if cmd == "replicate"
             else "Concurrent shard downloads for pull (default 4)",
         )

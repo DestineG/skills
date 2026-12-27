@@ -23,6 +23,7 @@ from .errors import (
     cleanup_failure,
     error_details,
     forbidden,
+    is_interrupted,
     record_cleanup,
     repo_missing,
     require,
@@ -360,14 +361,37 @@ def checkpoint(a, h, redactor, loc, m, *, inventory=None):
     if inventory is not None:
         inventory.manifests.add(sha)
     retry(lambda: h.upload(repo, control, raw, m["visibility"]), a.retries)
-    tree = _files(h, repo, a.retries)
-    if inventory is not None:
-        inventory.observe(tree, control)
-    _check_manifest_listing(control, raw, sha, tree, 7)
-    require(_read(h, repo, control, a.retries) == raw, "Checkpoint not confirmed", 7)
+    confirmation = (
+        inventory.confirm_write(h, repo, control, a.retries)
+        if inventory is not None
+        else contextlib.nullcontext(_files(h, repo, a.retries))
+    )
+    with confirmation as tree:
+        _check_manifest_listing(control, raw, sha, tree, 7)
+        require(
+            _read(h, repo, control, a.retries) == raw, "Checkpoint not confirmed", 7
+        )
     if inventory is not None:
         inventory.manifests = {sha}
     return sha
+
+
+@contextlib.contextmanager
+def staging_lock(folder, *, operation="push"):
+    """Release the lock before propagating a failure from the locked operation."""
+    primary = None
+    try:
+        with push_lock(folder, operation=operation):
+            try:
+                yield
+            except BaseException as exc:  # noqa: BLE001 - defer until unlock
+                primary = exc
+    except (Exception, KeyboardInterrupt) as failure:
+        if primary is None:
+            raise
+        cleanup_failure(primary, failure)
+    if primary is not None:
+        raise primary
 
 
 def push(a, h, c, redactor, source):
@@ -388,7 +412,7 @@ def push(a, h, c, redactor, source):
         "Push staging overlaps source",
     )
     require(not dest or not dest.is_relative_to(folder), "Receipt overlaps staging")
-    with push_lock(folder):
+    with staging_lock(folder):
         return _push_locked(a, h, redactor, loc, root, sources, folder, dest)
 
 
@@ -518,7 +542,7 @@ def _push_locked(a, h, redactor, loc, root, sources, folder, dest):
         try:
             retry(lambda: h.verify_repo(repo, a.visibility), a.retries)
         except Exception as exc:
-            if classify_error(exc).exit_code == 5:
+            if repo_missing(exc):
                 raise RelayError(2, "Compression requires pack mode") from None
             raise
     else:
@@ -817,7 +841,9 @@ class _DeletionPlan:
         failure = None
         try:
             self.hub.delete_repo(self.loc["repo_id"])
-        except Exception as exc:  # noqa: BLE001 - confirm even a lost acknowledgement
+        except Exception as exc:
+            if is_interrupted(exc):
+                raise
             if forbidden(exc, structured_only=True):
                 self._confirmed([])  # A definitive refusal permits file fallback.
                 self.result["repo_error"] = error_details(classify_error(exc))
@@ -827,11 +853,12 @@ class _DeletionPlan:
             self._confirm_absence()
         except (Exception, KeyboardInterrupt) as exc:
             self.result["confirmation_error"] = error_details(classify_error(exc))
-            if failure is not None:
-                raise failure from exc
-            raise
-        self._confirmed(paths)
-        self.result.update(repo_deleted=True, files_deleted=True)
+            if failure is None or is_interrupted(exc):
+                raise
+        else:
+            self._confirmed(paths)
+            self.result.update(repo_deleted=True, files_deleted=True)
+        # Confirmation is a separate operation, never the cause of the lost ACK.
         if failure is not None:
             raise failure
         return True
@@ -852,27 +879,37 @@ class _DeletionPlan:
         failure = None
         try:
             self.hub.delete_files(repo, batch)
-        except Exception as exc:  # noqa: BLE001 - verify even a lost acknowledgment
+        except Exception as exc:
+            if is_interrupted(exc):
+                raise
             failure = exc
         try:
             current = _files(self.hub, repo, self.options.retries)
         except (Exception, KeyboardInterrupt) as exc:
             self.result["confirmation_error"] = error_details(classify_error(exc))
-            if failure is not None:
-                raise failure from exc
-            raise
+            if failure is None or is_interrupted(exc):
+                raise
+            current = None
+        if current is None:
+            raise failure
         deleted = [name for name in batch if name not in current]
-        replaced = [
+        # Matching length and repository revision cannot prove that a surviving
+        # object is the one we tried to delete. Keep the lost ACK unresolved.
+        unconfirmed = [
             n
             for n in batch
-            if n in current and _file_snapshot(current[n]) != self.snapshot[n]
+            if n in current
+            and (
+                _needs_readback(current[n])
+                or _file_snapshot(current[n]) != self.snapshot[n]
+            )
         ]
         self._confirmed(deleted)
-        if replaced:
-            self.result.update(deletion_unconfirmed=True, unconfirmed_paths=replaced)
+        if unconfirmed:
+            self.result.update(deletion_unconfirmed=True, unconfirmed_paths=unconfirmed)
             if failure is not None:
                 raise failure
-            raise RelayError(8, "Deleted path was replaced")
+            raise RelayError(8, "Cannot confirm identity of surviving path")
         if failure is not None and (
             self.manifests is not None
             or not deleted
@@ -1060,8 +1097,8 @@ def _download_child(settings, repo, name, folder, part, range_workers):
     # SDK diagnostics must not bypass the parent's redaction or JSON protocol.
     network, site, token, timeout = settings
     status = part.get("_status", bytearray(3))
-    # A replicate worker downloads only one part. Cap the SDK's merge overhead
-    # and set its range concurrency in this private process before SDK import.
+    # Limit range workers for injected clients in this private process.
+    # Strict native SDK downloads disable parallel ranges at the manager.
     if range_workers:
         os.environ["MODELSCOPE_DOWNLOAD_PARALLEL_WORKERS"] = str(range_workers)
         os.environ["MODELSCOPE_DOWNLOAD_PART_SIZE_MB"] = "32"
@@ -1092,7 +1129,10 @@ def _download_child(settings, repo, name, folder, part, range_workers):
             status[1] = 0
         except (Exception, KeyboardInterrupt) as exc:
             error = classify_error(exc)
-            status[0] = status[0] or error.exit_code
+            # Teardown can expose a chained integrity failure after the initial
+            # classification. Keep it across the numeric process boundary.
+            if not status[0] or error.exit_code == ExitCode.INTEGRITY:
+                status[0] = error.exit_code
             data = error.data or {}
             close = data.get("close_errors")
             status[1] = ExitCode[close[0]["class"]] if close else 0
@@ -1182,11 +1222,20 @@ def _monitor_process(process, monitor, message, status, site, folder, integrity_
     # Read after reaping. A cancellation or timeout can race the child's own
     # integrity check or interrupt its session teardown.
     if any(status) or exitcode:
-        error = _child_error(status, exitcode, site, integrity_code)
-        if primary is not None:
-            error.data = dict(
-                error.data or {}, watchdog_error=error_details(classify_error(primary))
-            )
+        child = _child_error(status, exitcode, site, integrity_code)
+        if isinstance(primary, KeyboardInterrupt) and not status[0]:
+            # A close or cleanup marker alone cannot supersede Ctrl-C.
+            error = classify_error(primary)
+            _merge_download_diagnostics(error, child)
+        else:
+            error = child
+            if primary is not None:
+                error.data = dict(
+                    error.data or {},
+                    watchdog_error=error_details(classify_error(primary)),
+                )
+        if primary is not None and error is not primary:
+            error.__cause__ = primary
         primary = error
     if failures:
         cleanup = classify_error(failures[0])
@@ -1195,9 +1244,14 @@ def _monitor_process(process, monitor, message, status, site, folder, integrity_
         for secondary in failures[1:]:
             record_cleanup(cleanup, error_details(classify_error(secondary)))
         if primary is None:
+            if cleanup is not failures[0]:
+                raise cleanup from failures[0]
             raise cleanup
         error = classify_error(primary)
         _merge_download_diagnostics(error, cleanup)
+        if _unreaped(cleanup) and error.exit_code in (4, 5, 6, 10):
+            # The worker may still be writing. Keep staging and block retries.
+            raise RelayError(8, str(cleanup), data=error.data) from primary
         if error is not primary:
             raise error from primary
     if primary is not None:
@@ -1305,7 +1359,9 @@ def _injected_download(
         # A cancelled socket may surface as a generic OSError. Do not let a
         # watchdog timeout replace an independent verification failure.
         if primary is None or (
-            isinstance(primary, OSError) and classify_error(primary).exit_code == 1
+            isinstance(primary, OSError)
+            and not is_interrupted(primary)
+            and classify_error(primary).exit_code == 1
         ):
             primary = watchdog
         elif not isinstance(watchdog, CancelledError):
@@ -1313,6 +1369,8 @@ def _injected_download(
             error.data = dict(
                 error.data or {}, watchdog_error=error_details(classify_error(watchdog))
             )
+            if error is not primary:
+                error.__cause__ = primary
             primary = error
     if cleanup:
         cleanup_failure(primary, *cleanup)
@@ -1400,7 +1458,7 @@ def pull(a, h, loc, r, persistent_root, credentials, *, attempt=None):
         and (base == root / STAGE or not stage.is_relative_to(root)),
         "Staging overlaps destination",
     )
-    with push_lock(stage, operation="pull"):
+    with staging_lock(stage, operation="pull"):
         result = _pull_locked(a, h, m, sha, root, stage, attempt)
         if a.clean and not attempt:
             clean_after_pull(result, clean, a, h, loc, r, sha)
@@ -1613,7 +1671,7 @@ def _pull_locked(a, h, m, sha, root, stage, attempt):
     parts = m["parts"]
     records, paths, skip = _pull_plan(a, m, root, stage)
     owned = _pull_parts(a, h, m, stage, paths, attempt)
-    primary = None
+    result = {}
     try:
         if attempt:
             attempt.restoring = True
@@ -1627,18 +1685,23 @@ def _pull_locked(a, h, m, sha, root, stage, attempt):
             for name, f in records.items():
                 if name not in skip and not f["mode"] & 0o400:
                     output_path(root, name).chmod(f["mode"])
-    except (Exception, KeyboardInterrupt) as exc:
-        primary = exc
-        raise
-    finally:
+        result.update(
+            receipt(m, sha),
+            restored=len(records) - len(skip),
+            skipped=len(skip),
+            state=m["state"],
+        )
+    except BaseException as exc:
         if not a.keep_staging:
-            _clear_owned(stage, owned, primary)
-    return dict(
-        receipt(m, sha),
-        restored=len(records) - len(skip),
-        skipped=len(skip),
-        state=m["state"],
-    )
+            _clear_owned(stage, owned, exc)
+        raise
+    if not a.keep_staging:
+        try:
+            _clear_owned(stage, owned)
+        except RelayError as error:
+            error.data = dict(result, **(error.data or {}))
+            raise
+    return result
 
 
 def _list_transfers(a, h, c, redactor):

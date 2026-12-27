@@ -116,7 +116,7 @@ uv run --project ms-relay ms-relay clean --from-receipt .\both.json --json
 | `--token-file-cn PATH`、`--token-file-ai PATH` | 也可用分站环境变量或配置文件。两站凭据必须不同，源站需可读，目标站需可写。 |
 | `--repo OWNER/REPO` 或 `--namespace OWNER` | 互斥。指定目标共享仓或临时仓的所有者。省略时优先用目标站的默认仓，否则使用该站登录账户的临时仓。 |
 | `--transfer-id ID`、`--visibility private\|public` | 默认沿用源 ID 和源仓可见性。源仓公开时请核实授权，若只供指定成员访问，明确传 `--visibility private`。 |
-| `--tmp-dir DIR`、`--workers 1..16`、`--stall-timeout FLOAT`、`--retries 0..10` | 指定暂存目录、单卷内 SDK 并行下载连接上限（默认 1）、无进展超时秒数（默认 180）与重试次数（默认 3）。超时须为有限正数。始终一次中转一卷。 |
+| `--tmp-dir DIR`、`--workers 1..16`、`--stall-timeout FLOAT`、`--retries 0..10` | 指定暂存目录、单卷下载并发上限（默认 1）、无进展超时秒数（默认 180）与重试次数（默认 3）。超时须为有限正数。一次中转一卷，严格校验时 SDK 固定使用单流，重试由 ms-relay 控制。 |
 | `--dry-run`、`--json` | 预演和执行都会在认证前检查暂存基目录，确定目标仓后检查暂存与回执路径是否重叠。预演只读，允许新仓尚不存在，已有仓必须能核实身份、可见性并成功列举前缀。预演不下载数据卷，`content_sha256` 取自源清单。实际复制成功后 `data` 为完整 v2 回执。 |
 | `--receipt-out PATH` | 成功后原子写回执，可与输入同路径。省略时只返回结果。建议保留原 v1，另存 v2。 |
 

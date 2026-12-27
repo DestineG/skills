@@ -1,12 +1,13 @@
 """Offline regressions for failures during and after a verified download."""
 
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from conftest import FIRST, REPO, TOKEN, failed_data, failure
+from conftest import FIRST, REPO, TOKEN, assert_sessions_closed, failed_data, failure
 
 from ms_relay import hub, transfer
 from ms_relay.config import ResolvedSite
@@ -19,6 +20,95 @@ def pull_options(mirror, tmp_path, monkeypatch):
     # Rank CN first without a timing dependency.
     monkeypatch.setattr(hub, "time", SimpleNamespace(monotonic=lambda: 0.0))
     return ["pull", tmp_path / "out", "--from-receipt", mirror]
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_close_failed_site_before_peer_pull(
+    cli, dual_store, pull_options, capsys, close_fails
+):
+    events = []
+
+    def offline(**kw):
+        events.append("pull cn")
+        raise TimeoutError
+
+    def close():
+        events.append("close cn")
+        if close_fails:
+            raise PermissionError
+
+    def peer(**kw):
+        if kw["file_path"] == "manifest.json":
+            events.append("pull ai")
+        return dual_store.download(site="ai", **kw)
+
+    dual_store.api.download_file.side_effect = offline
+    dual_store.api.openapi._session.close.side_effect = close
+    ai = dual_store.apis["ai"]
+    ai.download_file.side_effect = peer
+    ai.openapi._session.close.side_effect = lambda: events.append("close ai")
+    args = [*pull_options, "--retries", 0]
+    if close_fails:
+        report = failure(capsys, *args, rc=6)
+        assert not report["error"]["retryable"]
+        assert "failover" not in report["data"]
+        assert report["data"]["close_errors"][0]["class"] == "GUARDRAIL"
+        assert events == ["pull cn", "close cn", "close ai"]
+        ai.download_file.assert_not_called()
+    else:
+        assert cli(*args)["site"] == "ai"
+        assert events == ["pull cn", "close cn", "pull ai", "close ai"]
+    for api in dual_store.apis.values():
+        assert_sessions_closed(api)
+
+
+def test_unlock_failure_preserves_integrity(
+    dual_store, pull_options, capsys, monkeypatch
+):
+    lock = transfer.push_lock
+
+    @contextmanager
+    def failed_unlock(*args, **kwargs):
+        try:
+            with lock(*args, **kwargs):
+                yield
+        finally:
+            raise TimeoutError("private unlock detail")
+
+    monkeypatch.setattr(transfer, "push_lock", failed_unlock)
+    dual_store.data[FIRST] = b"other"
+    report = failed_data(capsys, *pull_options, "--workers", 1, rc=7)
+    assert report["sites"]["cn"]["error"]["class"] == "INTEGRITY"
+    assert report["cleanup_error"]["class"] == "TRANSIENT"
+    assert "private unlock detail" not in str(report)
+    dual_store.apis["ai"].download_file.assert_not_called()
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_verified_report_survives_owned_shard_cleanup_failure(
+    dual_store, original, pull_options, capsys, monkeypatch, version
+):
+    dest = pull_options[1]
+    dest.mkdir()
+    (dest / "a").write_bytes(b"alpha")
+    unlink = Path.unlink
+
+    def fail_shard(path, *args, **kwargs):
+        if path.name == "000001" and path.is_relative_to(dest):
+            raise TimeoutError
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_shard)
+    if version == 1:
+        pull_options[-1] = original
+    report = failed_data(capsys, *pull_options, rc=6)
+    assert report["restored"] == report["skipped"] == 1
+    assert report["state"] == "complete" and report["site"] == "cn"
+    assert report["manifest_sha256"] == digest(dual_store.data["manifest.json"])
+    assert report["schema_version"] == version
+    assert report["cleanup_error"]["class"] == "TRANSIENT"
+    assert (dest / "manifest.json").read_bytes() == b"user payload"
+    dual_store.apis["ai"].download_file.assert_not_called()
 
 
 @pytest.mark.parametrize("corrupt,code", [(True, 7), (False, 6)])

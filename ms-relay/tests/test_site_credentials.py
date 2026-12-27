@@ -161,6 +161,26 @@ def test_missing_explicit_file_cannot_fall_through_to_environment(tmp_path):
     assert exc.value.exit_code == 3
 
 
+@pytest.mark.parametrize("text", ["\u3000", "\ufeff\u00a0", "\t\u3000\r\n"])
+def test_unicode_blank_file_is_protected_only_by_path(tmp_path, text):
+    key = tmp_path / "key"
+    raw = text.encode()
+    key.write_bytes(raw)
+    c = load(token_file_ai=key)
+    assert key in c.credential_paths
+    assert raw not in c.credential_bytes and digest(raw) not in c.token_hashes
+
+
+@pytest.mark.parametrize(
+    "raw", ["\ufeff\u00a0value\u3000".encode(), b"\xef", b"\xff\xfe"]
+)
+def test_nonblank_credential_bytes_are_protected_verbatim(tmp_path, raw):
+    key = tmp_path / "key"
+    key.write_bytes(raw)
+    c = load(token_file_ai=key)
+    assert raw in c.credential_bytes and digest(raw) in c.token_hashes
+
+
 def test_cannot_push_if_overridden_file_cannot_be_inspected(tmp_path, src, store, cli):
     key = tmp_path / "key"
     key.write_bytes(b"\xff\xfe")

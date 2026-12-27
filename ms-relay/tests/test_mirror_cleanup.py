@@ -157,6 +157,59 @@ def test_lost_repo_ack_confirms_absence_but_stops(dual_store, mirror, capsys):
     assert set(dual_store.repos) == {AI}
 
 
+@pytest.mark.parametrize("survivor", ["manifest.json", FIRST])
+def test_lost_ack_keeps_identityless_replacement_uncertain(
+    dual_store, mirror, capsys, survivor
+):
+    api = dual_store.api
+    if survivor == "manifest.json":
+        # Resume a cleanup that already deleted the payloads.
+        dual_store.data = {survivor: dual_store.data[survivor]}
+    omit_identity(api, survivor)
+    replacement = b"x" * len(dual_store.data[survivor])
+
+    def replace_and_disconnect(**kw):
+        assert survivor in kw["file_paths"]
+        dual_store.data[survivor] = replacement
+        raise TimeoutError
+
+    api.delete_files.side_effect = replace_and_disconnect
+    data = failed_data(
+        capsys,
+        "clean",
+        "--from-receipt",
+        mirror,
+        "--yes",
+        "--site",
+        "all",
+        "--files-only",
+        rc=6,
+    )
+    cn = data["sites"]["cn"]
+    assert data["deletion_unconfirmed"] and cn["deletion_unconfirmed"]
+    assert cn["unconfirmed_paths"] == [survivor] and cn["deleted_count"] == 0
+    assert data["partial_site_cleanup"] and data["partial_deletion"]
+    assert data["skipped_sites"] == ["ai"] and dual_store.data[survivor] == replacement
+    api.delete_files.assert_called_once()
+    dual_store.apis["ai"].delete_files.assert_not_called()
+
+
+def test_interrupted_forbidden_delete_cannot_fall_back(dual_store, mirror, capsys):
+    def interrupted(**kw):
+        raise HTTP(403) from KeyboardInterrupt()
+
+    dual_store.api.delete_repo.side_effect = interrupted
+    data = failed_data(
+        capsys, "clean", "--from-receipt", mirror, "--yes", "--site", "all", rc=1
+    )
+    cn = data["sites"]["cn"]
+    assert cn["error"]["class"] == "UNKNOWN" and cn["deletion_unconfirmed"]
+    assert data["skipped_sites"] == ["ai"] and not cn["degraded"]
+    dual_store.api.delete_repo.assert_called_once()
+    dual_store.api.delete_files.assert_not_called()
+    dual_store.apis["ai"].delete_repo.assert_not_called()
+
+
 def test_reappearing_payload_on_control_deletion_stops_next_site(
     dual_store, mirror, capsys
 ):

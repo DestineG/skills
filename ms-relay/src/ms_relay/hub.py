@@ -1,5 +1,6 @@
 """Small dataset-only adapter for modelscope-hub 0.7.3."""
 
+import hashlib
 import tempfile
 import time
 from contextlib import ExitStack, contextmanager
@@ -11,15 +12,19 @@ from urllib.parse import unquote, urlsplit
 
 from .config import SITES, ResolvedSite
 from .errors import (
+    AUTH_CODES,
     RelayError,
     auth_rejected,
     classify_error,
     cleanup_failure,
     error_details,
     http_status,
+    integrity_failure,
+    is_interrupted,
     require,
 )
 from .guardrails import checked
+from .manifest import valid_sha
 
 
 def retry(fn, count, corrupt=False, *, cancelled=None):
@@ -27,32 +32,95 @@ def retry(fn, count, corrupt=False, *, cancelled=None):
         try:
             return fn()
         except Exception as exc:
+            if is_interrupted(exc):
+                raise
             e = classify_error(exc)
             if e.unresolved_cleanup:
                 raise
             if n == count or not (e.exit_code == 6 or corrupt and e.exit_code == 7):
                 raise
             delay = min(2**n, 30)
+            if cancelled is not None and cancelled.wait(delay):
+                raise
             if cancelled is None:
                 time.sleep(delay)
-            elif cancelled.wait(delay):
-                raise
+
+
+def _checked_stream(response, control, partial, size, expected):
+    """Verify while the response is open so a close timeout cannot hide corruption."""
+    from modelscope_hub._download import _checkable_content_length
+    from modelscope_hub.constants import DOWNLOAD_CHUNK_SIZE
+
+    require(
+        response.status_code == 200 and "Content-Range" not in response.headers,
+        "Unexpected partial download",
+        7,
+    )
+    announced = _checkable_content_length(response)
+    if size is None:
+        size = announced
+    elif announced is not None:
+        require(announced == size, "Download size mismatch", 7)
+    linked = response.headers.get("X-Linked-ETag", "").strip('"').lower()
+    if expected is None and valid_sha(linked):
+        expected = linked
+    digest = hashlib.sha256() if expected else None
+    received = 0
+    with partial.open("xb") as stream:
+        for chunk in control.chunks(response, DOWNLOAD_CHUNK_SIZE):
+            received += len(chunk)
+            require(size is None or received <= size, "Download size exceeded", 7)
+            stream.write(chunk)
+            if digest is not None:
+                digest.update(chunk)
+        require(size is None or received == size, "Download size mismatch", 7)
+        if digest is not None:
+            require(digest.hexdigest() == expected, "Download hash mismatch", 7)
 
 
 def _strict_sdk_downloads(manager):
-    """Expose the first integrity error before the SDK can retry the file."""
-    from modelscope_hub.errors import FileIntegrityError
+    """Use the SDK's bounded read session once per relay attempt.
 
-    download = getattr(manager, "_download_with_resume", None)
-    require(callable(download), "Unsupported SDK download integrity hook")
+    SDK 0.7.3's retry and range settings are module globals. Replace only
+    this manager's transfer step so sibling range errors cannot be discarded.
+    """
+    from modelscope_hub._download import _incomplete_path
 
-    def download_once(*args, **kwargs):
+    require(
+        callable(getattr(manager, "_download_with_resume", None)),
+        "Unsupported SDK download integrity hook",
+    )
+
+    def download_once(
+        repo_id,
+        repo_type,
+        file_path,
+        revision,
+        target,
+        *,
+        control,
+        file_size=None,
+        expected_sha256=None,
+        user_agent=None,
+        **kwargs,
+    ):
+        partial = _incomplete_path(target)
+        headers = manager._build_download_headers(user_agent, accelerate=False)
         try:
-            return download(*args, **kwargs)
-        except FileIntegrityError as exc:
-            # In 0.7.3 this includes size mismatches. A later SDK retry could
-            # hide either behind a timeout and allow an unsafe mirror switch.
-            raise RelayError(7, "Download integrity check failed") from exc
+            # DownloadManager.download_file already entered client.read_context.
+            response = manager._client.download_stream(
+                repo_id, repo_type, file_path, revision, headers=headers
+            )
+            with control.response(response):
+                _checked_stream(response, control, partial, file_size, expected_sha256)
+            control.check()
+            partial.replace(target)
+            return target
+        except Exception as exc:
+            # The SDK's outer loop also retries FileIntegrityError.
+            if integrity_failure(exc) and not isinstance(exc, RelayError):
+                raise classify_error(exc) from exc
+            raise
 
     manager._download_with_resume = download_once
 
@@ -199,7 +267,7 @@ def _close_hub(hub, primary, result):
             error.data = result
         elif error.data is None:
             error.data = {}
-        details = error_details(classify_error(secondary))
+        details = error_details(classify_error(secondary, chained=False))
         error.data.setdefault("close_errors", []).append(dict(details, site=hub.site))
         if error is secondary:
             raise
@@ -256,17 +324,75 @@ def _authenticate_hub(hub, probe):
     hub.user = user.username
 
 
-def _listing_fields(raw):
+def _listing_fields(raw, *, code=8):
     """Match provider keys such as BlobId/blob_id and ETag/etag without data loss."""
-    require(isinstance(raw, dict), "Invalid repository listing")
+    require(isinstance(raw, dict), "Invalid repository listing", code)
     fields = {}
     for key, value in raw.items():
         name = key.replace("_", "").replace("-", "").lower()
         require(
-            name not in fields or fields[name] == value, "Ambiguous repository listing"
+            name not in fields or fields[name] == value,
+            "Ambiguous repository listing",
+            code,
         )
         fields[name] = value
     return fields
+
+
+def _listing_page(response):
+    """A successful HTTP request alone does not establish an empty page."""
+    try:
+        body = _listing_fields(response.json(), code=6)
+    except ValueError as exc:
+        raise RelayError(6, "Invalid repository listing response") from exc
+    code = body.get("code", 200)
+    if str(code).strip() in AUTH_CODES | {
+        "401",
+        "403",
+        "OperationNotAllowed",
+        "10020301011",
+    }:
+        raise RelayError(3, "Repository listing denied")
+    require(
+        body.get("success", True) is True and code in (200, "200"),
+        "Repository listing failed",
+        6,
+    )
+    files = body.get("data")
+    if isinstance(files, dict):
+        files = _listing_fields(files, code=6).get("files")
+    require(
+        isinstance(files, list) and all(isinstance(entry, dict) for entry in files),
+        "Invalid repository listing data",
+        6,
+    )
+    return files
+
+
+def _dataset_entries(client, repo):
+    # SDK 0.7.3 list_dataset_files_paginated drops business failures and
+    # treats null Data as the final page. Check every raw page instead.
+    from modelscope_hub.constants import REPO_TREE_MAX_REQUESTS
+
+    size = 200
+    for number in range(1, REPO_TREE_MAX_REQUESTS + 1):
+        response = client._request_repo_tree(
+            f"datasets/{repo}/repo/tree",
+            {
+                "Revision": "master",
+                "Recursive": "True",
+                "PageNumber": number,
+                "PageSize": size,
+            },
+            repo_id=repo,
+            authorized=False,
+            max_attempts=1,
+        )
+        entries = _listing_page(response)
+        yield from entries
+        if len(entries) < size:
+            return
+    raise RelayError(6, "Repository listing page limit exceeded")
 
 
 def _listing_item(raw):
@@ -375,13 +501,16 @@ class Hub:
         )
 
     def files(self, repo):
-        # Keep SDK dataset pagination, but intercept the raw records before
-        # HubApi converts them to FileInfo and discards ETag, Oid and revision.
-        source = self.api.legacy if self._native_sdk else self.api
+        # HubApi's FileInfo conversion drops ETag, Oid and revision.
+        entries = (
+            _dataset_entries(self.api.legacy, repo)
+            if self._native_sdk
+            else self.api.list_repo_files(
+                repo_id=repo, repo_type="dataset", recursive=True
+            )
+        )
         found = {}
-        for item in source.list_repo_files(
-            repo_id=repo, repo_type="dataset", recursive=True
-        ):
+        for item in entries:
             if isinstance(item, dict):
                 item = _listing_item(item)
             if item.type == "tree":

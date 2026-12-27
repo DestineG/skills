@@ -190,12 +190,15 @@ def test_real_pagination(monkeypatch):
     def page(url, params, **kw):
         n = params["PageNumber"]
         pages.append(n)
-        return [
+        assert params["PageSize"] == 200
+        files = [
             {"Path": str(i), "Size": 1} for i in range((n - 1) * 200, min(n * 200, 201))
         ]
+        return SimpleNamespace(
+            json=lambda: {"Success": True, "Code": 200, "Data": {"Files": files}}
+        )
 
     monkeypatch.setattr(api.legacy, "_request_repo_tree", page)
-    monkeypatch.setattr(api.legacy, "_json_data", lambda x: x)
     assert len(h.files(REPO)) == 201
     assert pages == [1, 2]
 

@@ -35,10 +35,14 @@ class HubApi:
 
     def whoami(self):
         (root / ("whoami-" + self.site)).touch()
+        if (root / ("fail-whoami-" + self.site)).exists():
+            raise TimeoutError("private authentication detail")
         return SimpleNamespace(username="bob")
 
     def close(self):
         (root / ("closed-" + self.site)).touch()
+        if (root / ("fail-close-" + self.site)).exists():
+            raise PermissionError("private close detail")
 """
 
 
@@ -78,6 +82,46 @@ def test_spawn_reaps_stalled_constructors_without_starving_peer(
     assert diagnostics["sites"]["cn"]["error"]["class"] == "TRANSIENT"
     assert set(multiprocessing.active_children()) <= children
     assert set(threading.enumerate()) <= threads
+
+
+@pytest.mark.parametrize("healthy_peer", [False, True])
+def test_spawn_preserves_classified_close_error_after_probe_failure(
+    automatic_config, tmp_path, monkeypatch, healthy_peer
+):
+    sdk = install_probe_sdk(tmp_path, monkeypatch, SLOW_SDK)
+    (sdk / "fail-whoami-cn").touch()
+    (sdk / "fail-close-cn").touch()
+    if healthy_peer:
+        ranked, diagnostics = routing.probe_ranked(automatic_config, SITES, 5)
+        for hub in ranked:
+            hub.close()
+        assert [hub.site for hub in ranked] == ["ai"]
+    else:
+        with pytest.raises(RelayError) as caught:
+            routing.probe_ranked(automatic_config, ["cn"], 5)
+        assert caught.value.exit_code == 6 and not caught.value.retryable
+        diagnostics = caught.value.data
+        assert diagnostics["close_errors"] == diagnostics["sites"]["cn"]["close_errors"]
+    site = diagnostics["sites"]["cn"]
+    assert site["error"]["class"] == "TRANSIENT" and not site["error"]["retryable"]
+    assert [(e["site"], e["class"]) for e in site["close_errors"]] == [
+        ("cn", "GUARDRAIL")
+    ]
+    assert "private" not in repr(diagnostics)
+    assert (sdk / "closed-cn").exists()
+
+
+def test_spawn_reports_close_failure_after_successful_authentication(
+    automatic_config, tmp_path, monkeypatch
+):
+    sdk = install_probe_sdk(tmp_path, monkeypatch, SLOW_SDK)
+    (sdk / "fail-close-cn").touch()
+    with pytest.raises(RelayError) as caught:
+        routing.probe_ranked(automatic_config, ["cn"], 5)
+    assert caught.value.exit_code == 8
+    close = caught.value.data["sites"]["cn"]["close_errors"]
+    assert close[0]["class"] == "GUARDRAIL" and close[0]["site"] == "cn"
+    assert "private" not in repr(caught.value.data)
 
 
 def test_injected_constructor_returning_after_timeout_closes_once(
