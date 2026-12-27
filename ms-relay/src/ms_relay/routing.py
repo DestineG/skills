@@ -1,22 +1,65 @@
-"""Local transfer identity first. Only a new push or doctor may race sites."""
+"""Local routing and bounded parallel authentication of eligible sites."""
 
-import queue
 import threading
 import time
+from contextlib import ExitStack
 
 from .config import SITES, new_id
 from .errors import RelayError, classify_error, error_details, require
-from .hub import connect
-from .manifest import read_locator
+from .hub import Hub, connect
+from .manifest import read_locator, validate_receipt
+
+
+def replication_source(a):
+    loc, receipt = getattr(a, "locator", None) or read_locator(a.from_receipt)
+    mirror = receipt if loc is None else None
+    entries = mirror["endpoints"] if mirror else {loc["site"]: receipt}
+    require(a.to not in entries, "Target site already in receipt", 2)
+    if mirror:
+        loc, receipt = validate_receipt(next(iter(entries.values())))
+    return loc, receipt, mirror
+
+
+def mirror_scope(a, r2):
+    """Only explicit CLI selectors authorize a mirror deletion."""
+    site = getattr(a, "site", None)
+    cleaning = a.cmd == "clean" or (a.cmd == "pull" and a.clean)
+    require(not site or cleaning, "--site requires a v2 clean operation", 2)
+    require(not site or a.endpoint is None, "--site conflicts with --endpoint", 2)
+    require(
+        not getattr(a, "force_no_manifest", False),
+        "--force-no-manifest cannot use a v2 receipt",
+        2,
+    )
+    selected = site or a.endpoint
+    entries = r2["endpoints"]
+    if selected in SITES:
+        require(selected in entries, "Site absent from mirror receipt")
+    if cleaning and a.yes and not getattr(a, "dry_run", False):
+        require(
+            site or (a.cmd == "clean" and a.endpoint in SITES),
+            "Choose --site cn|ai|all for mirror cleanup",
+            2,
+        )
+    sites = [selected] if selected in SITES else [s for s in SITES if s in entries]
+    if a.transfer_id:
+        require(
+            all(entries[s]["transfer_id"] == a.transfer_id for s in sites),
+            "Conflicting ID",
+        )
+    return sites
 
 
 def prepare_routes(a, config, redactor):
     """Return candidate sites without opening an SDK client."""
     dual = config.endpoint == "auto" and len(config.sites) > 1
     path = getattr(a, "from_receipt", None) or getattr(a, "resume_from", None)
-    a.locator = None
+    a.locator = getattr(a, "locator", None)
     if path is not None:
-        loc, r = read_locator(path, resume=a.cmd == "push", legacy=a.cmd == "pull")
+        loc, r = a.locator or read_locator(
+            path, resume=a.cmd == "push", legacy=a.cmd == "pull"
+        )
+        require(loc is not None, "Expected a single-site receipt")
         redactor.check(loc)
         require(
             a.endpoint not in SITES or a.endpoint == loc["site"],
@@ -87,55 +130,64 @@ def _recommend(healthy, count):
     return min(healthy, key=lambda s: healthy[s].rtt_s), "lowest_latency"
 
 
-def probe_sites(config, candidates, timeout):
+def _probe_connections(config, candidates, budget, cleanup):
     """One deadline across all whoami calls. Never join a blocked resolver."""
-    budget = min(5.0, timeout)
-    results = queue.Queue()
     deadline = time.monotonic() + budget
+    ready = threading.Condition()
+    pending = set(candidates)
+    results = {}
 
-    def probe(profile):
+    def probe(site):
         try:
-            hub = connect(profile, budget, probe=True)
+            result = connect(config.resolve(site), budget, probe=True)
         except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - report each SDK failure in the caller
-            results.put((profile.site, None, exc, time.monotonic()))
-        else:
-            results.put((profile.site, hub, None, time.monotonic()))
+            result = exc
+        with ready:
+            if site in pending and time.monotonic() <= deadline:
+                if not isinstance(result, BaseException):
+                    cleanup.callback(result.close)
+                results[site] = result
+                pending.remove(site)
+                ready.notify()
+                return
+        # The caller has stopped waiting. This worker still owns the session.
+        if not isinstance(result, BaseException):
+            result.close()
 
-    pending = set()
+    try:
+        # A ThreadPoolExecutor unconditionally waits for hung workers at exit.
+        for site in candidates:
+            threading.Thread(
+                target=probe, args=(site,), daemon=True, name=f"whoami-{site}"
+            ).start()
+        with ready:
+            while pending and not any(
+                isinstance(r, KeyboardInterrupt) for r in results.values()
+            ):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                # Short waits let Windows deliver KeyboardInterrupt promptly.
+                ready.wait(min(0.1, remaining))
+    finally:
+        with ready:
+            pending.clear()
+
     healthy, failures = {}, {}
     for site in candidates:
-        try:
-            profile = config.resolve(site)
-        except RelayError as exc:
-            failures[site] = exc
-            continue
-        # A ThreadPoolExecutor unconditionally waits for hung workers at exit.
-        pending.add(site)
-        threading.Thread(
-            target=probe, args=(profile,), daemon=True, name=f"whoami-{site}"
-        ).start()
-    while pending:
-        try:
-            # Short waits also let Windows deliver KeyboardInterrupt promptly.
-            site, hub, exc, finished = results.get(
-                timeout=min(0.1, max(0, deadline - time.monotonic()))
-            )
-        except queue.Empty:
-            if time.monotonic() >= deadline:
-                break
-            continue
-        if isinstance(exc, KeyboardInterrupt):
-            raise exc
-        if finished > deadline:
-            continue
-        pending.remove(site)
-        if exc is None:
-            healthy[site] = hub
+        result = results.get(site)
+        if isinstance(result, KeyboardInterrupt):
+            raise result
+        if result is None:
+            failures[site] = RelayError(6, "Probe timed out")
+        elif isinstance(result, Exception):
+            failures[site] = classify_error(result)
         else:
-            failures[site] = classify_error(exc)
-    for site in pending:
-        failures[site] = RelayError(6, "Probe timed out")
+            healthy[site] = result
+    return healthy, failures
 
+
+def _probe_diagnostics(config, candidates, healthy, failures):
     sites = {}
     for site in candidates:
         ok = site in healthy
@@ -164,10 +216,30 @@ def probe_sites(config, candidates, timeout):
         raise RelayError(
             code, message, data={"sites": sites, "network": config.network}
         )
-    site, reason = _recommend(healthy, len(candidates))
-    hub = healthy[site]
-    hub.set_timeout(timeout)
-    return hub, {
-        "selection_reason": "explicit" if config.endpoint in SITES else reason,
-        "sites": sites,
-    }
+    return sites
+
+
+def probe_ranked(config, candidates, timeout) -> tuple[list[Hub], dict]:
+    """Return every authenticated hub in preference order, owned by the caller."""
+    candidates = list(dict.fromkeys(candidates))
+    require(candidates, "No eligible sites", 3)
+    with ExitStack() as cleanup:
+        healthy, failures = _probe_connections(
+            config, candidates, min(5.0, timeout), cleanup
+        )
+        sites = _probe_diagnostics(config, candidates, healthy, failures)
+        first, reason = _recommend(healthy, len(candidates))
+        ranked = [healthy.pop(first), *healthy.values()]
+        for hub in ranked:
+            hub.set_timeout(timeout)
+        cleanup.pop_all()
+    return ranked, {"selection_reason": reason, "sites": sites}
+
+
+def probe_sites(config, candidates, timeout):
+    ranked, diagnostics = probe_ranked(config, candidates, timeout)
+    if config.endpoint in SITES:
+        diagnostics["selection_reason"] = "explicit"
+    for hub in ranked[1:]:
+        hub.close()
+    return ranked[0], diagnostics

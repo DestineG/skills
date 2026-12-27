@@ -1,6 +1,6 @@
 ---
 name: ms-relay
-description: Use for verified, resumable dual-site ModelScope (.cn/.ai) dataset transfers across local machines, Colab, AutoDL, and remote Linux/Windows nodes—including `doctor` site probing, cross-border routing, `--resume-from` recovery, `ls --all-sites`, safe cleanup, and `ml-orch-v2` recipe generation.
+description: Use for verified, resumable ModelScope (.cn/.ai) dataset transfers across local machines, Colab, AutoDL, and remote Linux/Windows nodes—including `doctor` site probing, cross-border routing, `--resume-from` recovery, `replicate` dual-site mirrors, v2 receipt failover, `ls --all-sites`, safe cleanup, and `ml-orch-v2` recipe generation.
 ---
 
 # ModelScope 双站数据中转
@@ -22,9 +22,9 @@ uv run --project "<SKILL_DIR>" ms-relay clean --from-receipt "<RECEIPT>" --json
 |---|---|---|
 | 国内 ↔ 国内（本机 / AutoDL / 国内训练机） | `auto`（通常选 `cn`）或固定 `cn` | 均直连国内 `.cn` 最快且最稳 |
 | 海外 ↔ 海外（Colab ↔ Colab / 海外节点） | `auto`（通常选 `ai`）或固定 `ai` | 均走 `.ai` 避免跨境绕行 |
-| **跨境（`Colab → AutoDL` / `国内节点 → Colab`）** | **强制固定瓶颈接收端 `cn` 或 `ai`** | **`auto` 只测发送端 `whoami()` RTT！** 例如 `Colab → AutoDL` 必须固定 `--endpoint cn`（确保 AutoDL 国内直连拉取），严禁用 `auto` |
+| **单站跨境（`Colab → AutoDL` / `国内节点 → Colab`）** | **强制固定瓶颈接收端 `cn` 或 `ai`** | **新推送 `auto` 只测发送端 `whoami()` RTT！** 例如 `Colab → AutoDL` 必须固定 `--endpoint cn`（确保 AutoDL 国内直连拉取），严禁用 `auto` |
 
-- `auto` 机制（仅新 `push` 和 `doctor`）：双站均配置时并发探测 `whoami()`（总预算 ≤5s），取 RTT 更低者（差值 `<50ms` 确定性选 `cn`）；单站故障则降级到健康站并在输出中报告每站诊断；仅配单站时跳过跨站探测。**选站后全程锁定，中途错误绝不切站。**
+- 新 `push` 和 `doctor` 用 `auto` 且双站均配置时并发探测 `whoami()`（总预算 ≤5s），取 RTT 更低者（差值 `<50ms` 确定性选 `cn`）。单站故障则降级到健康站并报告每站诊断。仅配单站时跳过跨站探测。**推送一旦选站，全程锁定。**
 - 网络默认 `--network direct`（屏蔽环境/WinINET 代理），需沿用代理时传 `--network env`；环境变量支持 `MS_RELAY_ENDPOINT`、`MS_RELAY_NETWORK`。
 
 ## 配置与凭据
@@ -43,15 +43,25 @@ default_repo = "alice_global/transfer"
 ```
 
 - **分站优先级**：`--token-file-{cn,ai}` > `MODELSCOPE_API_TOKEN_{CN,AI}` > `sites.{cn,ai}.token_file` > `sites.{cn,ai}.token` > `~/.config/ms-relay/token_{cn,ai}.txt`。
+- `--config`、`--token-file`、`--token-file-cn` 和 `--token-file-ai` 传空路径退出 2。
 - **禁用旧式无绑定凭据**：`--token-file`（退出 2）和 `MODELSCOPE_API_TOKEN`（退出 3）**仅在命令行显式指定 `--endpoint cn|ai` 时允许**，严禁与 `--endpoint auto` 混用；旧顶层 `token`/`token_file`/`default_repo` 退出 2；旧 `token.txt` 仅受防泄密保护、永不认证；`cn`/`ai` 复用同一 Token 退出 8。
 - 先跑 `doctor --json`：在 `auto` 下并行检测所有已配站点，返回 `sites.{cn,ai}`、推荐 `site`、`selection_reason` 与 `token_source`（无 Token 尾码预览）。
 
 ## 回执优先、续传锁站与列举
 
-- **回执优先（`--from-receipt`）**：`status`/`pull`/`clean` 优先用回执（与 `TARGET` 互斥）。本地先校验并自动锁定 `site`、`repo_id`（覆盖 `default_repo`）和对应站点凭据；CLI `--endpoint` 冲突直接退出 8（零网络请求）；缺少目标站点 Token 退出 3（绝不借用另一站凭据）。
+- `status`/`pull`/`clean` **优先用回执（`--from-receipt`）**，与 `TARGET` 互斥。v1 本地先校验并自动锁定 `site`、`repo_id`（覆盖 `default_repo`）和对应站点凭据。CLI `--endpoint` 冲突直接退出 8（零网络请求）。缺少目标站点 Token 退出 3（绝不借用另一站凭据）。
 - **双站 `auto` 显式寻址**：未传 `--from-receipt` 时，`status`/`pull`/`clean` 必须显式 `--endpoint cn|ai`（退出 2）；`ls` 必须传 `--endpoint cn|ai` 或 `--all-sites`（二者互斥；`--all-sites` 按 `sites.{cn,ai}` 分组列举，每站需 `--repo` 或 `sites.<site>.default_repo`）。
 - **续传锁站（`--resume-from`）**：`push --receipt-out` 在首次远端写入前原子落盘 `state=in_progress` 定位文件，完成后替换为完整 v1 回执。中断后用 `push "<SRC>" --resume-from "<RECEIPT>" --receipt-out "<RECEIPT>"`（或失败 JSON `resume_hint` 中的 `--endpoint cn|ai --resume --transfer-id <ID>`）续传；**严禁续传中途切站（尤其 `--consume` 时）**。
 - **防分叉门禁**：双站 `auto` 下显式传 `--transfer-id` 或 `--resume` 必须配 `--endpoint cn|ai` 或 `--resume-from`（否则退出 2，防止跨站裂脑）；`--resume`/`--resume-from` 原清单缺失直接退出 5，绝不静默切站重建；双站 `auto` + `--consume` 强制要求源树外 `--receipt-out`（退出 2）。
+
+## 双站镜像（v2）
+
+- 确认允许跨站复制后，在有两站独立凭据的机器执行 `ms-relay replicate --from-receipt cn.json --to ai --receipt-out both.json --dry-run --json`。核对目标仓、ID 与卷大小后去掉 `--dry-run`。反向用 `--to cn`。禁用 `--endpoint`、`--consume`。
+- 输入完整 v1 或仅含源站的 v2。默认沿用源 ID 和可见性。逐卷校验，`--workers` 限单卷内下载并发（默认 1），目标缺哈希时回读。成功后原子写 v2（可同路径），`endpoints` 含各站完整 v1，`content_sha256` 绑定同一份内容。失败查 `data.target` 和 `data.rollback`。v2 不可用于 `push --resume-from`。
+- `status --from-receipt both.json` 默认查全部站，显式 `--endpoint cn|ai` 可固定单站。`pull DEST --from-receipt both.json` 在接收端按 RTT 选站，单凭据或显式固定时直连。仅自动选站且还原前遇 4/5/6 可切换一次，7/8 立即停。
+- `clean --from-receipt both.json` 默认预演所有站。实删须 `--yes --site cn|ai|all`，单站也可用 `--endpoint cn|ai` 代替 `--site`。先预检全部所选站，再执行删除。部分失败查 `sites` 和 `partial_site_cleanup`。禁用 `--force-no-manifest`。
+- `--site` 仅用于 v2 清理，与 `--endpoint` 互斥。不得用于 v1 或 `TARGET`（退出 2）。
+- v2 `pull --clean --yes` 必须显式指定 `--site cn|ai|all`。清理范围独立于实际下载站点，仍有接收方时不要清理。完整流程见 [README](README.md#双站镜像v2)。
 
 ## 远程配方（ml-orch-v2）与独立脚本
 
@@ -69,7 +79,7 @@ ml-orch-v2 --json wf plan GRANT '@workflow.json'
 - **零跨站发 Token & 子进程隔离**：严格按选定站构建 `HubApi` 并拦截异常重定向带权；`direct` 与 `env` 模式下均先剥离环境中的 `MODELSCOPE_API_TOKEN*` 再起线程/`zstd`/下载子进程。
 - **双站凭据全量防泄密**：即使未选中某站点，其凭据路径/哈希/原文及旧 `token.txt` 同样禁止被打包，并在 stdout/stderr/JSON/日志/回执/配方中全量脱敏；严禁将明文放入参数、注释或任务配置。
 - **不可逆 `--consume` 强校验**：仅获明确授权且用于可写临时源；先跑 `--dry-run` 核对 `would_consume_files`；每源文件全卷均须通过远端 SHA-256 正向核验（列表缺哈希时自动回读分卷，需额外流量与单卷空间）；已删文件无法回滚。
-- **写入与空间**：默认临时私有仓 `owner/ms-relay-ID`（公开需明确授权 `--visibility public`），共享仓用 `--repo owner/name`（单 ID 仅单写入者）；默认 2 GiB 分卷，压缩需 `--mode pack`；接收端至少预留分卷+还原双份空间。
+- **写入与空间**方面，`push` 默认临时私有仓 `owner/ms-relay-ID`（公开需明确授权 `--visibility public`），共享仓用 `--repo owner/name`（单 ID 仅单写入者）。默认 2 GiB 分卷，压缩需 `--mode pack`。接收端至少预留分卷+还原双份空间。
 - **拉取防覆盖与假死熔断**：DEST 含无关文件或空目录默认退出 8，用 `--merge` 保留它们并跳过同内容文件（冲突仍退出 8，覆盖须授权 `--overwrite`）。`--workers` 默认 4（1–16），每卷独立可强杀子进程；`--stall-timeout` 默认 180s（仅有效载荷增长重置，合并校验享 2× 宽限，超时先终止回收再清理重试，耗尽退出 6，无法回收留现场退出 8）；`--tmp-dir` 跨目标隔离并保留空 `.active.lock`，需再推送 DEST 时将 `--tmp-dir` 置于 DEST 外。
 - **清理预检**：`clean` 默认预演，核对 `paths` 后才 `--yes`；有清单时全量预检各卷与 `data/` 外来文件（遇替换/外来载荷即停，`--files-only` 亦然）；失败查 `deleted_count`、`partial_deletion`、`deletion_unconfirmed`；无清单残骸仅限显式 `--endpoint cn|ai --force-no-manifest --yes`（白名单数字卷）；多机分发期间禁止提前清理；`pull --clean --yes` 禁联用 `--allow-incomplete`。
 

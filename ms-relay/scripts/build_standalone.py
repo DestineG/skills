@@ -17,6 +17,7 @@ MODULES = [
     "routing",
     "packer",
     "transfer",
+    "mirror",
     "recipes",
     "standalone_entry",
 ]

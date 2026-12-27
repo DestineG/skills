@@ -2,6 +2,7 @@
 
 import tempfile
 import time
+from contextlib import ExitStack
 from inspect import signature
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -143,8 +144,17 @@ def _site_api(resolved):
 
 def connect(resolved: ResolvedSite, timeout, *, probe=False):
     hub = Hub(resolved, timeout)
+    with ExitStack() as cleanup:
+        cleanup.callback(hub.close)
+        _authenticate_hub(hub, probe)
+        cleanup.pop_all()
+    return hub
+
+
+def _authenticate_hub(hub, probe):
     client = hub.api.openapi
-    retries = getattr(client, "_max_retries", None)
+    missing = object()
+    retries = getattr(client, "_max_retries", missing)
     if probe:
         client._max_retries = 0
     try:
@@ -157,13 +167,12 @@ def connect(resolved: ResolvedSite, timeout, *, probe=False):
         raise
     finally:
         if probe:
-            if retries is None:
+            if retries is missing:
                 del client._max_retries
             else:
                 client._max_retries = retries
     require(user.username, "Missing authenticated username", 3)
     hub.user = user.username
-    return hub
 
 
 class Hub:
@@ -178,6 +187,19 @@ class Hub:
         self.api.openapi._timeout = self.api.legacy._timeout = (timeout, timeout)
         r = self._resolved
         self.worker = (r.network, r.site, r.token, timeout) if self._spawnable else None
+
+    def close(self):
+        """Release all HTTP sessions, including each client's read-only pool."""
+        close = getattr(self.api, "close", None)
+        if close:
+            close()
+            return
+        with ExitStack() as cleanup:
+            for client in (self.api.openapi, self.api.legacy):
+                for name in ("_session", "_read_session"):
+                    close = getattr(getattr(client, name, None), "close", None)
+                    if close:
+                        cleanup.callback(close)
 
     def verify_repo(self, repo, visibility):
         info = self.api.get_repo(repo_id=repo, repo_type="dataset")

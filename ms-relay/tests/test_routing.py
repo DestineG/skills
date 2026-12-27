@@ -10,8 +10,75 @@ import pytest
 from conftest import HTTP, TOKEN, TOKEN_AI, TOKENS, assert_no_tokens
 
 from ms_relay import hub
-from ms_relay.config import SITES
+from ms_relay.config import SITES, Config, SiteProfile
+from ms_relay.routing import probe_ranked
 from ms_relay.standalone_entry import main
+
+
+def assert_sessions_closed(api, count=1):
+    for client in (api.openapi, api.legacy):
+        assert client._session.close.call_count == count
+        assert client._read_session.close.call_count == count
+
+
+@pytest.fixture
+def probe_config(dual_store):
+    profiles = {site: SiteProfile(token, "test") for site, token in TOKENS.items()}
+    return Config("ai", "direct", profiles)
+
+
+def test_ranked_promotes_every_healthy_connection(
+    dual_store, probe_config, monkeypatch
+):
+    monkeypatch.setattr(hub, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    ranked, diagnostics = probe_ranked(probe_config, ["ai", "cn"], 23)
+    assert [h.site for h in ranked] == ["cn", "ai"]
+    assert diagnostics["selection_reason"] == "tie_prefer_cn"
+    for h in ranked:
+        assert h.api is dual_store.apis[h.site]
+        assert h.api.openapi._timeout == h.api.legacy._timeout == (23, 23)
+        h.api.whoami.assert_called_once()
+        assert_sessions_closed(h.api, 0)
+        h.close()
+        assert_sessions_closed(h.api)
+
+
+def test_late_success_releases_sessions_after_deadline(dual_store, probe_config):
+    api = dual_store.apis["ai"]
+    started = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+
+    def stuck():
+        started.set()
+        assert release.wait(4)
+        return api.whoami.return_value
+
+    api.whoami.side_effect = stuck
+    api.openapi._max_retries = 4
+    api.openapi._session.close.side_effect = closed.set
+    try:
+        ranked, diagnostics = probe_ranked(probe_config, SITES, 0.2)
+        assert started.is_set() and not closed.is_set()
+        assert diagnostics["sites"]["ai"]["error"]["class"] == "TRANSIENT"
+        assert [h.site for h in ranked] == ["cn"]
+        ranked[0].close()
+    finally:
+        release.set()
+        assert closed.wait(2)
+    assert api.openapi._max_retries == 4
+    assert_sessions_closed(api)
+
+
+def test_interrupted_probe_closes_both_clients(dual_store, probe_config):
+    closed = threading.Event()
+    dual_store.api.openapi._session.close.side_effect = closed.set
+    dual_store.apis["ai"].whoami.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        probe_ranked(probe_config, SITES, 2)
+    assert closed.wait(2)
+    for api in dual_store.apis.values():
+        assert_sessions_closed(api)
 
 
 @pytest.mark.parametrize(
@@ -52,6 +119,8 @@ def test_parallel_rtt_new_push(cli, dual_store, src, monkeypatch, cn, ai, site, 
     for name, api in dual_store.apis.items():
         api.whoami.assert_called_once()
         assert api.openapi._max_retries == 4
+        if name != site:
+            assert_sessions_closed(api)
         assert api.upload_file.called == (name == site)
         assert api.create_repo.called == (name == site)
     owner = "alice" if site == "cn" else "bob"
@@ -115,6 +184,8 @@ def test_healthy_fallback_then_never_switch(cli, dual_store, src, status, capsys
 
 @pytest.mark.parametrize("cmd", ["doctor", "push"])
 def test_both_fail_classification(dual_store, src, cmd, capsys):
+    for api in dual_store.apis.values():
+        api.openapi._max_retries = 3
     dual_store.api.whoami.side_effect = HTTP(401, TOKEN)
     dual_store.apis["ai"].whoami.side_effect = HTTP(429, TOKEN_AI)
     assert main([cmd, *([str(src)] if cmd == "push" else []), "--json", "-v"]) == 6
@@ -126,6 +197,9 @@ def test_both_fail_classification(dual_store, src, cmd, capsys):
     assert statuses["cn"]["error"]["class"] == "AUTH"
     assert statuses["ai"]["error"]["class"] == "TRANSIENT"
     assert not dual_store.repos
+    for api in dual_store.apis.values():
+        assert api.openapi._max_retries == 3
+        assert_sessions_closed(api)
 
 
 def test_ls_per_site_defaults_and_local_guard(cli, dual_store, src, tmp_path):

@@ -1,4 +1,4 @@
-"""Canonical v1 plans. Rebuild the layout on read before trusting any remote path."""
+"""Canonical v1 plans and validated local single-site and mirror receipts."""
 
 import hashlib
 import json
@@ -51,6 +51,17 @@ class Receipt(TypedDict):
     completed_at: str | None
 
 
+class MirrorReceipt(TypedDict):
+    schema_version: int
+    content_sha256: str
+    source_name: str
+    source_kind: str
+    total_files: int
+    total_source_bytes: int
+    replicated_at: str
+    endpoints: dict[str, Receipt]
+
+
 class Manifest(dict):
     def encode(self, redactor):
         redactor.check(self)
@@ -65,6 +76,28 @@ def now():
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def content_identity(m: dict) -> dict:
+    """Source fields shared by a manifest, its mirror receipt and its digest."""
+    return {
+        key: m[key]
+        for key in ("source_kind", "source_name", "total_files", "total_source_bytes")
+    }
+
+
+def content_digest(m: dict) -> str:
+    """Hash exact file identities independently of the site and part layout."""
+    inventory = content_identity(m)
+    inventory["files"] = [
+        {key: f[key] for key in ("relpath", "size_bytes", "mode", "sha256")}
+        for f in sorted(m["files"], key=lambda f: f["relpath"])
+    ]
+    return digest(
+        json.dumps(
+            inventory, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+    )
 
 
 def valid_sha(s):
@@ -120,7 +153,7 @@ def receipt(m, sha):
 
 
 def read_locator(path, *, resume=False, legacy=False):
-    """Validate the entire local identity before choosing any credentials."""
+    """Return (location, receipt), with no single location for a v2 mirror."""
     try:
         file = checked(path)
         if not file.exists():
@@ -132,6 +165,18 @@ def read_locator(path, *, resume=False, legacy=False):
         obj = parse_json(raw)
     except FileNotFoundError:
         raise RelayError(5, "Receipt not found") from None
+    version = obj.get("schema_version")
+    require(type(version) is int and version in (1, 2), "Unsupported schema", 7)
+    if version == 2:
+        mirror = validate_mirror(obj)
+        require(not resume, "Cannot resume a push from a mirror receipt")
+        return None, mirror
+    return validate_receipt(obj, resume=resume, legacy=legacy)
+
+
+def validate_receipt(obj, *, resume=False, legacy=False):
+    """Validate a v1 receipt or, for push resume only, its write-ahead locator."""
+    require(isinstance(obj, dict), "Expected a v1 receipt")
     site = obj.get("site")
     require(isinstance(site, str) and site in SITES, "Unknown receipt site")
     loc = location(
@@ -161,11 +206,53 @@ def read_locator(path, *, resume=False, legacy=False):
         and max(obj["total_files"], obj["total_parts"]) <= 1000000,
         "Invalid v1 receipt",
     )
+    _receipt_timestamp(obj["completed_at"])
+    return loc, obj
+
+
+def _receipt_timestamp(value):
     try:
-        require(timestamp(obj["completed_at"]), "Invalid receipt timestamp")
+        require(timestamp(value), "Invalid receipt timestamp")
     except (ValueError, OverflowError):
         raise RelayError(8, "Invalid receipt timestamp") from None
-    return loc, obj
+
+
+def validate_mirror(obj: dict) -> MirrorReceipt:
+    """Check every endpoint locally, including sites the caller will not use."""
+    require(
+        isinstance(obj, dict)
+        and type(obj.get("schema_version")) is int
+        and obj["schema_version"] == 2,
+        "Unsupported schema",
+        7,
+    )
+    require(
+        obj.keys() == MirrorReceipt.__annotations__.keys()
+        and valid_sha(obj["content_sha256"])
+        and "/" not in safe_name(obj["source_name"])
+        and obj["source_kind"] in ("file", "directory")
+        and type(obj["total_files"]) is int
+        and 0 < obj["total_files"] <= 1000000
+        and (obj["source_kind"] != "file" or obj["total_files"] == 1)
+        and type(obj["total_source_bytes"]) is int
+        and obj["total_source_bytes"] >= 0,
+        "Invalid v2 receipt",
+    )
+    _receipt_timestamp(obj["replicated_at"])
+    endpoints = obj["endpoints"]
+    require(
+        isinstance(endpoints, dict) and endpoints and endpoints.keys() <= SITES.keys(),
+        "Invalid mirror endpoints",
+    )
+    for site, entry in endpoints.items():
+        loc, r = validate_receipt(entry)
+        require(
+            loc["site"] == site
+            and r["total_files"] == obj["total_files"]
+            and r["total_source_bytes"] == obj["total_source_bytes"],
+            "Mirror endpoint mismatch",
+        )
+    return obj
 
 
 def auto_mode(kind, files):

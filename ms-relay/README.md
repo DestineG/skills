@@ -1,6 +1,6 @@
 # ms-relay
 
-通过 ModelScope **dataset** 仓库在本地、Colab 和远程训练机间中转文件。支持双站点、逐卷检查点、并发拉取、逐文件 SHA-256 校验和离线生成 ml-orch-v2 任务。Python ≥3.11。
+通过 ModelScope **dataset** 仓库在本地、Colab 和远程训练机间中转文件。支持逐卷检查点、并发拉取、逐文件 SHA-256 校验和离线生成 ml-orch-v2 任务。用 `push` 上传到一站，再用 `replicate` 创建[双站镜像](#双站镜像v2)，让不同地区的接收方各自选站。Python ≥3.11。
 
 ## PowerShell 5.1 快速开始
 
@@ -31,7 +31,7 @@ uv run --project ms-relay ms-relay clean --from-receipt .\relay_receipt.json --j
 
 ## 配置与网络
 
-在 `~/.config/ms-relay/config.toml` 中为每个站点配置独立凭据。只用一站时，省略另一站的表和凭据即可。可用 `--config` 另选 TOML 文件。表内相对路径从该文件所在目录解析。
+在 `~/.config/ms-relay/config.toml` 中为每个站点配置独立凭据。只用一站时，省略另一站的表和凭据即可。可用 `--config` 另选 TOML 文件。表内相对路径从该文件所在目录解析。`--config`、`--token-file`、`--token-file-cn`、`--token-file-ai` 传空值均退出 2。
 
 ```toml
 endpoint = "auto"
@@ -63,15 +63,15 @@ ms-relay ls --all-sites --json
 ms-relay status --from-receipt .\images.json
 ```
 
-- `--endpoint` 覆盖 `MS_RELAY_ENDPOINT` 和配置。新推送在 auto 下只有一个凭据时直连该站。两站均配置时并行执行只读 `whoami()`，不重试，合计最多等待 `min(5 秒, --timeout)`。两站可用时选往返耗时较低的一站，差距小于 50 ms 时选 cn。仅一站可用时选该站，查看 `sites` 中另一站的诊断。上传一旦选站，后续错误均在原站处理。每次推送只写一站，不做跨站镜像。
+- `--endpoint` 覆盖 `MS_RELAY_ENDPOINT` 和配置。新推送在 auto 下只有一个凭据时直连该站。两站均配置时并行执行只读 `whoami()`，不重试，合计最多等待 `min(5 秒, --timeout)`。两站可用时选往返耗时较低的一站，差距小于 50 ms 时选 cn。仅一站可用时选该站，查看 `sites` 中另一站的诊断。每次推送只写一站，选站后所有错误均在原站处理。
 - `doctor --endpoint auto` 报告各站认证结果、凭据来源、用户名、耗时、SDK 版本与代理状态，不显示令牌尾号。推荐站点见 `site`、`endpoint`，原因见 `selection_reason`。可固定站点单独诊断。
 - 共享仓由 `--repo` 或该站的 `default_repo` 指定，`--namespace` 可显式选择临时仓。双站 auto 下 `ls` 须指定站点或 `--all-sites`。后者按 `sites.cn.transfers` 和 `sites.ai.transfers` 分组，使用各自的默认仓，或对两站使用同一个 `--repo` 名称。
-- 双站 auto 下，`pull`、`status`、`clean` 用完整回执定位，直接提供 TARGET 时须固定站点。回执优先于默认站点和默认仓库。显式站点与回执冲突时在联网前退出 8，缺少该站凭据时退出 3。两站同名仓库彼此独立。
+- 双站 auto 下，`pull`、`status`、`clean` 用完整回执定位，直接提供 TARGET 时须固定站点。回执优先于默认站点和默认仓库。v1 回执锁定单站，显式站点与回执冲突时在联网前退出 8，缺少该站凭据时退出 3。两站同名仓库彼此独立。
 - `--network` 覆盖 `MS_RELAY_NETWORK` 和配置。默认 direct 屏蔽环境、WinINET 代理和 requests 会话继承。env 保留系统代理。两种模式均在启动探测线程、压缩进程和下载进程前移除三个令牌环境变量，退出后恢复。隔离为进程级，建议每个命令单独进程。API 超时默认 60 秒。用 `-v` 将诊断栈写到 stderr。
 
 ## 传输与恢复
 
-自动 ID 为 UTC 时间加 8 位随机十六进制。手工 ID 用 4–64 位小写字母、数字、点、下划线或短横线，以字母或数字开头，并遵守 Windows 路径约束。默认只写私有仓，公开需显式 `--visibility public`。复用前复核可见性。禁用 SDK 上传器隐式建仓回调，缺少该回调时拒绝上传。单个 ID 同时只用一个写入者，清理时避免其他客户端改写仓库。
+自动 ID 为 UTC 时间加 8 位随机十六进制。手工 ID 用 4–64 位小写字母、数字、点、下划线或短横线，以字母或数字开头，并遵守 Windows 路径约束。`push` 默认只写私有仓，公开需显式 `--visibility public`。复用前复核可见性。禁用 SDK 上传器隐式建仓回调，缺少该回调时拒绝上传。单个 ID 同时只用一个写入者，清理时避免其他客户端改写仓库。
 
 - `push` 扫描并冻结文件身份和摘要。auto 对单文件、至多 20 个文件且嵌套不超过 3 层、低于 1 MiB 的文件至多 10 个的目录使用 raw。其他目录采用 PAX tar。仅传普通文件，空目录不保留。单个文件超过卷上限时分成数字切片，即使在 pack 中也用原始切片。业务文件与控制清单物理隔离。
 - `--part-size` 默认 2GiB，范围 1MiB 到 50GiB，按未压缩字节规划。仅 pack 可用 `--compress gzip` 或 `zstd`。zstd 依次探测 compression.zstd、zstandard、zstd 命令。临时目录一次保留一卷，预留头部、10% 和 64 MiB。每卷确认后发布清单，末卷直接进入 complete。
@@ -92,6 +92,72 @@ ms-relay status --from-receipt .\images.json
 ### 容量估算
 
 设源文件共 S，上传卷总量 P，最大卷 V。推送端在已有源之外预留约 `1.1 × V + 64 MiB` 和 tar 头部余量。多根收集另需 S。接收端默认同盘至少预留 `P + S` 和缓存余量，分盘时 staging 留 P，目标盘留 S。解包后再打包的任务还需另留 S。以 40 GiB 不压缩数据、2 GiB 分卷为例，多根推送的工作副本和单卷约需 43 GiB，接收约需 80 GiB，另计输入挂载、旧版本 staging、输出归档和安全余量。
+
+## 双站镜像（v2）
+
+多地分发时，先完成一次单站 `push`。确认允许跨站传输后，在可访问两站、持有独立凭据的机器运行 `replicate`。接收方拿到同一份 v2 回执后，可各自选择站点，只访问一站的接收方只需该站凭据。
+
+### 从 cn 复制到 ai
+
+以下接续快速开始中的 `relay_receipt.json`。逐条执行，预演后核对目标账户、仓库、ID、流量和可见性。反向复制用 ai 源回执和 `--to cn`。
+
+```powershell
+uv run --project ms-relay ms-relay replicate --from-receipt .\relay_receipt.json --to ai --transfer-id demoai01 --receipt-out .\both.json --dry-run --json
+uv run --project ms-relay ms-relay replicate --from-receipt .\relay_receipt.json --to ai --transfer-id demoai01 --receipt-out .\both.json --json
+uv run --project ms-relay ms-relay status --from-receipt .\both.json --json
+uv run --project ms-relay ms-relay pull .\receiver --from-receipt .\both.json --json
+uv run --project ms-relay ms-relay clean --from-receipt .\both.json --json
+```
+
+| `replicate` 参数 | 约束与用途 |
+|---|---|
+| `--from-receipt PATH --to cn\|ai` | 两项必填。输入完整 v1 或仅含源站的 v2。目标站已在回执中时退出 2。拒绝未完成定位文件、`--endpoint` 和 `--consume`。 |
+| `--token-file-cn PATH`、`--token-file-ai PATH` | 也可用分站环境变量或配置文件。两站凭据必须不同，源站需可读，目标站需可写。 |
+| `--repo OWNER/REPO` 或 `--namespace OWNER` | 互斥。指定目标共享仓或临时仓的所有者。省略时优先用目标站的默认仓，否则使用该站登录账户的临时仓。 |
+| `--transfer-id ID`、`--visibility private\|public` | 默认沿用源 ID 和源仓可见性。源仓公开时请核实授权，若只供指定成员访问，明确传 `--visibility private`。 |
+| `--tmp-dir DIR`、`--workers 1..16`、`--stall-timeout FLOAT`、`--retries 0..10` | 指定暂存目录、单卷内 SDK 并行下载连接上限（默认 1）、无进展超时秒数（默认 180）与重试次数（默认 3）。超时须为有限正数。始终一次中转一卷。 |
+| `--dry-run`、`--json` | 预演只读，检查 `data.target`、`visibility`、`total_parts`、`total_part_bytes`、`content_sha256`。实际复制成功后 `data` 为完整 v2 回执。 |
+| `--receipt-out PATH` | 成功后原子写回执，可与输入同路径。省略时只返回结果。建议保留原 v1，另存 v2。 |
+
+复制前核验源回执、清单摘要和完整状态。每卷从源站下载到本机，按大小和 SHA-256 校验后原样上传，无需还原源文件或重新打包。目标列表缺少哈希时回读校验。按最大卷 V 预留暂存空间及 SDK 缓存余量，正常下载和上传各约 P，回读及重试另计。新建临时仓单独记录目标站的 `initial_boilerplate`。源站保留原样。
+
+目标前缀下已有清单或 `data/` 文件时会停止，镜像操作不续传。若已写目标且尚未验证完成，失败时会尽力回滚。仅在确认安全时删除本次新建的临时仓，其余情况限于本次写入的目标分卷与清单。检查 `data.target`、`data.rollback` 和目标站实际状态后再重试。若目标已验证完成，仅本地回执写入失败，保留远端镜像，可将错误 JSON 中的 `data.receipt` 保存为回执。
+
+### 回执与内容校验
+
+远端仍按站点保存 v1 清单。v2 是本地 JSON 回执，顶层仅包含下列字段。妥善保管回执，传给接收方时另行配置凭据。
+
+| 字段 | 含义 |
+|---|---|
+| `schema_version` | 整数 `2` |
+| `source_name`、`source_kind` | 原始名称和类型（`file` 或 `directory`） |
+| `total_files`、`total_source_bytes` | 文件数和源文件总字节数 |
+| `content_sha256` | 以上源信息、总数和文件记录的共同摘要 |
+| `replicated_at` | UTC 复制时间 |
+| `endpoints` | 一个或两个站点键 `cn`、`ai`，每个值为该站完整 v1 回执 |
+
+`content_sha256` 取自一个 JSON 对象，包含 `source_name`、`source_kind`、`total_files`、`total_source_bytes` 和 `files`。文件记录按原始 `relpath` 排序，保留大小写。每条只取 `relpath`、`size_bytes`、`mode`、`sha256`。按键排序，以紧凑 JSON 序列化，非 ASCII 字符保持原文，再对 UTF-8 字节计算 SHA-256。
+
+站点、仓名、ID、分卷方式和时间都不参与内容摘要。各站仍须分别匹配自己的 `manifest_sha256`。两站可以使用不同仓名和 ID。用 v2 回执查询、拉取或清理时建议省略 `--transfer-id`。推送续传仍使用原站 v1 或未完成定位文件，`push --resume-from` 不接受 v2。
+
+### 查询、选站与故障切换
+
+- `status --from-receipt .\both.json` 默认检查回执内全部站点。使用 `--endpoint ai` 或 `--endpoint cn` 限定单站。查看 `data.sites` 各站结果、`all_complete` 和 `any_complete`。判断副本是否齐全要看各站的 `complete` 和 `missing_parts`。部分失败仍保留分站诊断，多个故障按退出码优先级 `8 > 7 > 6 > 5 > 4 > 3` 报告。
+- `pull DEST --from-receipt .\both.json` 从接收端并行探测可用站点的 `whoami()` RTT，差距小于 50 ms 时选 cn。仅有一个匹配凭据时直连。命令行显式 `--endpoint cn` 或 `--endpoint ai` 固定站点。固定站点或只有一个候选站时不会跨站重试。
+- 自动选站时，只有在开始还原文件前遇到 4、5、6 才会尝试另一健康站，最多一次。切换前先终止并回收首站未完成的下载进程，两站隔离暂存，不混用分卷。遇到 7、8 或开始还原后的任何失败均停止，清理失败也不会触发切换。查看 `data.site`、`selection_reason`、`sites`，切换时查看 `failover` 中的 `from`、`to` 和 `error`。
+
+### 指定清理范围
+
+`clean --from-receipt .\both.json` 默认预演全部站点。确认所有接收方已验证完毕后，按授权范围选择一条执行。不要顺序执行下列两条。
+
+```powershell
+ms-relay clean --from-receipt .\both.json --site ai --yes --json
+ms-relay clean --from-receipt .\both.json --site all --yes --json
+```
+
+- v2 实删要求 `--yes` 和显式 `--site cn|ai|all`。单站可用 `--endpoint cn|ai` 代替 `--site`。两者互斥。配置或环境中的默认站点不能授权删除。`--site` 不能用于 v1 或 TARGET。v2 禁止 `--force-no-manifest`。以上参数冲突退出 2。
+- v2 拉取后清理还须明确指定 `--site`，例如 `ms-relay pull .\last --from-receipt .\both.json --clean --yes --site all`。清理范围独立于最后下载成功的站点。`--allow-incomplete` 禁止与清理联用。
+- 第一阶段对所有选中站点完整预检，任一站失败则全部不删。第二阶段才执行删除，沿用各站的文件保护和整仓删除规则。删除无法跨站回滚。失败时检查 `data.sites`、`partial_site_cleanup`、`deleted_count`、`partial_deletion` 和各站 `deletion_unconfirmed`，核实后只重试未完成站点。
 
 ## 独立脚本和 ml-orch-v2
 

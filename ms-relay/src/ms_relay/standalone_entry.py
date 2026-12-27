@@ -20,13 +20,14 @@ from .errors import (
     require,
 )
 from .hub import connect
-from .manifest import repo_name
+from .manifest import read_locator, repo_name
+from .mirror import clean_mirror, pull_mirror, replicate, status_mirror
 from .network import network_isolation
 from .recipes import recipe
-from .routing import prepare_routes, probe_sites
+from .routing import mirror_scope, prepare_routes, probe_sites, replication_source
 from .transfer import preflight, push_location, run
 
-COMMANDS = ("doctor", "push", "pull", "status", "ls", "clean", "recipe")
+COMMANDS = ("doctor", "push", "replicate", "pull", "status", "ls", "clean", "recipe")
 
 
 class Parser(argparse.ArgumentParser):
@@ -56,6 +57,7 @@ def parser():
         descriptions = {
             "doctor": "Check credentials, endpoint and proxy isolation (read only)",
             "push": "Upload a file or directory with resumable checkpoints",
+            "replicate": "Copy a verified transfer to the other site",
             "pull": "Verify and restore a relay to DEST",
             "status": "Compare a manifest with the repository file tree",
             "ls": "List relay manifests in a shared dataset",
@@ -65,128 +67,153 @@ def parser():
         p = sub.add_parser(
             cmd, parents=[common], help=descriptions[cmd], description=descriptions[cmd]
         )
-        add = p.add_argument
-        if cmd in ("push", "recipe", "ls"):
-            group = p.add_mutually_exclusive_group()
-            group.add_argument("--repo")
-            if cmd != "ls":
-                group.add_argument("--namespace")
-            else:
-                add(
-                    "--all-sites",
-                    action="store_true",
-                    help="Group listings by configured site",
-                )
-        if cmd not in ("ls", "doctor"):
-            add(
-                "--transfer-id",
-                type=lambda value, legacy=cmd == "pull": validate_transfer_id(
-                    value, legacy=legacy
-                ),
-            )
-        if cmd in ("push", "recipe"):
-            add("--mode", choices=["auto", "raw", "pack"], default="auto")
-            add("--compress", choices=["none", "gzip", "zstd"], default="none")
-            add("--part-size", default="2GiB")
-            add(
-                "--consume",
-                action="store_true",
-                help="Delete source files only after verified remote commits",
-            )
-        if cmd in ("push", "pull"):
-            add("--tmp-dir")
-        if cmd in ("push", "pull", "status", "ls", "clean"):
-            add("--retries", type=int, default=3, choices=range(11))
-        if cmd in ("pull", "recipe"):
-            add(
-                "--workers",
-                type=int,
-                choices=range(1, 17),
-                default=4 if cmd == "pull" else None,
-                help="Concurrent shard downloads for pull (default 4)",
-            )
-            add(
-                "--stall-timeout",
-                type=float,
-                default=180.0 if cmd == "pull" else None,
-                help="Retry a shard after N seconds without growth in payload bytes "
-                "(default 180). Verification time is also bounded.",
-            )
-            add(
-                "--merge",
-                action="store_true",
-                help="Allow unrelated files in the pull destination. "
-                "Conflicting files still require --overwrite."
-                if cmd == "pull"
-                else "Allow unrelated files in the pull destination and reject conflicts.",
-            )
-        if cmd in ("push", "clean"):
-            add("--dry-run", action="store_true")
-        if cmd in ("pull", "status", "clean"):
-            add("target", nargs="?", help="owner/ms-relay-ID or owner/repo:ID")
-            add("--from-receipt")
-        if cmd in ("pull", "clean"):
-            for flag in ("yes", "files-only", "strict-delete"):
-                add("--" + flag, action="store_true")
-        if cmd == "push":
-            add("src")
-            add("--visibility", choices=["private", "public"], default="private")
-            add(
-                "--resume",
-                action=argparse.BooleanOptionalAction,
-                help="Require the original manifest. --no-resume requires a new transfer.",
-            )
-            add(
-                "--resume-from",
-                metavar="PATH",
-                help="Pin a v1 receipt or in-progress locator",
-            )
-            add("--receipt-out")
-            add("--note")
-        elif cmd == "pull":
-            add("dest")
-            add(
-                "--require-persistent-dest",
-                action="store_true",
-                help="Require a host-native absolute DEST outside the task sandbox",
-            )
-            for flag in (
-                "overwrite",
-                "keep-staging",
-                "allow-incomplete",
-                "clean",
-            ):
-                add("--" + flag, action="store_true")
-        elif cmd == "clean":
-            add(
-                "--force-no-manifest",
-                action="store_true",
-                help="Only numeric orphan parts, requires explicit site and --yes",
-            )
-        elif cmd == "recipe":
-            add(
-                "kind",
-                choices=[
-                    "drive-to-ms",
-                    "preprocess-to-ms",
-                    "ms-to-drive",
-                    "colab-to-remote",
-                ],
-            )
-            for flag in ("token-uri", "token-uri-cn", "token-uri-ai"):
-                add("--" + flag)
-            add("--code-uri", default="store://data/code/ms_relay_standalone.py")
-            add("--input-root", action="append", default=[])
-            for name in ("prep-cmd", "pull-dest", "out"):
-                add("--" + name)
-            add("--output-archive", default="payload.tar")
-            add("--python", metavar="EXE", help="Node interpreter (default: python3)")
-            add("--push-needs", default="CPU")
-            add("--pull-needs", help="Required for colab-to-remote")
-            for k, v in (("duration-s", 3600), ("disk-gb", 60), ("ram-gb", 12)):
-                add("--" + k, type=int, default=v)
-            add("--ensure-modelscope", action="store_true")
+        _transfer_options(cmd, p)
+        _command_options(cmd, p.add_argument)
     return top
+
+
+def _transfer_options(cmd, p):
+    add = p.add_argument
+    if cmd in ("push", "recipe", "replicate", "ls"):
+        group = p.add_mutually_exclusive_group()
+        group.add_argument("--repo")
+        if cmd != "ls":
+            group.add_argument("--namespace")
+        else:
+            add(
+                "--all-sites",
+                action="store_true",
+                help="Group listings by configured site",
+            )
+    if cmd not in ("ls", "doctor"):
+        add(
+            "--transfer-id",
+            type=lambda value, legacy=cmd == "pull": validate_transfer_id(
+                value, legacy=legacy
+            ),
+        )
+    if cmd in ("push", "recipe"):
+        add("--mode", choices=["auto", "raw", "pack"], default="auto")
+        add("--compress", choices=["none", "gzip", "zstd"], default="none")
+        add("--part-size", default="2GiB")
+        add(
+            "--consume",
+            action="store_true",
+            help="Delete source files only after verified remote commits",
+        )
+    if cmd in ("push", "pull", "replicate"):
+        add("--tmp-dir")
+    if cmd in ("push", "pull", "replicate", "status", "ls", "clean"):
+        add("--retries", type=int, default=3, choices=range(11))
+    if cmd in ("pull", "recipe", "replicate"):
+        add(
+            "--workers",
+            type=int,
+            choices=range(1, 17),
+            default={"pull": 4, "replicate": 1}.get(cmd),
+            help="Parallel range streams per part (default 1)"
+            if cmd == "replicate"
+            else "Concurrent shard downloads for pull (default 4)",
+        )
+        add(
+            "--stall-timeout",
+            type=float,
+            default=None if cmd == "recipe" else 180.0,
+            help="Retry a shard after N seconds without growth in payload bytes "
+            "(default 180). Verification time is also bounded.",
+        )
+    if cmd in ("pull", "recipe"):
+        add(
+            "--merge",
+            action="store_true",
+            help="Allow unrelated files in the pull destination. "
+            "Conflicting files still require --overwrite."
+            if cmd == "pull"
+            else "Allow unrelated files in the pull destination and reject conflicts.",
+        )
+    if cmd in ("push", "replicate", "clean"):
+        add("--dry-run", action="store_true")
+    if cmd in ("pull", "status", "clean"):
+        add("target", nargs="?", help="owner/ms-relay-ID or owner/repo:ID")
+        add("--from-receipt")
+    if cmd in ("pull", "clean"):
+        add(
+            "--site",
+            choices=["cn", "ai", "all"],
+            help="Sites to clean for a v2 receipt",
+        )
+        for flag in ("yes", "files-only", "strict-delete"):
+            add("--" + flag, action="store_true")
+
+
+def _command_options(cmd, add):
+    if cmd == "replicate":
+        add("--from-receipt", required=True)
+        add("--to", choices=["cn", "ai"], required=True)
+        add("--receipt-out")
+        add("--visibility", choices=["private", "public"])
+    elif cmd == "push":
+        add("src")
+        add("--visibility", choices=["private", "public"], default="private")
+        add(
+            "--resume",
+            action=argparse.BooleanOptionalAction,
+            help="Require the original manifest. --no-resume requires a new transfer.",
+        )
+        add(
+            "--resume-from",
+            metavar="PATH",
+            help="Pin a v1 receipt or in-progress locator",
+        )
+        add("--receipt-out")
+        add("--note")
+    elif cmd == "pull":
+        add("dest")
+        add(
+            "--require-persistent-dest",
+            action="store_true",
+            help="Require a host-native absolute DEST outside the task sandbox",
+        )
+        for flag in (
+            "overwrite",
+            "keep-staging",
+            "allow-incomplete",
+            "clean",
+        ):
+            add("--" + flag, action="store_true")
+    elif cmd == "clean":
+        add(
+            "--force-no-manifest",
+            action="store_true",
+            help="Only numeric orphan parts, requires explicit site and --yes",
+        )
+    if cmd == "recipe":
+        _recipe_options(add)
+
+
+def _recipe_options(add):
+    add(
+        "kind",
+        choices=[
+            "drive-to-ms",
+            "preprocess-to-ms",
+            "ms-to-drive",
+            "colab-to-remote",
+        ],
+    )
+    for flag in ("token-uri", "token-uri-cn", "token-uri-ai"):
+        add("--" + flag)
+    add("--code-uri", default="store://data/code/ms_relay_standalone.py")
+    add("--input-root", action="append", default=[])
+    for name in ("prep-cmd", "pull-dest", "out"):
+        add("--" + name)
+    add("--output-archive", default="payload.tar")
+    add("--python", metavar="EXE", help="Node interpreter (default: python3)")
+    add("--push-needs", default="CPU")
+    add("--pull-needs", help="Required for colab-to-remote")
+    for k, v in (("duration-s", 3600), ("disk-gb", 60), ("ram-gb", 12)):
+        add("--" + k, type=int, default=v)
+    add("--ensure-modelscope", action="store_true")
 
 
 def arguments(argv):
@@ -215,17 +242,22 @@ def arguments(argv):
             "--token-file-ai",
             "--config",
             "--endpoint",
+            "--site",
         ):
             require(key not in supplied, f"Specify {key} only once", 2)
             supplied.add(key)
     require(0 < a.timeout < float("inf"), "Invalid timeout", 2)
+    require(
+        "" not in (a.token_file, a.token_file_cn, a.token_file_ai, a.config),
+        "Empty credential or configuration path",
+        2,
+    )
+    if a.cmd == "replicate":
+        require(a.endpoint is None, "Use --to instead of --endpoint", 2)
+        require(a.receipt_out != "", "Empty receipt path", 2)
     if getattr(a, "from_receipt", None) is not None:
         require(a.from_receipt, "Empty receipt path", 2)
-        require(not a.target, "TARGET conflicts with receipt", 2)
-    if a.cmd == "clean" and a.force_no_manifest:
-        require(
-            a.endpoint in ("cn", "ai") and a.yes, "Explicit endpoint and --yes required"
-        )
+        require(not getattr(a, "target", None), "TARGET conflicts with receipt", 2)
     if getattr(a, "stall_timeout", None) is not None:
         require(0 < a.stall_timeout < float("inf"), "Invalid stall timeout", 2)
     if a.cmd == "pull" and a.clean:
@@ -242,6 +274,28 @@ def arguments(argv):
         a.strict_resume = a.resume is True or bool(a.resume_from)
         a.resume = a.resume is not False
     return a
+
+
+def _local_receipt(a):
+    """Resolve and validate the entire local request before opening credential files."""
+    path = getattr(a, "from_receipt", None) or getattr(a, "resume_from", None)
+    a.locator = (
+        read_locator(path, resume=a.cmd == "push", legacy=a.cmd == "pull")
+        if path
+        else None
+    )
+    mirror = a.locator[1] if a.locator and a.locator[0] is None else None
+    if a.cmd == "replicate":
+        replication_source(a)
+    elif mirror:
+        mirror_scope(a, mirror)
+    else:
+        require(not getattr(a, "site", None), "--site requires a v2 clean operation", 2)
+        if a.cmd == "clean" and a.force_no_manifest:
+            require(
+                a.endpoint in SITES and a.yes, "Explicit endpoint and --yes required"
+            )
+    return mirror
 
 
 @contextmanager
@@ -337,62 +391,48 @@ def list_sites(a, c, sites, redactor):
     return {"sites": groups} if a.all_sites else groups[sites[0]]
 
 
-def main(argv=None, render=None):
-    argv = sys.argv[1:] if argv is None else argv
-    start = time.monotonic()
-    cmd = next((v for v in argv if v in COMMANDS), "")
-    machine = "--json" in argv
-    verbose = "--verbose" in argv or "-v" in argv
-    a = c = h = site = None
-    diagnostics = {}
-    redactor = SecretRedactor(
-        os.getenv("MODELSCOPE_API_TOKEN" + suffix, "").strip()
-        for suffix in ("", "_CN", "_AI")
-    )
-    code = 0
-    try:
-        a = arguments(argv)
-        machine, verbose = a.json, a.verbose
-        cmd = a.cmd
-        c = Config.load(a)
-        redactor = SecretRedactor(c.secret_values)
-        diag = Diagnostics(sys.stderr, redactor)
-        with redirect_stdout(diag), redirect_stderr(diag), redact_logs(redactor):
-            if cmd == "recipe":
-                data = recipe(a, c, redactor)
-            else:
-                candidates = prepare_routes(a, c, redactor)
-                if len(candidates) == 1:
-                    site = candidates[0]
-                with network_isolation(c.network):
-                    local = preflight(a, c, redactor)
-                    if cmd == "ls":
-                        data = list_sites(a, c, candidates, redactor)
-                    else:
-                        if cmd == "doctor" or len(candidates) > 1:
-                            h, diagnostics = probe_sites(c, candidates, a.timeout)
-                            site = h.site
-                            profile = c.resolve(site)
-                        else:
-                            profile = c.resolve(site)
-                            h = connect(profile, a.timeout)
-                        data = run(a, h, profile, redactor, local)
-                        data.update(diagnostics)
-        payload = make_success_payload(cmd, data, time.monotonic() - start)
-    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - always emit recovery data
-        error = classify_error(exc)
-        if verbose:
-            print(
-                redactor.scrub("".join(traceback.format_tb(exc.__traceback__))),
-                file=sys.stderr,
-            )
-        payload = make_error_payload(cmd, error)
-        if cmd == "push":
-            extra = payload.setdefault("data", {})
-            extra.update(diagnostics)
-            extra.update(push_recovery(a, c, site, h))
-        code = error.exit_code
+class _CommandRun:
+    """Keep the selected v1 site available for push recovery on interruption."""
 
+    def __init__(self):
+        self.hub = self.site = None
+        self.diagnostics = {}
+
+    def execute(self, a, c, redactor, mirror):
+        if a.cmd == "recipe":
+            return recipe(a, c, redactor)
+        if a.cmd == "replicate" or mirror:
+            with network_isolation(c.network):
+                if a.cmd == "replicate":
+                    return replicate(a, c, redactor)
+                handlers = {
+                    "pull": pull_mirror,
+                    "clean": clean_mirror,
+                    "status": status_mirror,
+                }
+                return handlers[a.cmd](a, c, redactor, mirror)
+
+        candidates = prepare_routes(a, c, redactor)
+        if len(candidates) == 1:
+            self.site = candidates[0]
+        with network_isolation(c.network):
+            local = preflight(a, c, redactor)
+            if a.cmd == "ls":
+                return list_sites(a, c, candidates, redactor)
+            self.hub, self.diagnostics = _select_hub(a, c, candidates)
+            self.site = self.hub.site
+            data = run(a, self.hub, c.resolve(self.site), redactor, local)
+            data.update(self.diagnostics)
+            return data
+
+
+def _select_hub(a, c, candidates):
+    if a.cmd == "doctor" or len(candidates) > 1:
+        return probe_sites(c, candidates, a.timeout)
+    return connect(c.resolve(candidates[0]), a.timeout), {}
+
+
+def _emit(payload, machine, code, cmd, render, redactor):
     def safe(obj):
         if isinstance(obj, str):
             return redactor.scrub(obj)
@@ -413,4 +453,46 @@ def main(argv=None, render=None):
         render(clean["data"])
     else:
         print(json.dumps(clean["data"], indent=2))
+
+
+def main(argv=None, render=None):
+    argv = sys.argv[1:] if argv is None else argv
+    start = time.monotonic()
+    cmd = next((v for v in argv if v in COMMANDS), "")
+    machine = "--json" in argv
+    verbose = "--verbose" in argv or "-v" in argv
+    a = c = None
+    command = _CommandRun()
+    redactor = SecretRedactor()
+    code = 0
+    try:
+        a = arguments(argv)
+        machine, verbose = a.json, a.verbose
+        cmd = a.cmd
+        mirror = _local_receipt(a)
+        redactor = SecretRedactor(
+            os.getenv("MODELSCOPE_API_TOKEN" + suffix, "").strip()
+            for suffix in ("", "_CN", "_AI")
+        )
+        c = Config.load(a)
+        redactor = SecretRedactor(c.secret_values)
+        diag = Diagnostics(sys.stderr, redactor)
+        with redirect_stdout(diag), redirect_stderr(diag), redact_logs(redactor):
+            data = command.execute(a, c, redactor, mirror)
+        payload = make_success_payload(cmd, data, time.monotonic() - start)
+    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - always emit recovery data
+        error = classify_error(exc)
+        if verbose:
+            print(
+                redactor.scrub("".join(traceback.format_tb(exc.__traceback__))),
+                file=sys.stderr,
+            )
+        payload = make_error_payload(cmd, error)
+        if cmd == "push":
+            extra = payload.setdefault("data", {})
+            extra.update(command.diagnostics)
+            extra.update(push_recovery(a, c, command.site, command.hub))
+        code = error.exit_code
+
+    _emit(payload, machine, code, cmd, render, redactor)
     return int(code)
