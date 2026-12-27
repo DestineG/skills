@@ -22,6 +22,8 @@ class ExitCode(IntEnum):
 
 
 ErrorClass = StrEnum("ErrorClass", {code.name: code.name for code in ExitCode})
+# A group containing Ctrl-C is a BaseExceptionGroup, outside Exception.
+OPERATION_ERRORS = (Exception, KeyboardInterrupt, BaseExceptionGroup)
 _RETRYABLE_CLASSES = {
     ErrorClass.UNAVAILABLE,
     ErrorClass.TRANSIENT,
@@ -141,19 +143,26 @@ def http_status(exc, *, structured_only=False):
 
 
 _DENIAL = re.compile(
-    r"(?i)operation[\s_-]*not[\s_-]*allowed|(?:access|permission)[\s_-]*denied"
-    r"|forbidden|(?:un|not[\s_-]*)authori[sz]ed|invalid[\s_-]*authentication"
+    r"(?i)operation[\s_-]*not[\s_-]*allowed"
+    r"|(?:access|permission)(?: is| was| has been)?[\s_-]*denied|denied access"
+    r"|forbidden|(?:un|(?:not|n['’]t)[\s_-]*)authori[sz]ed|invalid[\s_-]*authentication"
     r"|not[\s_-]*logged[\s_-]*in|unauthenticated|(?:login|authentication) required"
-    r"|(?:no|insufficient|not have)[\s_-]*permissions?"
+    r"|(?:no|insufficient|(?:not|n['’]t)\s+have(?: sufficient)?)[\s_-]*(?:permissions?|access)"
+    r"|not (?:allowed|permitted) to access|cannot access"
     r"|\b(?:401|403|10020301011|10010103009|E300[12])\b"
     r"|无权限|没有权限|权限不足|拒绝访问|无权访问|未登录|请先登录"
 )
 _MESSAGE_FIELDS = {"error", "errors", "message", "msg", "detail", "details", "reason"}
+_STATUS_FIELD = re.compile(r"(?:http[_-]?)?status(?:[_-]?code)?")
+
+
+def _denial_message(value):
+    return _DENIAL.search(_URL.sub("", str(value)))
 
 
 def _response_codes(body):
     """Inspect response fields without treating echoed request URLs as denials."""
-    pending, seen = [("message", body)], set()
+    pending, seen = [("error", body)], set()
     while pending:
         field, value = pending.pop()
         if isinstance(value, (dict, list)):
@@ -164,9 +173,13 @@ def _response_codes(body):
                 pending.extend((str(k).casefold(), v) for k, v in value.items())
             else:
                 pending.extend((field, item) for item in value)
-        elif field in ("code", "error_code", "errorcode"):
+        elif field in ("code", "error_code", "errorcode") or (
+            field in ("error", "errors") and str(value).strip() in QUOTA_CODES
+        ):
             yield value
-        elif field in _MESSAGE_FIELDS and _DENIAL.search(_URL.sub("", str(value))):
+        elif (
+            field in _MESSAGE_FIELDS or _STATUS_FIELD.fullmatch(field)
+        ) and _denial_message(value):
             # Free text only vetoes absence. Never authorize a fallback or
             # classify credentials or quota from a substring in a message.
             yield "OperationNotAllowed"
@@ -220,6 +233,10 @@ def _absence_result(exc):
     codes = structured_codes(exc)
     if codes - {"404", "ResourceNotFound", "E3020", "E9001"}:
         return False
+    # Use the SDK message without the request URL and arbitrary response metadata.
+    message = getattr(exc, "message", exc.args[0] if exc.args else "")
+    if isinstance(message, str) and _denial_message(message):
+        return False
     if type(exc).__name__ in (
         "AuthenticationError",
         "InvalidAuthentication",
@@ -250,7 +267,11 @@ def _permission_denied(exc, status):
 
 def forbidden(exc, *, structured_only=False):
     status = http_status(exc, structured_only=structured_only)
-    return _permission_denied(exc, status) and not quota_error(exc, chained=True)
+    return (
+        _permission_denied(exc, status)
+        and not quota_error(exc, chained=True)
+        and classify_error(exc).exit_code == ExitCode.AUTH
+    )
 
 
 def _exception_graph(exc):

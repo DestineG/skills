@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .config import SITES, ResolvedSite
 from .errors import (
+    OPERATION_ERRORS,
     ExitCode,
     RelayError,
     check_teardown,
@@ -404,7 +405,7 @@ def staging_lock(folder, *, operation="push", result=None):
                 yield
             except BaseException as exc:  # noqa: BLE001 - defer until unlock
                 primary = exc
-    except (Exception, KeyboardInterrupt) as failure:
+    except OPERATION_ERRORS as failure:
         if primary is None:
             if not result:
                 raise
@@ -631,7 +632,7 @@ def clean(a, h, loc, r=None, expected=None, *, mirror=None, snapshots=None):
     )
     try:
         return _clean(a, h, loc, r, expected, result, mirror, snapshots)
-    except (Exception, KeyboardInterrupt) as exc:
+    except OPERATION_ERRORS as exc:
         error = classify_error(exc)
         count = result["deleted_count"]
         message = str(error)
@@ -784,10 +785,18 @@ class _DeletionPlan:
             [self.control] if self.control in self.snapshot else []
         )
 
+    def _verify_inventory(self, tree, message):
+        if self.snapshot == tree_snapshot(tree, self.loc["remote_prefix"]):
+            return
+        # A later listing can contradict an earlier, empty batch confirmation.
+        if self.result.get("deleted_count"):
+            self.result.update(files_deleted=False, partial_deletion=True)
+        raise RelayError(8, message)
+
     def verify(self, tree, names=None):
         """Verify everything initially and the next batch before advancing."""
-        repo, prefix = self.loc["repo_id"], self.loc["remote_prefix"]
-        require(self.snapshot == tree_snapshot(tree, prefix), "Deletion scope changed")
+        repo = self.loc["repo_id"]
+        self._verify_inventory(tree, "Deletion scope changed")
         if names is None:
             names = sorted(self.remaining)
         for name in names:
@@ -819,9 +828,8 @@ class _DeletionPlan:
         # A hashless readback can take hours. Recheck all listed identities,
         # including the manifest and the parts waiting for a later batch.
         current = _files(self.hub, repo, self.options.retries)
-        require(
-            self.snapshot == tree_snapshot(current, prefix),
-            "Repository changed during deletion verification",
+        self._verify_inventory(
+            current, "Repository changed during deletion verification"
         )
         self.current = current
 
@@ -892,7 +900,7 @@ class _DeletionPlan:
             failure = exc
         try:
             self._confirm_absence()
-        except (Exception, KeyboardInterrupt) as exc:
+        except OPERATION_ERRORS as exc:
             self.result["confirmation_error"] = error_details(classify_error(exc))
             if failure is None or is_interrupted(exc):
                 raise
@@ -939,7 +947,7 @@ class _DeletionPlan:
             current = _files(self.hub, repo, self.options.retries)
             deleted = [name for name in batch if name not in current]
             self._check_final_inventory(current, deleted)
-        except (Exception, KeyboardInterrupt) as exc:
+        except OPERATION_ERRORS as exc:
             self.result["confirmation_error"] = error_details(classify_error(exc))
             if failure is None or is_interrupted(exc):
                 raise
@@ -1088,7 +1096,7 @@ def _attempt_folder(parent):
                     "Download directory changed",
                 )
                 shutil.rmtree(folder)
-            except (Exception, KeyboardInterrupt) as failure:  # noqa: BLE001 - preserve primary
+            except OPERATION_ERRORS as failure:
                 cleanup_failure(None if _only_cancelled(primary) else primary, failure)
 
 
@@ -1159,6 +1167,24 @@ def _record_child_failure(status, exc):
     return error.data or {}
 
 
+@contextlib.contextmanager
+def _download_temp_root(folder):
+    """Keep SDK setup inside the parent's attempt even if the child is killed."""
+    saved = {name: os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")}
+    cached = tempfile.tempdir
+    try:
+        tempfile.tempdir = str(folder)
+        os.environ.update(dict.fromkeys(saved, tempfile.tempdir))
+        yield
+    finally:
+        tempfile.tempdir = cached
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def _download_child(settings, repo, name, folder, part, range_workers):
     # Spawn passes settings over a private pipe, never in argv or a temp file.
     # SDK diagnostics must not bypass the parent's redaction or JSON protocol.
@@ -1174,6 +1200,7 @@ def _download_child(settings, repo, name, folder, part, range_workers):
         os.environ["MODELSCOPE_DOWNLOAD_PARALLEL_WORKERS"] = str(range_workers)
         os.environ["MODELSCOPE_DOWNLOAD_PART_SIZE_MB"] = "32"
     with (
+        _download_temp_root(folder),
         open(os.devnull, "w") as sink,
         contextlib.redirect_stdout(sink),
         contextlib.redirect_stderr(sink),
@@ -1191,7 +1218,7 @@ def _download_child(settings, repo, name, folder, part, range_workers):
                     path = _receive_part(hub, repo, name, folder, part, 7)
                     exclusive_publish(path, folder / "verified")
                     _release_download_link(path)
-                except (Exception, KeyboardInterrupt) as exc:
+                except OPERATION_ERRORS as exc:
                     _record_child_failure(status, exc)
                     raise
                 finally:
@@ -1199,7 +1226,7 @@ def _download_child(settings, repo, name, folder, part, range_workers):
                     # ordinary transport stall eligible for mirror failover.
                     status[1] = ExitCode.TRANSIENT
             status[1] = 0
-        except (Exception, KeyboardInterrupt) as exc:
+        except OPERATION_ERRORS as exc:
             data = _record_child_failure(status, exc)
             close = data.get("close_errors")
             status[1] = ExitCode[close[0]["class"]] if close else 0
@@ -1442,7 +1469,7 @@ def _injected_download(
             if monitor(done.wait):
                 return
             watchdog = RelayError(6, message)
-        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - return to caller
+        except OPERATION_ERRORS as exc:
             watchdog = exc
         with _collect_download_error(cleanup):
             cancel()
@@ -1506,7 +1533,7 @@ def clean_after_pull(result, cleanup, *args):
     """Retain the verified restore and its routing details on cleanup failure."""
     try:
         result["clean"] = cleanup(*args)
-    except (Exception, KeyboardInterrupt) as exc:
+    except OPERATION_ERRORS as exc:
         error = classify_error(exc)
         result["clean"] = dict(error.data or {}, error=error_details(error))
         raise RelayError(error.exit_code, str(error), data=result) from exc

@@ -9,7 +9,9 @@ from conftest import (
     HTTP,
     REPO,
     assert_no_deletion,
+    assert_sessions_closed,
     failed_data,
+    failure,
     make_mirror,
     push_receipt,
 )
@@ -213,6 +215,30 @@ def test_interrupted_forbidden_delete_cannot_fall_back(dual_store, mirror, capsy
     dual_store.api.delete_repo.assert_called_once()
     dual_store.api.delete_files.assert_not_called()
     dual_store.apis["ai"].delete_repo.assert_not_called()
+
+
+@pytest.mark.parametrize("sibling,rc", [(TimeoutError, 1), (EOFError, 7)])
+def test_grouped_interrupt_stops_mirror_delete_and_closes_both_hubs(
+    dual_store, mirror, capsys, sibling, rc
+):
+    dual_store.api.delete_repo.side_effect = BaseExceptionGroup(
+        "private SDK details", [KeyboardInterrupt(), sibling()]
+    )
+    report = failure(
+        capsys, "clean", "--from-receipt", mirror, "--site", "all", "--yes", rc=rc
+    )
+    assert not report["error"]["retryable"] and "private SDK details" not in str(report)
+    data = report["data"]
+    assert data["skipped_sites"] == ["ai"] and data["partial_site_cleanup"]
+    cn = data["sites"]["cn"]
+    assert cn["error"]["class"] == ("UNKNOWN" if rc == 1 else "INTEGRITY")
+    assert cn["deletion_unconfirmed"] and not cn["repo_deleted"]
+    dual_store.api.delete_repo.assert_called_once()
+    dual_store.api.delete_files.assert_not_called()
+    dual_store.apis["ai"].delete_repo.assert_not_called()
+    dual_store.apis["ai"].delete_files.assert_not_called()
+    for api in dual_store.apis.values():
+        assert_sessions_closed(api)
 
 
 def test_reappearing_payload_on_control_deletion_stops_next_site(

@@ -3,9 +3,12 @@
 import gzip
 import io
 import multiprocessing
+import os
+import tempfile
 import threading
 import zlib
 from concurrent.futures import CancelledError
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -19,6 +22,65 @@ from ms_relay import hub, transfer
 from ms_relay.config import ResolvedSite
 from ms_relay.errors import RelayError, is_interrupted
 from ms_relay.manifest import digest
+
+
+@pytest.mark.parametrize(
+    "primary",
+    [SystemExit(23), BaseExceptionGroup("SDK", [KeyboardInterrupt(), TimeoutError()])],
+)
+def test_managed_hub_closes_on_base_exception(primary):
+    client = SimpleNamespace(close=Mock(), site="cn")
+    with pytest.raises(type(primary)) as caught, hub.managed_hub(client):
+        raise primary
+    assert caught.value is primary
+    client.close.assert_called_once_with()
+
+
+def _stalled_setup_child(ready, folder, status):
+    # Simulate a cached default outside the attempt, still within this test.
+    tempfile.tempdir = str(folder.parent)
+
+    def stall(*, token, endpoint, config):
+        roots = [os.environ.get(key, "") for key in ("TMPDIR", "TEMP", "TMP")]
+        paths = [str(config.config_dir), tempfile.gettempdir(), *roots]
+        (folder / "setup").write_text("\n".join(paths), encoding="utf8")
+        ready.set()
+        threading.Event().wait(30)
+
+    with (
+        patch("modelscope_hub.api.HubApi", stall),
+        patch("socket.socket.connect", side_effect=AssertionError("Network forbidden")),
+        patch("socket.getaddrinfo", side_effect=AssertionError("Network forbidden")),
+    ):
+        transfer._download_child(
+            ("direct", "cn", TOKEN, 10), REPO, FIRST, folder, {"_status": status}, None
+        )
+
+
+def test_stalled_download_setup_is_reclaimed_with_attempt(tmp_path):
+    context = multiprocessing.get_context("spawn")
+    ready, status = context.Event(), context.RawArray("B", 4)
+    children = set(multiprocessing.active_children())
+
+    def stalled(wait):
+        assert ready.wait(10) and not wait(0.01)
+        return False
+
+    with transfer._attempt_folder(tmp_path) as folder:
+        process = context.Process(
+            target=_stalled_setup_child, args=(ready, folder, status)
+        )
+        with pytest.raises(RelayError, match="Stalled") as caught:
+            transfer._monitor_process(
+                process, stalled, "Stalled", status, "cn", folder, 7
+            )
+        assert caught.value.exit_code == 6
+        paths = (folder / "setup").read_text(encoding="utf8").splitlines()
+        setup = Path(paths[0])
+        assert setup.is_dir() and setup.parent == folder
+        assert paths[1:] == [str(folder)] * 4
+    assert not setup.exists() and not folder.exists()
+    assert set(multiprocessing.active_children()) <= children
 
 
 def _interrupt():

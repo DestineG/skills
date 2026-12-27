@@ -28,6 +28,7 @@ class ExitCode(IntEnum):
 
 
 ErrorClass = StrEnum("ErrorClass", {code.name: code.name for code in ExitCode})
+OPERATION_ERRORS = (Exception, KeyboardInterrupt, BaseExceptionGroup)
 _RETRYABLE_CLASSES = {
     ErrorClass.UNAVAILABLE,
     ErrorClass.TRANSIENT,
@@ -147,19 +148,26 @@ def http_status(exc, *, structured_only=False):
 
 
 _DENIAL = re.compile(
-    r"(?i)operation[\s_-]*not[\s_-]*allowed|(?:access|permission)[\s_-]*denied"
-    r"|forbidden|(?:un|not[\s_-]*)authori[sz]ed|invalid[\s_-]*authentication"
+    r"(?i)operation[\s_-]*not[\s_-]*allowed"
+    r"|(?:access|permission)(?: is| was| has been)?[\s_-]*denied|denied access"
+    r"|forbidden|(?:un|(?:not|n['’]t)[\s_-]*)authori[sz]ed|invalid[\s_-]*authentication"
     r"|not[\s_-]*logged[\s_-]*in|unauthenticated|(?:login|authentication) required"
-    r"|(?:no|insufficient|not have)[\s_-]*permissions?"
+    r"|(?:no|insufficient|(?:not|n['’]t)\s+have(?: sufficient)?)[\s_-]*(?:permissions?|access)"
+    r"|not (?:allowed|permitted) to access|cannot access"
     r"|\b(?:401|403|10020301011|10010103009|E300[12])\b"
     r"|无权限|没有权限|权限不足|拒绝访问|无权访问|未登录|请先登录"
 )
 _MESSAGE_FIELDS = {"error", "errors", "message", "msg", "detail", "details", "reason"}
+_STATUS_FIELD = re.compile(r"(?:http[_-]?)?status(?:[_-]?code)?")
+
+
+def _denial_message(value):
+    return _DENIAL.search(_URL.sub("", str(value)))
 
 
 def _response_codes(body):
     """Inspect response fields without treating echoed request URLs as denials."""
-    pending, seen = [("message", body)], set()
+    pending, seen = [("error", body)], set()
     while pending:
         field, value = pending.pop()
         if isinstance(value, (dict, list)):
@@ -170,9 +178,13 @@ def _response_codes(body):
                 pending.extend((str(k).casefold(), v) for k, v in value.items())
             else:
                 pending.extend((field, item) for item in value)
-        elif field in ("code", "error_code", "errorcode"):
+        elif field in ("code", "error_code", "errorcode") or (
+            field in ("error", "errors") and str(value).strip() in QUOTA_CODES
+        ):
             yield value
-        elif field in _MESSAGE_FIELDS and _DENIAL.search(_URL.sub("", str(value))):
+        elif (
+            field in _MESSAGE_FIELDS or _STATUS_FIELD.fullmatch(field)
+        ) and _denial_message(value):
             # Free text only vetoes absence. Never authorize a fallback or
             # classify credentials or quota from a substring in a message.
             yield "OperationNotAllowed"
@@ -226,6 +238,10 @@ def _absence_result(exc):
     codes = structured_codes(exc)
     if codes - {"404", "ResourceNotFound", "E3020", "E9001"}:
         return False
+    # Use the SDK message without the request URL and arbitrary response metadata.
+    message = getattr(exc, "message", exc.args[0] if exc.args else "")
+    if isinstance(message, str) and _denial_message(message):
+        return False
     if type(exc).__name__ in (
         "AuthenticationError",
         "InvalidAuthentication",
@@ -256,7 +272,11 @@ def _permission_denied(exc, status):
 
 def forbidden(exc, *, structured_only=False):
     status = http_status(exc, structured_only=structured_only)
-    return _permission_denied(exc, status) and not quota_error(exc, chained=True)
+    return (
+        _permission_denied(exc, status)
+        and not quota_error(exc, chained=True)
+        and classify_error(exc).exit_code == ExitCode.AUTH
+    )
 
 
 def _exception_graph(exc):
@@ -1596,6 +1616,7 @@ def validate(m, loc):
 """Small dataset-only adapter for modelscope-hub 0.7.3."""
 import time
 from contextlib import ExitStack, contextmanager
+from copy import copy
 from inspect import signature
 from threading import Lock
 from types import SimpleNamespace
@@ -1841,22 +1862,30 @@ def _site_api(resolved):
     return api, type(api) is HubApi
 
 
-@contextmanager
-def managed_hub(hub, result=None):
-    """Keep the operation's error or its completed report when closing fails."""
-    try:
-        yield hub
-    except (Exception, KeyboardInterrupt) as primary:
-        _close_hub(hub, primary, result)
-        raise
-    else:
-        _close_hub(hub, None, result)
+class managed_hub:
+    """Close on every scope exit, including grouped interrupts.
+
+    An explicit __exit__ lets ExitStack.pop_all() transfer ownership without
+    a discarded context manager generator closing the live hub on collection.
+    """
+
+    def __init__(self, hub, result=None):
+        self.hub = hub
+        self.result = result
+
+    def __enter__(self):
+        return self.hub
+
+    def __exit__(self, exc_type, primary, traceback):
+        _close_hub(self.hub, primary, self.result)
 
 
 def _close_hub(hub, primary, result):
     try:
         hub.close()
-    except (Exception, KeyboardInterrupt) as secondary:
+    except OPERATION_ERRORS as secondary:
+        if primary is not None and not isinstance(primary, OPERATION_ERRORS):
+            return  # Preserve process exit and generator shutdown.
         if primary is None and result is None and not is_interrupted(secondary):
             raise
         error = classify_error(primary if primary is not None else secondary)
@@ -1884,7 +1913,7 @@ def _manifest_directory():
             except BaseException as exc:
                 primary = exc
                 raise
-    except (Exception, KeyboardInterrupt) as failure:
+    except OPERATION_ERRORS as failure:
         if failure is primary:
             raise
         cleanup_failure(primary, failure)
@@ -1941,14 +1970,9 @@ def _listing_fields(raw, *, code=8):
     return fields
 
 
-def _listing_page(response):
-    """A successful HTTP request alone does not establish an empty page."""
-    require(
-        response.status_code == 200 and "Content-Range" not in response.headers,
-        "Incomplete repository listing response",
-        6,
-    )
-    body = _listing_fields(parse_json(response.content, code=6), code=6)
+def _listing_envelope(raw):
+    """Both the response and its Data object can carry business failures."""
+    body = _listing_fields(raw, code=6)
     code = body.get("code", 200)
     if str(code).strip() in AUTH_CODES | {
         "401",
@@ -1965,9 +1989,19 @@ def _listing_page(response):
         "Repository listing failed",
         6,
     )
-    files = body.get("data")
+    return body
+
+
+def _listing_page(response):
+    """A successful HTTP request alone does not establish an empty page."""
+    require(
+        response.status_code == 200 and "Content-Range" not in response.headers,
+        "Incomplete repository listing response",
+        6,
+    )
+    files = _listing_envelope(parse_json(response.content, code=6)).get("data")
     if isinstance(files, dict):
-        files = _listing_fields(files, code=6).get("files")
+        files = _listing_envelope(files).get("files")
     require(
         isinstance(files, list) and all(isinstance(entry, dict) for entry in files),
         "Invalid repository listing data",
@@ -2094,6 +2128,27 @@ class Hub:
         self.verify_repo(repo, visibility)
         return created
 
+    @staticmethod
+    def _tracked_upload(uploader, on_dispatch):
+        """Journal only when SDK 0.7.3 can publish the repository path."""
+        client = getattr(uploader, "_client", None)
+        commit = getattr(client, "create_commit", None)
+        require(callable(commit), "Unsupported SDK upload commit hook")
+
+        def dispatch(*args, **kwargs):
+            nonlocal on_dispatch
+            if on_dispatch is not None:
+                on_dispatch()
+                on_dispatch = None  # The SDK may retry this commit.
+            return commit(*args, **kwargs)
+
+        # Hashing, inline reads and LFS staging all precede create_commit.
+        # Scope the hook to this call while sharing sessions and rate limits.
+        manager = copy(uploader)
+        manager._client = copy(client)
+        manager._client.create_commit = dispatch
+        return manager.upload_file
+
     def upload(self, repo, path, source, visibility, *, on_dispatch=None):
         self.verify_repo(repo, visibility)
         uploader = self.api.uploader
@@ -2103,7 +2158,9 @@ class Hub:
         uploader._create_repo_fn = None
         upload = self.api.upload_file
         require(callable(upload), "Unsupported SDK upload method")
-        if on_dispatch is not None:
+        if on_dispatch is not None and self._native_sdk:
+            upload = self._tracked_upload(uploader, on_dispatch)
+        elif on_dispatch is not None:
             on_dispatch()
         upload(
             repo_id=repo,
@@ -2468,7 +2525,7 @@ def _probe_identity(resolved, budget, deadline, local, status):
             _check_probe_deadline(deadline)
             _authenticate_hub(h, probe=True)
             return h.user, h.rtt_s
-        except (Exception, KeyboardInterrupt) as exc:
+        except OPERATION_ERRORS as exc:
             # managed_hub may block in close() until the parent kills us.
             _record_probe_failure(status, exc)
             raise
@@ -2485,7 +2542,7 @@ def _probe_worker(
         try:
             user, rtt = _probe_identity(resolved, budget, deadline, local, status)
             result = 0, user, rtt, ()
-        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - only send classified SDK errors
+        except OPERATION_ERRORS as exc:
             _record_probe_failure(status, exc)
             error = classify_error(exc)
             if is_interrupted(exc) and error.exit_code != ExitCode.INTEGRITY:
@@ -2522,14 +2579,55 @@ def _receive_probe(reader, site):
     raise error
 
 
-def _reap_probe(process):
-    if process.pid is not None:
-        if process.is_alive():
-            with suppress(OSError):
-                process.kill()
-        process.join(5)
-        require(not process.is_alive(), "Cannot stop site probe")
-    process.close()
+def _reap_step(operation, failures, *, timeout=None, fallback=None):
+    """Retry an interrupted step once without extending the join deadline."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    for _ in range(2):
+        try:
+            return operation() if timeout is None else operation(timeout)
+        except OPERATION_ERRORS as exc:
+            failures.append(exc)
+            if not is_interrupted(exc):
+                break
+            if deadline is not None:
+                timeout = max(0, deadline - time.monotonic())
+    return fallback
+
+
+def _stop_probe(process, failures):
+    """Only a never-started or confirmed dead child can release its directory."""
+
+    def kill():
+        try:
+            process.kill()
+        except OSError as exc:
+            # The child can exit between the liveness check and kill().
+            if is_interrupted(exc) or integrity_failure(exc):
+                raise
+
+    if _reap_step(lambda: process.pid is None, failures):
+        return True
+    if _reap_step(process.is_alive, failures, fallback=True):
+        _reap_step(kill, failures)
+    _reap_step(process.join, failures, timeout=5)
+    return not _reap_step(process.is_alive, failures, fallback=True)
+
+
+def _reap_probe(process, scratch=None):
+    failures = []
+    stopped = _stop_probe(process, failures)
+    if stopped:
+        _reap_step(process.close, failures)
+        if scratch is not None:
+            _reap_step(lambda: shutil.rmtree(scratch), failures)
+    for terminal in (integrity_failure, is_interrupted):
+        for failure in failures:
+            if terminal(failure):
+                raise failure
+    if not stopped:
+        raise RelayError(8, "Cannot stop site probe", data={"unreaped": True})
+    if failures:
+        raise failures[0]
 
 
 def _use_local_probe():
@@ -2543,7 +2641,7 @@ def _use_local_probe():
     )
 
 
-def _start_probe(resolved, budget, deadline, waiting, threads, processes):
+def _start_probe(resolved, budget, deadline, waiting, threads):
     _check_probe_deadline(deadline)
     receiver, sender = multiprocessing.Pipe(duplex=False)
     waiting.enter_context(receiver)
@@ -2552,15 +2650,18 @@ def _start_probe(resolved, budget, deadline, waiting, threads, processes):
     if not _use_local_probe():
         # SDK imports, constructors and DNS may all ignore socket timeouts.
         # Spawn passes only this site's profile through a private pipe.
-        with sender:
+        with sender, ExitStack() as setup:
             status = multiprocessing.RawArray("B", 1)
-            scratch = waiting.enter_context(tempfile.TemporaryDirectory())
+            # A TemporaryDirectory finalizer could delete a live child's files.
+            scratch = tempfile.mkdtemp()
+            setup.callback(shutil.rmtree, scratch)
             process = multiprocessing.get_context("spawn").Process(
                 target=_probe_worker,
                 args=args,
                 kwargs={"scratch": scratch, "status": status},
             )
-            processes.callback(_reap_probe, process)
+            waiting.callback(_reap_probe, process, scratch)
+            setup.pop_all()
             _check_probe_deadline(deadline)
             process.start()
     else:
@@ -2577,7 +2678,7 @@ def _start_probe(resolved, budget, deadline, waiting, threads, processes):
         try:
             _check_probe_deadline(deadline)
             worker.start()
-        except (Exception, KeyboardInterrupt):
+        except OPERATION_ERRORS:
             sender.close()
             raise
         threads.append(worker)
@@ -2595,7 +2696,6 @@ def _join_probes(threads):
 def _promote_probe(resolved, local, budget, cleanup):
     if local is None:
         return cleanup.enter_context(managed_hub(_ProbedHub(resolved, budget)))
-    cleanup.enter_context(local.owner.pop_all())
     return local.hub
 
 
@@ -2623,19 +2723,19 @@ def _reconcile_probes(statuses, primary):
         raise KeyboardInterrupt from primary
 
 
-def _collect_probes(config, candidates, budget, waiting, processes):
+def _collect_probes(config, candidates, budget, waiting, cleanup):
     deadline = time.monotonic() + budget
     pending, replies, failures = {}, [], {}
     threads, statuses = [], []
+    # LIFO: cancel clients and reap processes, join threads, then read statuses.
+    waiting.push(lambda _, exc, tb: _reconcile_probes(statuses, exc))
     waiting.callback(_join_probes, threads)
-    # LIFO ensures the last status check follows every kill and join.
-    processes.push(lambda _, exc, tb: _reconcile_probes(statuses, exc))
     for site in candidates:
         try:
             _check_probe_deadline(deadline)
             resolved = config.resolve(site)
             reader, local, status = _start_probe(
-                resolved, budget, deadline, waiting, threads, processes
+                resolved, budget, deadline, waiting, threads
             )
             statuses.append(status)
             pending[reader] = resolved, local
@@ -2651,6 +2751,10 @@ def _collect_probes(config, candidates, budget, waiting, processes):
                 raise
             failures[resolved.site] = exc
             continue
+        if local is not None:
+            # Hold a successful client through cancellation of its peers.
+            # The caller closes it if reconciliation aborts selection.
+            cleanup.enter_context(local.owner.pop_all())
         replies.append((resolved, local, user, rtt))
     for resolved, _ in pending.values():
         failures[resolved.site] = RelayError(6, "Probe timed out")
@@ -2658,19 +2762,20 @@ def _collect_probes(config, candidates, budget, waiting, processes):
 
 
 def _probe_connections(config, candidates, budget, cleanup):
-    """Keep local clients alive until all child processes have been checked."""
+    """Promote clients only after every worker's terminal status is checked."""
     healthy = {}
     with ExitStack() as waiting:
-        with ExitStack() as processes:
-            replies, failures = _collect_probes(
-                config, candidates, budget, waiting, processes
-            )
-        for resolved, local, user, rtt in replies:
-            h = _promote_probe(resolved, local, budget, cleanup)
-            h.user, h.rtt_s = user, rtt
-            healthy[h.site] = h
-        sites = _probe_diagnostics(config, candidates, healthy, failures)
-    return healthy, sites
+        replies, failures = _collect_probes(
+            config, candidates, budget, waiting, cleanup
+        )
+        if not replies:
+            # Preserve the primary diagnostics if closing a cancelled client fails.
+            _probe_diagnostics(config, candidates, healthy, failures)
+    for resolved, local, user, rtt in replies:
+        h = _promote_probe(resolved, local, budget, cleanup)
+        h.user, h.rtt_s = user, rtt
+        healthy[h.site] = h
+    return healthy, _probe_diagnostics(config, candidates, healthy, failures)
 
 
 def _probe_diagnostics(config, candidates, healthy, failures):
@@ -3434,7 +3539,7 @@ def staging_lock(folder, *, operation="push", result=None):
                 yield
             except BaseException as exc:  # noqa: BLE001 - defer until unlock
                 primary = exc
-    except (Exception, KeyboardInterrupt) as failure:
+    except OPERATION_ERRORS as failure:
         if primary is None:
             if not result:
                 raise
@@ -3661,7 +3766,7 @@ def clean(a, h, loc, r=None, expected=None, *, mirror=None, snapshots=None):
     )
     try:
         return _clean(a, h, loc, r, expected, result, mirror, snapshots)
-    except (Exception, KeyboardInterrupt) as exc:
+    except OPERATION_ERRORS as exc:
         error = classify_error(exc)
         count = result["deleted_count"]
         message = str(error)
@@ -3814,10 +3919,18 @@ class _DeletionPlan:
             [self.control] if self.control in self.snapshot else []
         )
 
+    def _verify_inventory(self, tree, message):
+        if self.snapshot == tree_snapshot(tree, self.loc["remote_prefix"]):
+            return
+        # A later listing can contradict an earlier, empty batch confirmation.
+        if self.result.get("deleted_count"):
+            self.result.update(files_deleted=False, partial_deletion=True)
+        raise RelayError(8, message)
+
     def verify(self, tree, names=None):
         """Verify everything initially and the next batch before advancing."""
-        repo, prefix = self.loc["repo_id"], self.loc["remote_prefix"]
-        require(self.snapshot == tree_snapshot(tree, prefix), "Deletion scope changed")
+        repo = self.loc["repo_id"]
+        self._verify_inventory(tree, "Deletion scope changed")
         if names is None:
             names = sorted(self.remaining)
         for name in names:
@@ -3849,9 +3962,8 @@ class _DeletionPlan:
         # A hashless readback can take hours. Recheck all listed identities,
         # including the manifest and the parts waiting for a later batch.
         current = _files(self.hub, repo, self.options.retries)
-        require(
-            self.snapshot == tree_snapshot(current, prefix),
-            "Repository changed during deletion verification",
+        self._verify_inventory(
+            current, "Repository changed during deletion verification"
         )
         self.current = current
 
@@ -3922,7 +4034,7 @@ class _DeletionPlan:
             failure = exc
         try:
             self._confirm_absence()
-        except (Exception, KeyboardInterrupt) as exc:
+        except OPERATION_ERRORS as exc:
             self.result["confirmation_error"] = error_details(classify_error(exc))
             if failure is None or is_interrupted(exc):
                 raise
@@ -3969,7 +4081,7 @@ class _DeletionPlan:
             current = _files(self.hub, repo, self.options.retries)
             deleted = [name for name in batch if name not in current]
             self._check_final_inventory(current, deleted)
-        except (Exception, KeyboardInterrupt) as exc:
+        except OPERATION_ERRORS as exc:
             self.result["confirmation_error"] = error_details(classify_error(exc))
             if failure is None or is_interrupted(exc):
                 raise
@@ -4118,7 +4230,7 @@ def _attempt_folder(parent):
                     "Download directory changed",
                 )
                 shutil.rmtree(folder)
-            except (Exception, KeyboardInterrupt) as failure:  # noqa: BLE001 - preserve primary
+            except OPERATION_ERRORS as failure:
                 cleanup_failure(None if _only_cancelled(primary) else primary, failure)
 
 
@@ -4189,6 +4301,24 @@ def _record_child_failure(status, exc):
     return error.data or {}
 
 
+@contextlib.contextmanager
+def _download_temp_root(folder):
+    """Keep SDK setup inside the parent's attempt even if the child is killed."""
+    saved = {name: os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")}
+    cached = tempfile.tempdir
+    try:
+        tempfile.tempdir = str(folder)
+        os.environ.update(dict.fromkeys(saved, tempfile.tempdir))
+        yield
+    finally:
+        tempfile.tempdir = cached
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def _download_child(settings, repo, name, folder, part, range_workers):
     # Spawn passes settings over a private pipe, never in argv or a temp file.
     # SDK diagnostics must not bypass the parent's redaction or JSON protocol.
@@ -4204,6 +4334,7 @@ def _download_child(settings, repo, name, folder, part, range_workers):
         os.environ["MODELSCOPE_DOWNLOAD_PARALLEL_WORKERS"] = str(range_workers)
         os.environ["MODELSCOPE_DOWNLOAD_PART_SIZE_MB"] = "32"
     with (
+        _download_temp_root(folder),
         open(os.devnull, "w") as sink,
         contextlib.redirect_stdout(sink),
         contextlib.redirect_stderr(sink),
@@ -4221,7 +4352,7 @@ def _download_child(settings, repo, name, folder, part, range_workers):
                     path = _receive_part(hub, repo, name, folder, part, 7)
                     exclusive_publish(path, folder / "verified")
                     _release_download_link(path)
-                except (Exception, KeyboardInterrupt) as exc:
+                except OPERATION_ERRORS as exc:
                     _record_child_failure(status, exc)
                     raise
                 finally:
@@ -4229,7 +4360,7 @@ def _download_child(settings, repo, name, folder, part, range_workers):
                     # ordinary transport stall eligible for mirror failover.
                     status[1] = ExitCode.TRANSIENT
             status[1] = 0
-        except (Exception, KeyboardInterrupt) as exc:
+        except OPERATION_ERRORS as exc:
             data = _record_child_failure(status, exc)
             close = data.get("close_errors")
             status[1] = ExitCode[close[0]["class"]] if close else 0
@@ -4472,7 +4603,7 @@ def _injected_download(
             if monitor(done.wait):
                 return
             watchdog = RelayError(6, message)
-        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - return to caller
+        except OPERATION_ERRORS as exc:
             watchdog = exc
         with _collect_download_error(cleanup):
             cancel()
@@ -4536,7 +4667,7 @@ def clean_after_pull(result, cleanup, *args):
     """Retain the verified restore and its routing details on cleanup failure."""
     try:
         result["clean"] = cleanup(*args)
-    except (Exception, KeyboardInterrupt) as exc:
+    except OPERATION_ERRORS as exc:
         error = classify_error(exc)
         result["clean"] = dict(error.data or {}, error=error_details(error))
         raise RelayError(error.exit_code, str(error), data=result) from exc
@@ -5052,7 +5183,7 @@ def replicate(a, config, redactor, route):
 def _publish_mirror(dest, result, loc):
     try:
         write_json(dest, result, root=dest.parent)
-    except (Exception, KeyboardInterrupt) as exc:
+    except OPERATION_ERRORS as exc:
         # The remote copy is verified. Preserve both it and the recovery receipt.
         error = classify_error(exc)
         raise RelayError(
@@ -5253,7 +5384,7 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
         sha = publish()
         _verify_replica(a, dst, m, inventory, stage, sha, published=True)
         return receipt(m, sha), csha
-    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - re-raise after rollback
+    except OPERATION_ERRORS as exc:
         primary = exc
     # Keep the original failure out of the rollback's own exception chain.
     error = classify_error(primary)
@@ -5262,7 +5393,7 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
     if created or inventory.manifests:
         try:
             _rollback(a, dst, m, stage, inventory, rollback)
-        except (Exception, KeyboardInterrupt) as cleanup:  # noqa: BLE001 - keep the primary error
+        except OPERATION_ERRORS as cleanup:
             rollback_error = classify_error(cleanup)
             rollback.update(
                 error=error_details(rollback_error), unresolved_cleanup=True
@@ -5341,7 +5472,7 @@ def pull_mirror(a, config, redactor, route):
                     result.update(pull(a, h, loc, r, *local, attempt=attempt))
                     result.update(info)
                 break
-            except (Exception, KeyboardInterrupt) as exc:
+            except OPERATION_ERRORS as exc:
                 error = classify_error(exc)
                 details = error_details(error)
                 info["sites"][h.site].update(ok=False, error=details)
@@ -5374,7 +5505,7 @@ def _visit_mirrors(
                 h = connect(config.resolve(site), a.timeout)
                 hubs[site] = stack.enter_context(managed_hub(h, report))
             results[site] = operation(hubs[site], loc, r)
-        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - report each site independently
+        except OPERATION_ERRORS as exc:
             error = classify_error(exc)
             results[site] = dict(
                 error.data or {}, site=site, error=error_details(error)
@@ -6072,7 +6203,7 @@ def list_sites(a, c, sites, redactor):
             result = groups[profile.site] = {}
             with managed_hub(connect(profile, a.timeout), result) as h:
                 result.update(run(a, h, profile, redactor))
-        except (Exception, KeyboardInterrupt) as exc:
+        except OPERATION_ERRORS as exc:
             if not a.all_sites:
                 raise
             error = classify_error(exc)
@@ -6181,7 +6312,7 @@ def main(argv=None, render=None):
         with redirect_stdout(diag), redirect_stderr(diag), redact_logs(redactor):
             data = command.execute(a, c, redactor, route)
         payload = make_success_payload(cmd, data, time.monotonic() - start)
-    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - always emit recovery data
+    except OPERATION_ERRORS as exc:
         error = classify_error(exc)
         if verbose:
             print(

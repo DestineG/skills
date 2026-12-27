@@ -21,6 +21,19 @@ SCRIPT = ROOT / "standalone/ms_relay_standalone.py"
 REPLICATE = ["replicate", "--from-receipt", "locator", "--to", "ai"]
 
 
+def test_cli_normalizes_grouped_interrupt_before_hub_selection(cli, monkeypatch):
+    def stop(*args):
+        raise BaseExceptionGroup("SDK", [KeyboardInterrupt(), TimeoutError()])
+
+    monkeypatch.setattr(standalone_entry, "_select_hub", stop)
+    error = cli("doctor", rc=1)
+    assert error == {
+        "class": "UNKNOWN",
+        "message": "KeyboardInterrupt",
+        "retryable": False,
+    }
+
+
 def test_mirror_docs_match_recovery_protocol():
     skill = (ROOT / "SKILL.md").read_text(encoding="utf8")
     assert len(skill.splitlines()) <= 90

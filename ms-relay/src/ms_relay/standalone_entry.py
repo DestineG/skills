@@ -11,6 +11,7 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 
 from .config import SITES, Config, parse_size, validate_transfer_id
 from .errors import (
+    OPERATION_ERRORS,
     RelayError,
     SecretRedactor,
     classify_error,
@@ -360,7 +361,7 @@ def list_sites(a, c, sites, redactor):
             result = groups[profile.site] = {}
             with managed_hub(connect(profile, a.timeout), result) as h:
                 result.update(run(a, h, profile, redactor))
-        except (Exception, KeyboardInterrupt) as exc:
+        except OPERATION_ERRORS as exc:
             if not a.all_sites:
                 raise
             error = classify_error(exc)
@@ -469,7 +470,7 @@ def main(argv=None, render=None):
         with redirect_stdout(diag), redirect_stderr(diag), redact_logs(redactor):
             data = command.execute(a, c, redactor, route)
         payload = make_success_payload(cmd, data, time.monotonic() - start)
-    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - always emit recovery data
+    except OPERATION_ERRORS as exc:
         error = classify_error(exc)
         if verbose:
             print(

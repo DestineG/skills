@@ -6,6 +6,7 @@ from copy import copy, deepcopy
 
 from .config import MIB, SITES
 from .errors import (
+    OPERATION_ERRORS,
     TEARDOWN_KEYS,
     RelayError,
     classify_error,
@@ -212,7 +213,7 @@ def replicate(a, config, redactor, route):
 def _publish_mirror(dest, result, loc):
     try:
         write_json(dest, result, root=dest.parent)
-    except (Exception, KeyboardInterrupt) as exc:
+    except OPERATION_ERRORS as exc:
         # The remote copy is verified. Preserve both it and the recovery receipt.
         error = classify_error(exc)
         raise RelayError(
@@ -413,7 +414,7 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
         sha = publish()
         _verify_replica(a, dst, m, inventory, stage, sha, published=True)
         return receipt(m, sha), csha
-    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - re-raise after rollback
+    except OPERATION_ERRORS as exc:
         primary = exc
     # Keep the original failure out of the rollback's own exception chain.
     error = classify_error(primary)
@@ -422,7 +423,7 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
     if created or inventory.manifests:
         try:
             _rollback(a, dst, m, stage, inventory, rollback)
-        except (Exception, KeyboardInterrupt) as cleanup:  # noqa: BLE001 - keep the primary error
+        except OPERATION_ERRORS as cleanup:
             rollback_error = classify_error(cleanup)
             rollback.update(
                 error=error_details(rollback_error), unresolved_cleanup=True
@@ -501,7 +502,7 @@ def pull_mirror(a, config, redactor, route):
                     result.update(pull(a, h, loc, r, *local, attempt=attempt))
                     result.update(info)
                 break
-            except (Exception, KeyboardInterrupt) as exc:
+            except OPERATION_ERRORS as exc:
                 error = classify_error(exc)
                 details = error_details(error)
                 info["sites"][h.site].update(ok=False, error=details)
@@ -534,7 +535,7 @@ def _visit_mirrors(
                 h = connect(config.resolve(site), a.timeout)
                 hubs[site] = stack.enter_context(managed_hub(h, report))
             results[site] = operation(hubs[site], loc, r)
-        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - report each site independently
+        except OPERATION_ERRORS as exc:
             error = classify_error(exc)
             results[site] = dict(
                 error.data or {}, site=site, error=error_details(error)

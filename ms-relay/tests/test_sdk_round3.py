@@ -98,6 +98,27 @@ def test_failed_second_page_never_returns_a_partial_listing(sdk, bad):
 
 
 @pytest.mark.parametrize(
+    "failure,rc",
+    [
+        ({"ErrorCode": "OperationNotAllowed"}, 6),
+        ({"error_code": "StorageQuotaExceeded"}, 6),
+        ({"Error": {"Code": "Unavailable"}}, 6),
+        ({"Success": False}, 6),
+        ({"Code": 503}, 6),
+        ({"Code": "403"}, 3),
+    ],
+)
+def test_nested_listing_failure_cannot_prove_absence(sdk, failure, rc):
+    client, send = sdk
+    body = {"Success": True, "Code": 200, "Data": {"Files": [], **failure}}
+    send.side_effect = lambda request, **kwargs: _response(request, body)
+    with pytest.raises(RelayError) as caught:
+        client.files(REPO)
+    assert caught.value.exit_code == rc
+    send.assert_called_once()
+
+
+@pytest.mark.parametrize(
     "status,body,partial",
     [
         (206, {"Data": []}, True),

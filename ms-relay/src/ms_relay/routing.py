@@ -2,6 +2,7 @@
 
 import multiprocessing
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -12,6 +13,7 @@ from multiprocessing.connection import wait as wait_probes
 
 from .config import SITES, new_id
 from .errors import (
+    OPERATION_ERRORS,
     ExitCode,
     RelayError,
     classify_error,
@@ -264,7 +266,7 @@ def _probe_identity(resolved, budget, deadline, local, status):
             _check_probe_deadline(deadline)
             _authenticate_hub(h, probe=True)
             return h.user, h.rtt_s
-        except (Exception, KeyboardInterrupt) as exc:
+        except OPERATION_ERRORS as exc:
             # managed_hub may block in close() until the parent kills us.
             _record_probe_failure(status, exc)
             raise
@@ -281,7 +283,7 @@ def _probe_worker(
         try:
             user, rtt = _probe_identity(resolved, budget, deadline, local, status)
             result = 0, user, rtt, ()
-        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - only send classified SDK errors
+        except OPERATION_ERRORS as exc:
             _record_probe_failure(status, exc)
             error = classify_error(exc)
             if is_interrupted(exc) and error.exit_code != ExitCode.INTEGRITY:
@@ -318,14 +320,55 @@ def _receive_probe(reader, site):
     raise error
 
 
-def _reap_probe(process):
-    if process.pid is not None:
-        if process.is_alive():
-            with suppress(OSError):
-                process.kill()
-        process.join(5)
-        require(not process.is_alive(), "Cannot stop site probe")
-    process.close()
+def _reap_step(operation, failures, *, timeout=None, fallback=None):
+    """Retry an interrupted step once without extending the join deadline."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    for _ in range(2):
+        try:
+            return operation() if timeout is None else operation(timeout)
+        except OPERATION_ERRORS as exc:
+            failures.append(exc)
+            if not is_interrupted(exc):
+                break
+            if deadline is not None:
+                timeout = max(0, deadline - time.monotonic())
+    return fallback
+
+
+def _stop_probe(process, failures):
+    """Only a never-started or confirmed dead child can release its directory."""
+
+    def kill():
+        try:
+            process.kill()
+        except OSError as exc:
+            # The child can exit between the liveness check and kill().
+            if is_interrupted(exc) or integrity_failure(exc):
+                raise
+
+    if _reap_step(lambda: process.pid is None, failures):
+        return True
+    if _reap_step(process.is_alive, failures, fallback=True):
+        _reap_step(kill, failures)
+    _reap_step(process.join, failures, timeout=5)
+    return not _reap_step(process.is_alive, failures, fallback=True)
+
+
+def _reap_probe(process, scratch=None):
+    failures = []
+    stopped = _stop_probe(process, failures)
+    if stopped:
+        _reap_step(process.close, failures)
+        if scratch is not None:
+            _reap_step(lambda: shutil.rmtree(scratch), failures)
+    for terminal in (integrity_failure, is_interrupted):
+        for failure in failures:
+            if terminal(failure):
+                raise failure
+    if not stopped:
+        raise RelayError(8, "Cannot stop site probe", data={"unreaped": True})
+    if failures:
+        raise failures[0]
 
 
 def _use_local_probe():
@@ -339,7 +382,7 @@ def _use_local_probe():
     )
 
 
-def _start_probe(resolved, budget, deadline, waiting, threads, processes):
+def _start_probe(resolved, budget, deadline, waiting, threads):
     _check_probe_deadline(deadline)
     receiver, sender = multiprocessing.Pipe(duplex=False)
     waiting.enter_context(receiver)
@@ -348,15 +391,18 @@ def _start_probe(resolved, budget, deadline, waiting, threads, processes):
     if not _use_local_probe():
         # SDK imports, constructors and DNS may all ignore socket timeouts.
         # Spawn passes only this site's profile through a private pipe.
-        with sender:
+        with sender, ExitStack() as setup:
             status = multiprocessing.RawArray("B", 1)
-            scratch = waiting.enter_context(tempfile.TemporaryDirectory())
+            # A TemporaryDirectory finalizer could delete a live child's files.
+            scratch = tempfile.mkdtemp()
+            setup.callback(shutil.rmtree, scratch)
             process = multiprocessing.get_context("spawn").Process(
                 target=_probe_worker,
                 args=args,
                 kwargs={"scratch": scratch, "status": status},
             )
-            processes.callback(_reap_probe, process)
+            waiting.callback(_reap_probe, process, scratch)
+            setup.pop_all()
             _check_probe_deadline(deadline)
             process.start()
     else:
@@ -373,7 +419,7 @@ def _start_probe(resolved, budget, deadline, waiting, threads, processes):
         try:
             _check_probe_deadline(deadline)
             worker.start()
-        except (Exception, KeyboardInterrupt):
+        except OPERATION_ERRORS:
             sender.close()
             raise
         threads.append(worker)
@@ -391,7 +437,6 @@ def _join_probes(threads):
 def _promote_probe(resolved, local, budget, cleanup):
     if local is None:
         return cleanup.enter_context(managed_hub(_ProbedHub(resolved, budget)))
-    cleanup.enter_context(local.owner.pop_all())
     return local.hub
 
 
@@ -419,19 +464,19 @@ def _reconcile_probes(statuses, primary):
         raise KeyboardInterrupt from primary
 
 
-def _collect_probes(config, candidates, budget, waiting, processes):
+def _collect_probes(config, candidates, budget, waiting, cleanup):
     deadline = time.monotonic() + budget
     pending, replies, failures = {}, [], {}
     threads, statuses = [], []
+    # LIFO: cancel clients and reap processes, join threads, then read statuses.
+    waiting.push(lambda _, exc, tb: _reconcile_probes(statuses, exc))
     waiting.callback(_join_probes, threads)
-    # LIFO ensures the last status check follows every kill and join.
-    processes.push(lambda _, exc, tb: _reconcile_probes(statuses, exc))
     for site in candidates:
         try:
             _check_probe_deadline(deadline)
             resolved = config.resolve(site)
             reader, local, status = _start_probe(
-                resolved, budget, deadline, waiting, threads, processes
+                resolved, budget, deadline, waiting, threads
             )
             statuses.append(status)
             pending[reader] = resolved, local
@@ -447,6 +492,10 @@ def _collect_probes(config, candidates, budget, waiting, processes):
                 raise
             failures[resolved.site] = exc
             continue
+        if local is not None:
+            # Hold a successful client through cancellation of its peers.
+            # The caller closes it if reconciliation aborts selection.
+            cleanup.enter_context(local.owner.pop_all())
         replies.append((resolved, local, user, rtt))
     for resolved, _ in pending.values():
         failures[resolved.site] = RelayError(6, "Probe timed out")
@@ -454,19 +503,20 @@ def _collect_probes(config, candidates, budget, waiting, processes):
 
 
 def _probe_connections(config, candidates, budget, cleanup):
-    """Keep local clients alive until all child processes have been checked."""
+    """Promote clients only after every worker's terminal status is checked."""
     healthy = {}
     with ExitStack() as waiting:
-        with ExitStack() as processes:
-            replies, failures = _collect_probes(
-                config, candidates, budget, waiting, processes
-            )
-        for resolved, local, user, rtt in replies:
-            h = _promote_probe(resolved, local, budget, cleanup)
-            h.user, h.rtt_s = user, rtt
-            healthy[h.site] = h
-        sites = _probe_diagnostics(config, candidates, healthy, failures)
-    return healthy, sites
+        replies, failures = _collect_probes(
+            config, candidates, budget, waiting, cleanup
+        )
+        if not replies:
+            # Preserve the primary diagnostics if closing a cancelled client fails.
+            _probe_diagnostics(config, candidates, healthy, failures)
+    for resolved, local, user, rtt in replies:
+        h = _promote_probe(resolved, local, budget, cleanup)
+        h.user, h.rtt_s = user, rtt
+        healthy[h.site] = h
+    return healthy, _probe_diagnostics(config, candidates, healthy, failures)
 
 
 def _probe_diagnostics(config, candidates, healthy, failures):

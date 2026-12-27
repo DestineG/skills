@@ -4,6 +4,7 @@ import hashlib
 import tempfile
 import time
 from contextlib import ExitStack, contextmanager
+from copy import copy
 from inspect import signature
 from pathlib import Path
 from threading import Lock
@@ -13,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 from .config import SITES, ResolvedSite
 from .errors import (
     AUTH_CODES,
+    OPERATION_ERRORS,
     RelayError,
     auth_rejected,
     check_teardown,
@@ -267,22 +269,30 @@ def _site_api(resolved):
     return api, type(api) is HubApi
 
 
-@contextmanager
-def managed_hub(hub, result=None):
-    """Keep the operation's error or its completed report when closing fails."""
-    try:
-        yield hub
-    except (Exception, KeyboardInterrupt) as primary:
-        _close_hub(hub, primary, result)
-        raise
-    else:
-        _close_hub(hub, None, result)
+class managed_hub:
+    """Close on every scope exit, including grouped interrupts.
+
+    An explicit __exit__ lets ExitStack.pop_all() transfer ownership without
+    a discarded context manager generator closing the live hub on collection.
+    """
+
+    def __init__(self, hub, result=None):
+        self.hub = hub
+        self.result = result
+
+    def __enter__(self):
+        return self.hub
+
+    def __exit__(self, exc_type, primary, traceback):
+        _close_hub(self.hub, primary, self.result)
 
 
 def _close_hub(hub, primary, result):
     try:
         hub.close()
-    except (Exception, KeyboardInterrupt) as secondary:
+    except OPERATION_ERRORS as secondary:
+        if primary is not None and not isinstance(primary, OPERATION_ERRORS):
+            return  # Preserve process exit and generator shutdown.
         if primary is None and result is None and not is_interrupted(secondary):
             raise
         error = classify_error(primary if primary is not None else secondary)
@@ -310,7 +320,7 @@ def _manifest_directory():
             except BaseException as exc:
                 primary = exc
                 raise
-    except (Exception, KeyboardInterrupt) as failure:
+    except OPERATION_ERRORS as failure:
         if failure is primary:
             raise
         cleanup_failure(primary, failure)
@@ -367,14 +377,9 @@ def _listing_fields(raw, *, code=8):
     return fields
 
 
-def _listing_page(response):
-    """A successful HTTP request alone does not establish an empty page."""
-    require(
-        response.status_code == 200 and "Content-Range" not in response.headers,
-        "Incomplete repository listing response",
-        6,
-    )
-    body = _listing_fields(parse_json(response.content, code=6), code=6)
+def _listing_envelope(raw):
+    """Both the response and its Data object can carry business failures."""
+    body = _listing_fields(raw, code=6)
     code = body.get("code", 200)
     if str(code).strip() in AUTH_CODES | {
         "401",
@@ -391,9 +396,19 @@ def _listing_page(response):
         "Repository listing failed",
         6,
     )
-    files = body.get("data")
+    return body
+
+
+def _listing_page(response):
+    """A successful HTTP request alone does not establish an empty page."""
+    require(
+        response.status_code == 200 and "Content-Range" not in response.headers,
+        "Incomplete repository listing response",
+        6,
+    )
+    files = _listing_envelope(parse_json(response.content, code=6)).get("data")
     if isinstance(files, dict):
-        files = _listing_fields(files, code=6).get("files")
+        files = _listing_envelope(files).get("files")
     require(
         isinstance(files, list) and all(isinstance(entry, dict) for entry in files),
         "Invalid repository listing data",
@@ -520,6 +535,27 @@ class Hub:
         self.verify_repo(repo, visibility)
         return created
 
+    @staticmethod
+    def _tracked_upload(uploader, on_dispatch):
+        """Journal only when SDK 0.7.3 can publish the repository path."""
+        client = getattr(uploader, "_client", None)
+        commit = getattr(client, "create_commit", None)
+        require(callable(commit), "Unsupported SDK upload commit hook")
+
+        def dispatch(*args, **kwargs):
+            nonlocal on_dispatch
+            if on_dispatch is not None:
+                on_dispatch()
+                on_dispatch = None  # The SDK may retry this commit.
+            return commit(*args, **kwargs)
+
+        # Hashing, inline reads and LFS staging all precede create_commit.
+        # Scope the hook to this call while sharing sessions and rate limits.
+        manager = copy(uploader)
+        manager._client = copy(client)
+        manager._client.create_commit = dispatch
+        return manager.upload_file
+
     def upload(self, repo, path, source, visibility, *, on_dispatch=None):
         self.verify_repo(repo, visibility)
         uploader = self.api.uploader
@@ -529,7 +565,9 @@ class Hub:
         uploader._create_repo_fn = None
         upload = self.api.upload_file
         require(callable(upload), "Unsupported SDK upload method")
-        if on_dispatch is not None:
+        if on_dispatch is not None and self._native_sdk:
+            upload = self._tracked_upload(uploader, on_dispatch)
+        elif on_dispatch is not None:
             on_dispatch()
         upload(
             repo_id=repo,

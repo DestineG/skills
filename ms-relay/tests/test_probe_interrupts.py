@@ -1,7 +1,9 @@
 """Interrupt propagation across probe pipes and multi-site listings."""
 
 import multiprocessing
+import threading
 import time
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
@@ -26,8 +28,119 @@ def _wrapped_interrupt():
     return error
 
 
+def _grouped_interrupt():
+    return BaseExceptionGroup("SDK errors", [TimeoutError(), KeyboardInterrupt()])
+
+
+@pytest.mark.parametrize("step", ["kill", "join", "is_alive", "close"])
+def test_probe_reaper_defers_interrupt_until_closed(monkeypatch, step):
+    process = Mock(pid=42)
+    interrupt = KeyboardInterrupt()
+    clock = Mock()
+    clock.monotonic.side_effect = [10, 13]
+    monkeypatch.setattr(routing, "time", clock)
+    process.is_alive.side_effect = [True, False]
+    if step == "is_alive":
+        process.is_alive.side_effect = [True, interrupt, False]
+    else:
+        getattr(process, step).side_effect = [interrupt, None]
+    with pytest.raises(KeyboardInterrupt) as caught:
+        routing._reap_probe(process)
+    assert caught.value is interrupt
+    assert getattr(process, step).call_count == (3 if step == "is_alive" else 2)
+    assert process.kill.called and process.close.called
+    assert process.is_alive.call_count >= 2
+    waits = [call.args[0] for call in process.join.call_args_list]
+    assert waits == ([5, 2] if step == "join" else [5])
+
+
+@pytest.mark.parametrize(
+    "failure,expected", [(OSError, KeyboardInterrupt), (EOFError, EOFError)]
+)
+def test_kill_interrupt_and_secondary_shutdown_errors(tmp_path, failure, expected):
+    scratch = tmp_path / "probe"
+    scratch.mkdir()
+    process = Mock(pid=42)
+    process.is_alive.side_effect = [True, False]
+    process.kill.side_effect = [KeyboardInterrupt(), OSError()]
+    process.join.side_effect = OSError()
+    process.close.side_effect = failure()
+    with pytest.raises(expected):
+        routing._reap_probe(process, scratch)
+    process.join.assert_called_once_with(5)
+    process.close.assert_called_once()
+    assert not scratch.exists()
+
+
+@pytest.mark.parametrize("alive", [True, False])
+def test_interrupted_kill_keeps_scratch_until_reaped(
+    automatic_config, monkeypatch, alive
+):
+    context = Mock()
+    process = context.Process.return_value
+    process.pid = 42
+    process.is_alive.side_effect = [True, alive]
+    process.kill.side_effect = (
+        KeyboardInterrupt() if alive else [KeyboardInterrupt(), None]
+    )
+    monkeypatch.setattr(routing, "_use_local_probe", lambda: False)
+    monkeypatch.setattr(routing.multiprocessing, "get_context", lambda _: context)
+    monkeypatch.setattr(routing, "_ready_probes", lambda *_: ())
+    with pytest.raises(KeyboardInterrupt):
+        routing.probe_ranked(automatic_config, ["cn"], 2)
+    scratch = Path(context.Process.call_args.kwargs["kwargs"]["scratch"])
+    assert scratch.exists() is alive
+    process.join.assert_called_once_with(5)
+    assert process.close.call_count == (0 if alive else 1)
+
+
+@pytest.mark.parametrize(
+    "failure,expected",
+    [
+        (KeyboardInterrupt, KeyboardInterrupt),
+        (_wrapped_interrupt, KeyboardInterrupt),
+        (_grouped_interrupt, KeyboardInterrupt),
+        (EOFError, RelayError),
+    ],
+)
+def test_cancelled_probe_terminal_error_prevents_promotion(
+    automatic_config, dual_store, monkeypatch, failure, expected
+):
+    started = threading.Event()
+    closed = threading.Event()
+    workers = []
+    ready = routing._ready_probes
+
+    def blocked():
+        workers.append(threading.current_thread())
+        started.set()
+        assert closed.wait(4)
+        raise failure()
+
+    def expire_after_ai(pending, deadline):
+        assert started.wait(2)
+        yield next(ready(pending, deadline))
+
+    dual_store.api.whoami.side_effect = blocked
+    dual_store.api.openapi._session.close.side_effect = closed.set
+    promote = Mock(wraps=routing._promote_probe)
+    monkeypatch.setattr(routing, "_ready_probes", expire_after_ai)
+    monkeypatch.setattr(routing, "_promote_probe", promote)
+    with pytest.raises(expected) as caught:
+        routing.probe_ranked(automatic_config, SITES, 2)
+    if expected is RelayError:
+        assert caught.value.exit_code == 7
+    promote.assert_not_called()
+    assert len(workers) == 1 and not workers[0].is_alive()
+    for api in dual_store.apis.values():
+        api.whoami.assert_called_once()
+        assert_sessions_closed(api)
+
+
 @pytest.mark.parametrize("stage", ["whoami", "close", "close_after_failure"])
-@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, _wrapped_interrupt])
+@pytest.mark.parametrize(
+    "interrupt", [KeyboardInterrupt, _wrapped_interrupt, _grouped_interrupt]
+)
 def test_child_interrupt_crosses_probe_pipe(automatic_config, store, stage, interrupt):
     if stage == "whoami":
         store.api.whoami.side_effect = interrupt()
