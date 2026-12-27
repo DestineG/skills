@@ -11,7 +11,14 @@ from dataclasses import dataclass, replace
 from multiprocessing.connection import wait as wait_probes
 
 from .config import SITES, new_id
-from .errors import ExitCode, RelayError, classify_error, error_details, require
+from .errors import (
+    ExitCode,
+    RelayError,
+    classify_error,
+    error_details,
+    is_interrupted,
+    require,
+)
 from .hub import Hub, _authenticate_hub, managed_hub
 from .manifest import MirrorReceipt, Receipt, read_receipt_entries
 from .network import network_isolation
@@ -254,14 +261,16 @@ def _probe_worker(sender, resolved, budget, deadline, local=None, *, scratch=Non
         try:
             user, rtt = _probe_identity(resolved, budget, deadline, local)
             result = 0, user, rtt, ()
-        except KeyboardInterrupt:
-            result = None, None, None, ()
-        except Exception as exc:  # noqa: BLE001 - only send classified SDK errors
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - only send classified SDK errors
             error = classify_error(exc)
-            # No SDK exceptions or close messages should cross the pipe.
-            close = (error.data or {}).get("close_errors", ())
-            codes = tuple(int(ExitCode[item["class"]]) for item in close)
-            result = int(error.exit_code), str(error), None, codes
+            if is_interrupted(exc) and error.exit_code != ExitCode.INTEGRITY:
+                # A wrapped interrupt must stop selection even with a healthy peer.
+                result = None, None, None, ()
+            else:
+                # No SDK exceptions or close messages should cross the pipe.
+                close = (error.data or {}).get("close_errors", ())
+                codes = tuple(int(ExitCode[item["class"]]) for item in close)
+                result = int(error.exit_code), str(error), None, codes
         with suppress(OSError):  # The deadline may already have closed the receiver.
             sender.send(result)
 
@@ -269,8 +278,11 @@ def _probe_worker(sender, resolved, budget, deadline, local=None, *, scratch=Non
 def _receive_probe(reader, site):
     try:
         code, value, rtt, close_codes = reader.recv()
-    except (OSError, EOFError):
-        raise RelayError(6, "Probe connection lost") from None
+    except (OSError, EOFError) as exc:
+        if is_interrupted(exc):
+            raise
+        # Keep a control pipe EOF local to the probe transport.
+        code, value, rtt, close_codes = 6, "Probe connection lost", None, ()
     if code is None:
         raise KeyboardInterrupt
     if not code:
@@ -357,6 +369,19 @@ def _promote_probe(resolved, local, budget, cleanup):
     return local.hub
 
 
+def _ready_probes(pending, deadline):
+    while pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        # Short waits let Windows deliver KeyboardInterrupt promptly.
+        for reader in wait_probes(pending, min(0.1, remaining)):
+            if time.monotonic() >= deadline:
+                return
+            resolved, local = pending.pop(reader)
+            yield reader, resolved, local
+
+
 def _probe_connections(config, candidates, budget, cleanup):
     """Use one deadline. Promote ownership only for successful probes."""
     deadline = time.monotonic() + budget
@@ -372,25 +397,21 @@ def _probe_connections(config, candidates, budget, cleanup):
                     resolved, budget, deadline, waiting, threads
                 )
                 pending[reader] = resolved, local
-            except Exception as exc:  # noqa: BLE001 - a peer may still be usable
+            except Exception as exc:
+                if is_interrupted(exc):
+                    raise
                 failures[site] = classify_error(exc)
-        while pending:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            # Short waits let Windows deliver KeyboardInterrupt promptly.
-            for reader in wait_probes(pending, min(0.1, remaining)):
-                if time.monotonic() >= deadline:
-                    break
-                resolved, local = pending.pop(reader)
-                try:
-                    user, rtt = _receive_probe(reader, resolved.site)
-                except RelayError as exc:
-                    failures[resolved.site] = exc
-                    continue
-                h = _promote_probe(resolved, local, budget, cleanup)
-                h.user, h.rtt_s = user, rtt
-                healthy[h.site] = h
+        for reader, resolved, local in _ready_probes(pending, deadline):
+            try:
+                user, rtt = _receive_probe(reader, resolved.site)
+            except RelayError as exc:
+                if is_interrupted(exc) or exc.exit_code == ExitCode.INTEGRITY:
+                    raise
+                failures[resolved.site] = exc
+                continue
+            h = _promote_probe(resolved, local, budget, cleanup)
+            h.user, h.rtt_s = user, rtt
+            healthy[h.site] = h
         for resolved, _ in pending.values():
             failures[resolved.site] = RelayError(6, "Probe timed out")
         sites = _probe_diagnostics(config, candidates, healthy, failures)

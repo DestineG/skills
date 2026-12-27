@@ -352,6 +352,28 @@ def test_invalid_replica_stage_rejected_before_clients(
     assert not dual_store.calls
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("relative", ["out.json", "missing/out.json"])
+def test_receipt_file_ancestor_rejected_before_connections(
+    cli, dual_store, original, tmp_path, dry_run, relative
+):
+    ancestor = tmp_path / "README.md"
+    ancestor.write_bytes(b"keep")
+    opts = ["--dry-run"] if dry_run else []
+    cli(
+        "replicate",
+        "--from-receipt",
+        original,
+        "--to",
+        "ai",
+        "--receipt-out",
+        ancestor / relative,
+        *opts,
+        rc=8,
+    )
+    assert not dual_store.calls and ancestor.read_bytes() == b"keep"
+
+
 def test_dry_run_checks_stage_derived_from_authenticated_user(
     cli, dual_store, original, tmp_path
 ):

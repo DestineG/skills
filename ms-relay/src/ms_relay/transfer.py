@@ -19,10 +19,12 @@ from .config import SITES, ResolvedSite
 from .errors import (
     ExitCode,
     RelayError,
+    check_teardown,
     classify_error,
     cleanup_failure,
     error_details,
     forbidden,
+    integrity_failure,
     is_interrupted,
     record_cleanup,
     repo_missing,
@@ -83,8 +85,8 @@ def target(a, h, c):
     return location(h.site, repo, tid, shared, legacy=a.cmd == "pull"), None
 
 
-def _read(h, repo, path, retries):
-    return retry(lambda: h.read(repo, path), retries)
+def _read(h, repo, path, retries, expected_sha256=None):
+    return retry(lambda: h.read(repo, path, expected_sha256), retries)
 
 
 def _files(h, repo, retries, *, uploaded=None):
@@ -99,7 +101,8 @@ def _files(h, repo, retries, *, uploaded=None):
 
 def fetch(h, loc, r=None, *, retries=3, mirror=None, complete=False, tree=None, code=7):
     control = loc["remote_prefix"] + "manifest.json"
-    raw = _read(h, loc["repo_id"], control, retries)
+    expected = r["manifest_sha256"] if r is not None else None
+    raw = _read(h, loc["repo_id"], control, retries, expected)
     sha = digest(raw)
     if r is not None:
         require(sha == r["manifest_sha256"], "Receipt hash mismatch")
@@ -214,9 +217,22 @@ def write_json(path, data, *, root=None):
         os.fsync(stream.fileno())
 
 
+def _checked_destination(path, message, *, directory=False):
+    # On Windows an intermediate file can make the full path look absent.
+    try:
+        dest = checked(path)
+        parent = dest if directory else dest.parent
+        while not parent.exists() and parent != parent.parent:
+            parent = parent.parent
+        require(parent.is_dir(), message)
+        return dest
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise RelayError(8, message) from exc
+
+
 def receipt_destination(path, config):
     if path:
-        dest = checked(path)
+        dest = _checked_destination(path, "Unsafe receipt destination")
         require(
             dest not in {p.resolve() for p in config.credential_paths}
             and (not dest.exists() or dest.is_file() and dest.stat().st_nlink == 1),
@@ -324,15 +340,9 @@ def push_location(a, site, default_repo, username):
 
 
 def staging_base(a):
-    try:
-        base = checked(a.tmp_dir or tempfile.gettempdir())
-        parent = base
-        while not parent.exists() and parent != parent.parent:
-            parent = parent.parent
-        require(parent.is_dir(), "Invalid staging directory")
-        return base
-    except (ValueError, OSError, RuntimeError) as exc:
-        raise RelayError(8, "Invalid staging directory") from exc
+    return _checked_destination(
+        a.tmp_dir or tempfile.gettempdir(), "Invalid staging directory", directory=True
+    )
 
 
 def upload_stage(a, loc):
@@ -369,7 +379,9 @@ def checkpoint(a, h, redactor, loc, m, *, inventory=None):
     with confirmation as tree:
         _check_manifest_listing(control, raw, sha, tree, 7)
         require(
-            _read(h, repo, control, a.retries) == raw, "Checkpoint not confirmed", 7
+            _read(h, repo, control, a.retries, sha) == raw,
+            "Checkpoint not confirmed",
+            7,
         )
     if inventory is not None:
         inventory.manifests = {sha}
@@ -377,7 +389,7 @@ def checkpoint(a, h, redactor, loc, m, *, inventory=None):
 
 
 @contextlib.contextmanager
-def staging_lock(folder, *, operation="push"):
+def staging_lock(folder, *, operation="push", result=None):
     """Release the lock before propagating a failure from the locked operation."""
     primary = None
     try:
@@ -388,7 +400,10 @@ def staging_lock(folder, *, operation="push"):
                 primary = exc
     except (Exception, KeyboardInterrupt) as failure:
         if primary is None:
-            raise
+            if not result:
+                raise
+            primary = classify_error(failure)
+            primary.data = dict(primary.data or {}, **result)
         cleanup_failure(primary, failure)
     if primary is not None:
         raise primary
@@ -499,7 +514,7 @@ def _upload_volumes(a, h, redactor, loc, m, sha, folder, sources):
                 _verify_remote_part(
                     a, h, repo, m["parts"][i], live, code=7, folder=folder
                 )
-            raw = _read(h, repo, control, a.retries)
+            raw = _read(h, repo, control, a.retries, sha)
             require(digest(raw) == sha, "Checkpoint changed", 7)
             _check_manifest_listing(control, raw, sha, live, 7)
             for f in group:
@@ -765,7 +780,12 @@ class _DeletionPlan:
                 folder=self.folder,
             )
         if self.control in self.snapshot:
-            raw = _read(self.hub, repo, self.control, self.options.retries)
+            expected = (
+                next(iter(self.manifests))
+                if self.manifests and len(self.manifests) == 1
+                else None
+            )
+            raw = _read(self.hub, repo, self.control, self.options.retries, expected)
             sha = digest(raw)
             _check_manifest_listing(self.control, raw, sha, tree, 8)
             require(
@@ -1002,6 +1022,14 @@ def _unreaped(error):
     )
 
 
+def _only_cancelled(exc):
+    return (
+        isinstance(exc, CancelledError)
+        and not is_interrupted(exc)
+        and not integrity_failure(exc)
+    )
+
+
 @contextlib.contextmanager
 def _collect_download_error(failures):
     """Defer propagation until all workers and resources have been accounted for."""
@@ -1092,11 +1120,25 @@ def _release_download_link(path):
         cleanup_failure(None, exc)
 
 
+def _record_child_failure(status, exc):
+    error = classify_error(exc)
+    if is_interrupted(exc):
+        status[3] = 1
+    # A blocked close can leave the parent with only the first observation.
+    if status[0] != ExitCode.INTEGRITY:
+        status[0] = error.exit_code
+    return error.data or {}
+
+
 def _download_child(settings, repo, name, folder, part, range_workers):
     # Spawn passes settings over a private pipe, never in argv or a temp file.
     # SDK diagnostics must not bypass the parent's redaction or JSON protocol.
     network, site, token, timeout = settings
-    status = part.get("_status", bytearray(3))
+    status = part.get("_status", bytearray(4))
+
+    def mark_integrity():
+        status[0] = ExitCode.INTEGRITY
+
     # Limit range workers for injected clients in this private process.
     # Strict native SDK downloads disable parallel ranges at the manager.
     if range_workers:
@@ -1111,7 +1153,9 @@ def _download_child(settings, repo, name, folder, part, range_workers):
             resolved = ResolvedSite(site=site, token=token, network=network)
             with (
                 network_isolation(network),
-                managed_hub(Hub(resolved, timeout), {}) as hub,
+                managed_hub(
+                    Hub(resolved, timeout, on_integrity=mark_integrity), {}
+                ) as hub,
             ):
                 # Include our own hash pass in the bounded verification window.
                 try:
@@ -1119,8 +1163,7 @@ def _download_child(settings, repo, name, folder, part, range_workers):
                     exclusive_publish(path, folder / "verified")
                     _release_download_link(path)
                 except (Exception, KeyboardInterrupt) as exc:
-                    # Record integrity before close, which may itself hang.
-                    status[0] = classify_error(exc).exit_code
+                    _record_child_failure(status, exc)
                     raise
                 finally:
                     # A watchdog kill during close must not look like an
@@ -1128,12 +1171,7 @@ def _download_child(settings, repo, name, folder, part, range_workers):
                     status[1] = ExitCode.TRANSIENT
             status[1] = 0
         except (Exception, KeyboardInterrupt) as exc:
-            error = classify_error(exc)
-            # Teardown can expose a chained integrity failure after the initial
-            # classification. Keep it across the numeric process boundary.
-            if not status[0] or error.exit_code == ExitCode.INTEGRITY:
-                status[0] = error.exit_code
-            data = error.data or {}
+            data = _record_child_failure(status, exc)
             close = data.get("close_errors")
             status[1] = ExitCode[close[0]["class"]] if close else 0
             if data.get("cleanup_error"):
@@ -1160,7 +1198,10 @@ def _reap_download(process):
             process.close()
     if alive:
         failures.insert(
-            0, _UnreapedDownload(8, "Cannot reap download. Keeping staging.")
+            0,
+            _UnreapedDownload(
+                8, "Cannot reap download. Keeping staging.", data={"unreaped": True}
+            ),
         )
     if failures:
         cleanup_failure(None, *failures, *stop_errors)
@@ -1173,6 +1214,10 @@ def _child_error(status, exitcode, site, integrity_code):
     code = status[0] or exitcode
     code = code if code in range(1, 11) else 6
     error = RelayError(integrity_code if code == 7 else code, "Hub download failed")
+    if len(status) > 3 and status[3]:
+        if code != ExitCode.INTEGRITY:
+            error = RelayError(1, "KeyboardInterrupt")
+        error.__cause__ = KeyboardInterrupt()
     if status[1]:
         close = RelayError(status[1], "Download session close failed")
         error.data = {"close_errors": [dict(error_details(close), site=site)]}
@@ -1223,18 +1268,19 @@ def _monitor_process(process, monitor, message, status, site, folder, integrity_
     # integrity check or interrupt its session teardown.
     if any(status) or exitcode:
         child = _child_error(status, exitcode, site, integrity_code)
-        if isinstance(primary, KeyboardInterrupt) and not status[0]:
-            # A close or cleanup marker alone cannot supersede Ctrl-C.
+        if integrity_failure(primary) or (
+            is_interrupted(primary) and not integrity_failure(child)
+        ):
             error = classify_error(primary)
             _merge_download_diagnostics(error, child)
         else:
             error = child
-            if primary is not None:
+            if primary is not None and not _only_cancelled(primary):
                 error.data = dict(
                     error.data or {},
                     watchdog_error=error_details(classify_error(primary)),
                 )
-        if primary is not None and error is not primary:
+        if primary is not None and error is not primary and not is_interrupted(error):
             error.__cause__ = primary
         primary = error
     if failures:
@@ -1243,12 +1289,12 @@ def _monitor_process(process, monitor, message, status, site, folder, integrity_
             record_cleanup(cleanup, error_details(cleanup))
         for secondary in failures[1:]:
             record_cleanup(cleanup, error_details(classify_error(secondary)))
-        if primary is None:
-            if cleanup is not failures[0]:
-                raise cleanup from failures[0]
-            raise cleanup
-        error = classify_error(primary)
-        _merge_download_diagnostics(error, cleanup)
+        if primary is None or _only_cancelled(primary):
+            primary, error = failures[0], cleanup
+        else:
+            error = classify_error(primary)
+            _merge_download_diagnostics(error, cleanup)
+        check_teardown(error, failures)
         if _unreaped(cleanup) and error.exit_code in (4, 5, 6, 10):
             # The worker may still be writing. Keep staging and block retries.
             raise RelayError(8, str(cleanup), data=error.data) from primary
@@ -1299,8 +1345,8 @@ def _download_with_stall_watchdog(
     if isinstance(h, Hub) and h.worker is not None:
         # Never fork an SDK client or live locks from the pull thread pool.
         details = {key: part[key] for key in ("size_bytes", "sha256")}
-        # One writer, three bytes: primary, close, staging cleanup.
-        status = details["_status"] = multiprocessing.RawArray("B", 3)
+        # One writer: primary, close, staging cleanup, explicit interruption.
+        status = details["_status"] = multiprocessing.RawArray("B", 4)
         process = multiprocessing.get_context("spawn").Process(
             target=_download_child,
             args=(h.worker, repo_id, remote_path, folder, details, range_workers),
@@ -1313,6 +1359,34 @@ def _download_with_stall_watchdog(
     return _injected_download(
         h, repo_id, remote_path, folder, part, integrity_code, monitor, message
     )
+
+
+def _injected_failure(primary, watchdog):
+    # A cancelled socket may surface as a generic OSError. Do not let a
+    # watchdog timeout replace an independent verification failure.
+    if primary is None or (
+        isinstance(primary, OSError)
+        and not is_interrupted(primary)
+        and classify_error(primary).exit_code == 1
+    ):
+        if not is_interrupted(watchdog):
+            return watchdog
+        primary = watchdog
+    if _only_cancelled(watchdog):
+        return primary
+    error = classify_error(primary)
+    error.data = dict(
+        error.data or {}, watchdog_error=error_details(classify_error(watchdog))
+    )
+    if is_interrupted(watchdog):
+        if error.exit_code == ExitCode.INTEGRITY:
+            error = RelayError(7, str(error), data=error.data)
+        else:
+            error = RelayError(1, "KeyboardInterrupt", data=error.data)
+        error.__cause__ = watchdog
+    elif error is not primary:
+        error.__cause__ = primary
+    return error
 
 
 def _injected_download(
@@ -1356,24 +1430,9 @@ def _injected_download(
         with _collect_download_error(cleanup):
             watcher.join()
     if watchdog is not None:
-        # A cancelled socket may surface as a generic OSError. Do not let a
-        # watchdog timeout replace an independent verification failure.
-        if primary is None or (
-            isinstance(primary, OSError)
-            and not is_interrupted(primary)
-            and classify_error(primary).exit_code == 1
-        ):
-            primary = watchdog
-        elif not isinstance(watchdog, CancelledError):
-            error = classify_error(primary)
-            error.data = dict(
-                error.data or {}, watchdog_error=error_details(classify_error(watchdog))
-            )
-            if error is not primary:
-                error.__cause__ = primary
-            primary = error
+        primary = _injected_failure(primary, watchdog)
     if cleanup:
-        cleanup_failure(primary, *cleanup)
+        cleanup_failure(None if _only_cancelled(primary) else primary, *cleanup)
     if primary is not None:
         raise primary
     return path
@@ -1574,7 +1633,7 @@ def _raise_part_failures(failures):
     # failure, and a peer-eligible error never masks a local failure.
     def priority(item):
         code = item[2].exit_code
-        return 0 if code == 7 else 2 if code in (4, 5, 6) else 1
+        return (code != 7, not is_interrupted(item[1]), code in (4, 5, 6))
 
     classified = [(i, exc, classify_error(exc)) for i, exc in failures]
     unreaped = [i for i, exc in failures if _unreaped(exc)]
@@ -1615,7 +1674,7 @@ def _run_part_workers(workers, paths, get, cancelled):
     for index, job in jobs.items():
         if not job.cancelled():
             failure = job.exception()
-            if failure is not None and not isinstance(failure, CancelledError):
+            if failure is not None and not _only_cancelled(failure):
                 failures.append((index, failure))
     if failures:
         _raise_part_failures(failures)
@@ -1660,7 +1719,7 @@ def _pull_parts(a, h, m, stage, paths, attempt):
         # Preserve v1's resumable cache on ordinary download failures.
         cleanup = isinstance(exc, RelayError) and exc.unresolved_cleanup
         if not a.keep_staging and (
-            attempt or cleanup or not isinstance(exc, Exception)
+            attempt or cleanup or is_interrupted(exc) or not isinstance(exc, Exception)
         ):
             _clear_owned(stage, owned, exc, temporary)
         raise
@@ -1717,7 +1776,7 @@ def _list_transfers(a, h, c, redactor):
                 m, _ = fetch(h, shared_loc, retries=a.retries, tree=tree)
                 items.append(summary(m, tree))
             except RelayError as exc:
-                if exc.exit_code not in (7, 8):
+                if is_interrupted(exc) or exc.exit_code not in (7, 8):
                     raise
                 items.append(
                     {

@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -194,8 +195,9 @@ def test_real_pagination(monkeypatch):
         files = [
             {"Path": str(i), "Size": 1} for i in range((n - 1) * 200, min(n * 200, 201))
         ]
+        body = {"Success": True, "Code": 200, "Data": {"Files": files}}
         return SimpleNamespace(
-            json=lambda: {"Success": True, "Code": 200, "Data": {"Files": files}}
+            status_code=200, headers={}, content=json.dumps(body).encode()
         )
 
     monkeypatch.setattr(api.legacy, "_request_repo_tree", page)

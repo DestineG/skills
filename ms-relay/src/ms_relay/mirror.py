@@ -8,6 +8,7 @@ from .config import MIB, SITES
 from .errors import (
     RelayError,
     classify_error,
+    cleanup_failure,
     error_details,
     is_interrupted,
     repo_missing,
@@ -26,7 +27,7 @@ from .manifest import (
     validate,
     validate_mirror,
 )
-from .packer import codec, tar_pass
+from .packer import codec, tar_pass, zstd_backend
 from .routing import _probe_diagnostics, probe_ranked
 from .transfer import (
     PullAttempt,
@@ -119,6 +120,23 @@ def _replica_stage(options, target, dest, username=None):
     return loc, stage
 
 
+def _check_replica_decoder(m):
+    # Even in pack mode, oversized files comprise only uncompressed raw slices.
+    if m["compress"] != "zstd" or not any(p["members"] for p in m["parts"]):
+        return
+    backend = zstd_backend()
+    if isinstance(backend, str):
+        available = bool(backend)
+    elif hasattr(backend, "ZstdFile"):
+        available = callable(backend.ZstdFile)
+    else:
+        decoder = getattr(backend, "ZstdDecompressor", None)
+        available = callable(decoder) and callable(
+            getattr(decoder, "stream_reader", None)
+        )
+    require(available, "Install a zstd backend with decoding support", 2)
+
+
 def replicate(a, config, redactor, route):
     dest = receipt_destination(a.receipt_out, config)
     loc, r = route.source
@@ -149,6 +167,7 @@ def replicate(a, config, redactor, route):
             tree=tree,
         )
         redactor.check(m)
+        _check_replica_decoder(m)
         require(
             config.token_hashes.isdisjoint(f["sha256"] for f in m["files"]),
             "Credential copy in source",
@@ -166,7 +185,7 @@ def replicate(a, config, redactor, route):
                 visibility=replica["visibility"],
             )
             return recovery
-        with staging_lock(stage, operation="replicate"):
+        with staging_lock(stage, operation="replicate", result=recovery):
             disk_check(stage, max(p["size_bytes"] for p in m["parts"]))
             secrets = {value.encode().lower() for value in redactor.secrets}
             secrets.update(data.lower() for data in config.credential_bytes)
@@ -330,7 +349,7 @@ def _verify_replica(a, dst, m, inventory, stage, checkpoint_sha, *, published=Fa
     control = prefix + "manifest.json"
 
     def verify_control():
-        raw = _read(dst, repo, control, a.retries)
+        raw = _read(dst, repo, control, a.retries, checkpoint_sha)
         require(digest(raw) == checkpoint_sha, "Target manifest changed", 7)
         _check_manifest_listing(control, raw, checkpoint_sha, tree, 7)
 
@@ -389,12 +408,16 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
     # Keep the original failure out of the rollback's own exception chain.
     error = classify_error(primary)
     rollback = {"repo_deleted": False, "files_deleted": False}
+    error.data = dict(error.data or {}, target=loc, rollback=rollback)
     if created or inventory.manifests:
         try:
             _rollback(a, dst, m, stage, inventory, rollback)
         except (Exception, KeyboardInterrupt) as cleanup:  # noqa: BLE001 - keep the primary error
             rollback["error"] = error_details(classify_error(cleanup))
-    error.data = dict(error.data or {}, target=loc, rollback=rollback)
+            # Keep a definitive upload rejection. A cancelled rollback must
+            # never leave the operation eligible for automatic retry.
+            if error.retryable and is_interrupted(cleanup):
+                cleanup_failure(error, cleanup)
     if error is primary:
         raise primary
     raise error from primary
@@ -500,8 +523,7 @@ def _visit_mirrors(
                 error.data or {}, site=site, error=error_details(error)
             )
             if is_interrupted(exc):
-                code = 1
-                break
+                return results, error.exit_code
             code = max(code, error.exit_code)
             if stop_on_error:
                 break
@@ -564,7 +586,13 @@ def clean_mirror(a, config, redactor, route):
         mutated = (
             count or uncertain or any(s.get("repo_deleted") for s in sites.values())
         )
-        partial = bool(code and not options.dry_run and mutated)
+        # A lost final acknowledgement can coexist with confirmed deletion.
+        complete = not uncertain and all(
+            (s.get("files_deleted") or s.get("repo_deleted"))
+            and not s.get("partial_deletion")
+            for s in sites.values()
+        )
+        partial = bool(code and not options.dry_run and mutated and not complete)
         result.update(
             {
                 "schema_version": 2,

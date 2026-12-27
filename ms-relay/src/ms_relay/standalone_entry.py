@@ -15,6 +15,7 @@ from .errors import (
     SecretRedactor,
     classify_error,
     error_details,
+    is_interrupted,
     make_error_payload,
     make_success_payload,
     require,
@@ -359,14 +360,17 @@ def list_sites(a, c, sites, redactor):
             result = groups[profile.site] = {}
             with managed_hub(connect(profile, a.timeout), result) as h:
                 result.update(run(a, h, profile, redactor))
-        except Exception as exc:
+        except (Exception, KeyboardInterrupt) as exc:
             if not a.all_sites:
                 raise
             error = classify_error(exc)
-            failure = failure or error
             groups[profile.site] = dict(
                 error.data or {}, site=profile.site, error=error_details(error)
             )
+            if is_interrupted(exc):
+                failure = error
+                break
+            failure = failure or error
     if failure:
         raise RelayError(
             failure.exit_code, "Some sites could not be listed", data={"sites": groups}

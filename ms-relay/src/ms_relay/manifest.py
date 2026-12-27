@@ -384,17 +384,18 @@ def plan(loc, root, sources, a):
     )
 
 
-def parse_json(raw):
+def parse_json(raw, *, code=7):
     def unique(items):
-        require(len(dict(items)) == len(items), "Duplicate JSON key", 7)
-        return dict(items)
+        obj = dict(items)
+        require(len(obj) == len(items), "Duplicate JSON key", code)
+        return obj
 
     try:
         obj = json.loads(raw, object_pairs_hook=unique)
-        require(isinstance(obj, dict), "Expected JSON object", 7)
+        require(isinstance(obj, dict), "Expected JSON object", code)
         return obj
     except (ValueError, RecursionError):
-        raise RelayError(7, "Invalid JSON") from None
+        raise RelayError(code, "Invalid JSON") from None
 
 
 def timestamp(s):

@@ -93,6 +93,47 @@ def test_failed_second_page_never_returns_a_partial_listing(sdk, bad):
     assert pages == ["1", "2"]
 
 
+@pytest.mark.parametrize(
+    "status,body,partial",
+    [
+        (206, {"Data": []}, True),
+        (206, {"Data": []}, False),
+        (200, {"Data": []}, True),
+        (200, b'{"Success":false,"Success":true,"Data":[]}', False),
+        (200, {"Success": 1, "success": True, "Data": []}, False),
+        (200, b'{"Data":{"Files":[{}],"Files":[]}}', False),
+        (200, {"Data": [{"Type": "tree"}]}, False),
+        (200, {"Data": [{"Type": "tree", "Path": 42}]}, False),
+        (200, {"Data": [{"Type": "tree", "Path": " "}]}, False),
+        (200, {"Data": [{"Type": "blob", "Path": []}]}, False),
+    ],
+)
+def test_incomplete_or_ambiguous_listing_cannot_prove_absence(
+    sdk, status, body, partial
+):
+    client, send = sdk
+
+    def reply(request, **kwargs):
+        response = _response(request, body, status)
+        if partial:
+            response.headers["Content-Range"] = "bytes 0-10/42"
+        return response
+
+    send.side_effect = reply
+    with pytest.raises(RelayError) as caught:
+        client.files(REPO)
+    assert caught.value.exit_code == 6
+    send.assert_called_once()
+
+
+def test_tree_and_file_cannot_claim_the_same_path(sdk):
+    client, send = sdk
+    entries = [{"Path": FIRST, "Type": kind} for kind in ("tree", "blob")]
+    send.side_effect = lambda request, **kw: _response(request, {"Data": entries})
+    with pytest.raises(RelayError, match="Ambiguous repository listing"):
+        client.files(REPO)
+
+
 @pytest.mark.parametrize("files_only", [False, True])
 def test_sdk_failure_does_not_confirm_deletion_or_touch_peer(
     mirror, dual_store, sdk, capsys, files_only
@@ -169,7 +210,7 @@ def test_interrupted_lookup_cannot_confirm_a_404():
     assert not repo_missing(gone)
 
 
-@pytest.mark.parametrize("case", ["size", "hash", "parallel"])
+@pytest.mark.parametrize("case", ["size", "hash", "parallel", "manifest"])
 def test_sdk_mismatch_survives_close_timeout_without_retry_or_failover(
     mirror, dual_store, sdk, monkeypatch, capsys, tmp_path, case
 ):
@@ -184,7 +225,7 @@ def test_sdk_mismatch_survives_close_timeout_without_retry_or_failover(
         name = parse_qs(urlsplit(request.url).query)["FilePath"][0]
         seen.append((name, request.headers.get("Range")))
         body = dual_store.repos[CN][name]
-        if name == "manifest.json":
+        if name == "manifest.json" and case != "manifest":
             return _response(request, body)
         if len(seen) > 2:
             raise requests.Timeout("SDK retried a damaged file")
@@ -219,7 +260,10 @@ def test_sdk_mismatch_survives_close_timeout_without_retry_or_failover(
     )
     assert report["sites"]["cn"]["error"]["class"] == "INTEGRITY"
     assert "failover" not in report and not (dest / "a").exists()
-    assert seen == [("manifest.json", None), (FIRST, None)]
+    expected = [("manifest.json", None)]
+    if case != "manifest":
+        expected.append((FIRST, None))
+    assert seen == expected
     dual_store.apis["ai"].download_file.assert_not_called()
     assert _download.DOWNLOAD_RETRY_TIMES == _download.DOWNLOAD_PARALLELS == 4
 

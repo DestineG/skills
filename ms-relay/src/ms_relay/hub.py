@@ -15,6 +15,7 @@ from .errors import (
     AUTH_CODES,
     RelayError,
     auth_rejected,
+    check_teardown,
     classify_error,
     cleanup_failure,
     error_details,
@@ -24,7 +25,7 @@ from .errors import (
     require,
 )
 from .guardrails import checked
-from .manifest import valid_sha
+from .manifest import parse_json, valid_sha
 
 
 def retry(fn, count, corrupt=False, *, cancelled=None):
@@ -46,21 +47,26 @@ def retry(fn, count, corrupt=False, *, cancelled=None):
                 time.sleep(delay)
 
 
-def _checked_stream(response, control, partial, size, expected):
+def _checked_stream(response, control, partial, size, expected, on_integrity=None):
     """Verify while the response is open so a close timeout cannot hide corruption."""
     from modelscope_hub._download import _checkable_content_length
     from modelscope_hub.constants import DOWNLOAD_CHUNK_SIZE
 
-    require(
+    def check(condition, message):
+        # File and response teardown can both block past the watchdog deadline.
+        if not condition and on_integrity is not None:
+            on_integrity()
+        require(condition, message, 7)
+
+    check(
         response.status_code == 200 and "Content-Range" not in response.headers,
         "Unexpected partial download",
-        7,
     )
     announced = _checkable_content_length(response)
     if size is None:
         size = announced
     elif announced is not None:
-        require(announced == size, "Download size mismatch", 7)
+        check(announced == size, "Download size mismatch")
     linked = response.headers.get("X-Linked-ETag", "").strip('"').lower()
     if expected is None and valid_sha(linked):
         expected = linked
@@ -69,16 +75,16 @@ def _checked_stream(response, control, partial, size, expected):
     with partial.open("xb") as stream:
         for chunk in control.chunks(response, DOWNLOAD_CHUNK_SIZE):
             received += len(chunk)
-            require(size is None or received <= size, "Download size exceeded", 7)
+            check(size is None or received <= size, "Download size exceeded")
             stream.write(chunk)
             if digest is not None:
                 digest.update(chunk)
-        require(size is None or received == size, "Download size mismatch", 7)
+        check(size is None or received == size, "Download size mismatch")
         if digest is not None:
-            require(digest.hexdigest() == expected, "Download hash mismatch", 7)
+            check(digest.hexdigest() == expected, "Download hash mismatch")
 
 
-def _strict_sdk_downloads(manager):
+def _strict_sdk_downloads(manager, on_integrity=None):
     """Use the SDK's bounded read session once per relay attempt.
 
     SDK 0.7.3's retry and range settings are module globals. Replace only
@@ -112,7 +118,9 @@ def _strict_sdk_downloads(manager):
                 repo_id, repo_type, file_path, revision, headers=headers
             )
             with control.response(response):
-                _checked_stream(response, control, partial, file_size, expected_sha256)
+                _checked_stream(
+                    response, control, partial, file_size, expected_sha256, on_integrity
+                )
             control.check()
             partial.replace(target)
             return target
@@ -260,15 +268,16 @@ def _close_hub(hub, primary, result):
     try:
         hub.close()
     except (Exception, KeyboardInterrupt) as secondary:
-        if primary is None and result is None:
+        if primary is None and result is None and not is_interrupted(secondary):
             raise
         error = classify_error(primary if primary is not None else secondary)
-        if primary is None:
+        if primary is None and result is not None:
             error.data = result
         elif error.data is None:
             error.data = {}
         details = error_details(classify_error(secondary, chained=False))
         error.data.setdefault("close_errors", []).append(dict(details, site=hub.site))
+        check_teardown(error, (secondary,))
         if error is secondary:
             raise
         if error is not primary:
@@ -311,6 +320,8 @@ def _authenticate_hub(hub, probe):
         user = hub.api.whoami()
         hub.rtt_s = time.monotonic() - start
     except Exception as exc:
+        if is_interrupted(exc):
+            raise
         if auth_rejected(exc):
             raise RelayError(3, "Token rejected") from None
         raise
@@ -331,7 +342,9 @@ def _listing_fields(raw, *, code=8):
     for key, value in raw.items():
         name = key.replace("_", "").replace("-", "").lower()
         require(
-            name not in fields or fields[name] == value,
+            name not in fields
+            or type(fields[name]) is type(value)
+            and fields[name] == value,
             "Ambiguous repository listing",
             code,
         )
@@ -341,10 +354,12 @@ def _listing_fields(raw, *, code=8):
 
 def _listing_page(response):
     """A successful HTTP request alone does not establish an empty page."""
-    try:
-        body = _listing_fields(response.json(), code=6)
-    except ValueError as exc:
-        raise RelayError(6, "Invalid repository listing response") from exc
+    require(
+        response.status_code == 200 and "Content-Range" not in response.headers,
+        "Incomplete repository listing response",
+        6,
+    )
+    body = _listing_fields(parse_json(response.content, code=6), code=6)
     code = body.get("code", 200)
     if str(code).strip() in AUTH_CODES | {
         "401",
@@ -402,7 +417,7 @@ def _listing_item(raw):
         size = int(size)
     lfs = fields.get("lfs")
     return SimpleNamespace(
-        path=fields.get("path") or fields.get("name"),
+        path=fields.get("path", fields.get("name")),
         type=fields.get("type") or "blob",
         size=size,
         sha256=fields.get("sha256"),
@@ -418,7 +433,7 @@ def _listing_item(raw):
 
 
 class Hub:
-    def __init__(self, resolved: ResolvedSite, timeout):
+    def __init__(self, resolved: ResolvedSite, timeout, *, on_integrity=None):
         self.api, self._spawnable = _site_api(resolved)
         self._resolved = resolved
         self.site = resolved.site
@@ -428,7 +443,7 @@ class Hub:
             self._native_sdk = self._spawnable and hasattr(self.api, "downloader")
             self._delete_lock = Lock()
             if self._native_sdk:
-                _strict_sdk_downloads(self.api.downloader)
+                _strict_sdk_downloads(self.api.downloader, on_integrity)
             self.set_timeout(timeout)
             cleanup.pop_all()
 
@@ -479,6 +494,8 @@ class Hub:
                 repo_id=repo, repo_type="dataset", visibility=visibility, exist_ok=False
             )
         except Exception as exc:
+            if is_interrupted(exc):
+                raise
             if type(exc).__name__ != "AlreadyExistsError" and http_status(exc) != 409:
                 raise
             created = False
@@ -509,25 +526,29 @@ class Hub:
                 repo_id=repo, repo_type="dataset", recursive=True
             )
         )
-        found = {}
+        found, seen = {}, set()
         for item in entries:
             if isinstance(item, dict):
                 item = _listing_item(item)
-            if item.type == "tree":
-                continue
+            path = getattr(item, "path", None)
             require(
-                item.path and item.path not in found, "Ambiguous repository listing"
+                isinstance(path, str) and path.strip(),
+                "Invalid repository listing path",
+                6,
             )
-            found[item.path] = item
+            require(path not in seen, "Ambiguous repository listing")
+            seen.add(path)
+            if item.type != "tree":
+                found[path] = item
         return found
 
-    def download(self, repo, name, folder, part=None):
+    def download(self, repo, name, folder, part=None, expected_sha256=None):
         folder = Path(folder).resolve()
-        kwargs = (
-            {}
-            if part is None
-            else {"expected_sha256": part["sha256"], "file_size": part["size_bytes"]}
-        )
+        kwargs = {}
+        if part is not None:
+            kwargs.update(expected_sha256=part["sha256"], file_size=part["size_bytes"])
+        elif expected_sha256 is not None:
+            kwargs["expected_sha256"] = expected_sha256
         p = checked(
             self.api.download_file(
                 repo_id=repo,
@@ -543,9 +564,9 @@ class Hub:
         require(p.is_file(), "Unexpected SDK download location")
         return p
 
-    def read(self, repo, name):
+    def read(self, repo, name, expected_sha256=None):
         with _manifest_directory() as folder:
-            path = self.download(repo, name, folder)
+            path = self.download(repo, name, folder, None, expected_sha256)
             require(path.stat().st_size <= 256 * 1024**2, "Oversized manifest")
             return path.read_bytes()
 

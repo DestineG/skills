@@ -111,6 +111,7 @@ def _raw_listing(hub, monkeypatch, entries):
         assert url == f"datasets/{REPO}/repo/tree"
         assert params["Recursive"] == "True" and params["Revision"] == "master"
         response = requests.Response()
+        response.status_code = 200
         response._content = json.dumps({"Data": {"Files": entries}}).encode()
         return response
 

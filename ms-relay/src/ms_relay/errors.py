@@ -2,6 +2,7 @@
 
 import errno
 import re
+import zlib
 from enum import IntEnum, StrEnum
 from urllib.parse import quote, quote_plus
 
@@ -21,6 +22,39 @@ class ExitCode(IntEnum):
 
 
 ErrorClass = StrEnum("ErrorClass", {code.name: code.name for code in ExitCode})
+_RETRYABLE_CLASSES = {
+    ErrorClass.UNAVAILABLE,
+    ErrorClass.TRANSIENT,
+    ErrorClass.WAIT_TIMEOUT,
+}
+
+
+def _unresolved_cleanup(data):
+    """Check teardown diagnostics retained in clean and per-site reports."""
+    pending, seen = [data], set()
+    while pending:
+        report = pending.pop()
+        if not isinstance(report, dict) or id(report) in seen:
+            continue
+        seen.add(id(report))
+        if (
+            report.get("unresolved_cleanup")
+            or {"cleanup_error", "cleanup_errors", "close_errors", "unreaped"}
+            & report.keys()
+        ):
+            return True
+        # Some aggregates retain only error_details(). A normally retryable
+        # class with retryable=False carries the same teardown restriction.
+        if (
+            report.get("retryable") is False
+            and report.get("class") in _RETRYABLE_CLASSES
+        ):
+            return True
+        pending.extend((report.get("clean"), report.get("error")))
+        sites = report.get("sites")
+        if isinstance(sites, dict):
+            pending.extend(sites.values())
+    return False
 
 
 class RelayError(Exception):
@@ -32,15 +66,12 @@ class RelayError(Exception):
 
     @property
     def unresolved_cleanup(self):
-        return bool(
-            self.data
-            and {"cleanup_error", "close_errors", "unreaped"} & self.data.keys()
-        )
+        return _unresolved_cleanup(self.data)
 
     @property
     def retryable(self):
         # A cleanup problem can be attached after the operation has failed.
-        return self.exit_code in (4, 6, 10) and not self.unresolved_cleanup
+        return self.error_class in _RETRYABLE_CLASSES and not self.unresolved_cleanup
 
 
 def require(test, message, code=8):
@@ -103,12 +134,30 @@ def http_status(exc, *, structured_only=False):
     return int(m[1]) if m else None
 
 
+_DENIAL = re.compile(
+    r"(?i)operation[\s_-]*not[\s_-]*allowed|(?:access|permission)[\s_-]*denied"
+    r"|forbidden|(?:un|not[\s_-]*)authori[sz]ed|invalid[\s_-]*authentication"
+    r"|(?:no|insufficient|not have)[\s_-]*permissions?"
+    r"|\b(?:401|403|10020301011|10010103009|E300[12])\b"
+    r"|无权限|没有权限|权限不足|拒绝访问|无权访问"
+)
+
+
 def structured_codes(exc):
     # SDK exception text includes the request URL, which can contain any code.
     body = getattr(exc, "response_body", None)
     codes = [getattr(exc, "error_code", None), getattr(exc, "code", None)]
     if isinstance(body, dict):
-        codes.extend(body.get(k) for k in ("code", "Code", "error_code"))
+        for key, value in body.items():
+            field = str(key).casefold()
+            if field in ("code", "error_code", "errorcode"):
+                codes.append(value)
+            elif field in ("error", "message", "msg", "detail") and _DENIAL.search(
+                str(value)
+            ):
+                # A message can veto absence, but cannot authorize delete
+                # fallback or change the quota/authentication classification.
+                codes.append("OperationNotAllowed")
     return {str(code) for code in codes if code is not None}
 
 
@@ -202,15 +251,26 @@ def is_interrupted(exc):
     return any(isinstance(e, KeyboardInterrupt) for e in _exception_graph(exc))
 
 
-def integrity_failure(exc):
-    return any(
-        getattr(e, "exit_code", None) == ExitCode.INTEGRITY
-        or any(
-            cls.__name__ in ("FileIntegrityError", "FileSizeMismatchError")
-            for cls in type(e).__mro__
-        )
-        for e in _exception_graph(exc)
+_INTEGRITY_ERRORS = {
+    "FileIntegrityError",
+    "FileSizeMismatchError",
+    "CorruptedCacheException",
+    "ReadError",
+    "BadGzipFile",
+    "ZstdError",
+}
+
+
+def _is_integrity_error(exc):
+    return (
+        getattr(exc, "exit_code", None) == ExitCode.INTEGRITY
+        or isinstance(exc, (BrokenPipeError, EOFError, zlib.error))
+        or any(cls.__name__ in _INTEGRITY_ERRORS for cls in type(exc).__mro__)
     )
+
+
+def integrity_failure(exc):
+    return any(_is_integrity_error(e) for e in _exception_graph(exc))
 
 
 def classify_error(exc, *, chained=True):
@@ -234,7 +294,7 @@ def classify_error(exc, *, chained=True):
 
 def _error_code(exc, s):
     kind = type(exc).__name__
-    if isinstance(exc, BrokenPipeError):
+    if _is_integrity_error(exc):
         return 7
     if quota_error(exc):
         return 4
@@ -261,16 +321,6 @@ def _error_code(exc, s):
         return 6
     if s in (400, 409, 412, 413):
         return 4
-    if kind in (
-        "FileIntegrityError",
-        "FileSizeMismatchError",
-        "CorruptedCacheException",
-        "ReadError",
-        "EOFError",
-        "BadGzipFile",
-        "ZstdError",
-    ):
-        return 7
     if isinstance(exc, PermissionError) or getattr(exc, "errno", None) == errno.ENOSPC:
         return 8
     return 1
@@ -299,12 +349,28 @@ def record_cleanup(error, details):
         error.data["cleanup_error"] = details
 
 
+def check_teardown(error, failures):
+    """After recording diagnostics, prioritize corruption and then Ctrl-C."""
+    if error.exit_code == ExitCode.INTEGRITY:
+        return
+    for exc in failures:
+        if integrity_failure(exc):
+            raise RelayError(
+                7, "Download integrity check failed", data=error.data
+            ) from exc
+    for exc in failures:
+        if is_interrupted(exc):
+            raise RelayError(1, "KeyboardInterrupt", data=error.data) from exc
+
+
 def cleanup_failure(primary, failure, *others):
-    """Re-raise the original failure with details from teardown attached."""
+    """Keep teardown details alongside the original failure."""
     original = primary if primary is not None else failure
     error = classify_error(original)
-    for exc in (failure, *others):
+    failures = (failure, *others)
+    for exc in failures:
         record_cleanup(error, error_details(classify_error(exc, chained=False)))
+    check_teardown(error, failures)
     if error is original:
         raise error
     raise error from original
