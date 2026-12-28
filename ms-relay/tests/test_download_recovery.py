@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 from conftest import FIRST, REPO, TOKEN, assert_sessions_closed, failed_data, failure
 
-from ms_relay import hub, transfer
+from ms_relay import hub, routing, transfer
 from ms_relay.config import ResolvedSite
 from ms_relay.errors import RelayError, error_details
 from ms_relay.manifest import digest
@@ -20,6 +20,58 @@ def pull_options(mirror, tmp_path, monkeypatch):
     # Rank CN first without a timing dependency.
     monkeypatch.setattr(hub, "time", SimpleNamespace(monotonic=lambda: 0.0))
     return ["pull", tmp_path / "out", "--from-receipt", mirror]
+
+
+@pytest.fixture
+def lazy_pull(pull_options, monkeypatch):
+    def ranked(config, sites, timeout):
+        clients = [routing._ProbedHub(config.resolve(s), timeout) for s in ("cn", "ai")]
+        return clients, {"sites": {"cn": {}, "ai": {}}}
+
+    monkeypatch.setattr("ms_relay.mirror.probe_ranked", ranked)
+    return pull_options
+
+
+def test_incomplete_lazy_client_blocks_retries_and_failover(
+    dual_store, lazy_pull, capsys, monkeypatch
+):
+    constructor = Mock(side_effect=TimeoutError("private constructor detail"))
+    monkeypatch.setattr(routing, "Hub", constructor)
+    result = failure(capsys, *lazy_pull, "--retries", 2, rc=6)
+    assert result["data"]["unresolved_cleanup"] and not result["error"]["retryable"]
+    assert "failover" not in result["data"] and not dual_store.calls
+    constructor.assert_called_once()
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_lazy_setup_cleanup_closes_client_and_blocks_failover(
+    dual_store, lazy_pull, capsys, monkeypatch, close_fails
+):
+    cleanup = hub.tempfile.TemporaryDirectory.cleanup
+    failed = []
+
+    def fail_setup(temp):
+        cleanup(temp)
+        # The SDK setup directory exits inside the first manifest read.
+        if dual_store.calls and not failed:
+            failed.append(temp.name)
+            raise TimeoutError("private setup detail")
+
+    if close_fails:
+        dual_store.api.openapi._session.close.side_effect = PermissionError()
+    monkeypatch.setattr(hub.tempfile.TemporaryDirectory, "cleanup", fail_setup)
+    result = failure(capsys, *lazy_pull, "--retries", 0, rc=6)
+    report = result["data"]
+    assert not result["error"]["retryable"] and "failover" not in report
+    assert report["cleanup_error"]["class"] == "TRANSIENT"
+    assert not report["sites"]["cn"]["error"]["retryable"]
+    assert "private setup detail" not in str(result)
+    assert [site for site, _ in dual_store.calls] == ["cn"]
+    assert_sessions_closed(dual_store.api)
+    if close_fails:
+        assert report["close_errors"][0]["class"] == "GUARDRAIL"
+    for api in dual_store.apis.values():
+        api.download_file.assert_not_called()
 
 
 @pytest.mark.parametrize("close_fails", [False, True])

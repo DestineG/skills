@@ -11,12 +11,14 @@ from conftest import (
     AI,
     FIRST,
     HTTP,
+    SECOND,
     assert_no_deletion,
     failed_data,
     push_receipt,
 )
 
 from ms_relay.config import MIB
+from ms_relay.errors import RelayError
 from ms_relay.manifest import content_digest, digest, location, receipt
 from ms_relay.transfer import upload_stage
 
@@ -224,6 +226,32 @@ def test_rollback_remembers_replaced_control_and_boilerplate(
     assert "replacement" in seen and seen[0] == "initial"
     assert data["rollback"]["error"]["class"] == "GUARDRAIL"
     assert json.loads(remote["manifest.json"])["state"] == "complete"
+    assert_no_deletion(dual_store)
+
+
+def test_grouped_verification_corruption_permanently_blocks_rollback(
+    dual_store, original, capsys
+):
+    api = dual_store.apis["ai"]
+    download = api.download_file.side_effect
+    remote = dual_store.repos[AI] = {}
+
+    def fail_once(**kwargs):
+        # The last shard has arrived. The next read verifies the target
+        # before publication. A later rollback read would succeed.
+        if SECOND in remote and kwargs["file_path"] == "manifest.json":
+            api.download_file.side_effect = download
+            raise BaseExceptionGroup(
+                "verification", [KeyboardInterrupt(), RelayError(7, "corruption")]
+            )
+        return download(**kwargs)
+
+    api.download_file.side_effect = fail_once
+    data = failed_data(
+        capsys, "replicate", "--from-receipt", original, "--to", "ai", rc=7
+    )
+    assert data["rollback"]["error"]["class"] == "GUARDRAIL"
+    assert set(remote) == {FIRST, SECOND, "manifest.json"}
     assert_no_deletion(dual_store)
 
 

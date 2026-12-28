@@ -94,7 +94,7 @@ def _checked_stream(response, control, partial, size, expected, on_integrity=Non
             require(size is None or received == size, "Download size mismatch", 7)
             if size is None:
                 verify_hash()
-        except Exception as exc:
+        except OPERATION_ERRORS as exc:
             # Both file and response teardown can block past the watchdog deadline.
             if on_integrity is not None and integrity_failure(exc):
                 on_integrity()
@@ -392,6 +392,7 @@ def _listing_envelope(raw):
         body.get("success", True) is True
         and code in (200, "200")
         and not body.get("error")
+        and not body.get("errors")
         and str(body.get("errorcode", "")).strip().upper() in ("", "0", "OK"),
         "Repository listing failed",
         6,
@@ -406,15 +407,40 @@ def _listing_page(response):
         "Incomplete repository listing response",
         6,
     )
-    files = _listing_envelope(parse_json(response.content, code=6)).get("data")
+    body = _listing_envelope(parse_json(response.content, code=6))
+    files = body.get("data")
+    envelopes = [body]
     if isinstance(files, dict):
-        files = _listing_envelope(files).get("files")
+        data = _listing_envelope(files)
+        envelopes.append(data)
+        files = data.get("files")
     require(
         isinstance(files, list) and all(isinstance(entry, dict) for entry in files),
         "Invalid repository listing data",
         6,
     )
-    return files
+    return files, envelopes
+
+
+def _listing_pagination(envelopes, total, collected):
+    """A total applies across pages. Both envelopes must agree on this page."""
+    more = None
+    message = "Inconsistent repository listing pagination"
+    for body in envelopes:
+        if "totalcount" in body:
+            count = body["totalcount"]
+            if isinstance(count, str) and count.isdecimal() and len(count) <= 20:
+                count = int(count)
+            require(type(count) is int and total in (None, count), message, 6)
+            total = count
+        if "hasmore" in body:
+            flag = body["hasmore"]
+            require(type(flag) is bool and more in (None, flag), message, 6)
+            more = flag
+    if total is not None:
+        require(total >= collected and more in (None, total > collected), message, 6)
+        more = total > collected
+    return total, more
 
 
 def _dataset_entries(client, repo):
@@ -423,6 +449,8 @@ def _dataset_entries(client, repo):
     from modelscope_hub.constants import REPO_TREE_MAX_REQUESTS
 
     size = 200
+    collected = 0
+    total = more = None
     for number in range(1, REPO_TREE_MAX_REQUESTS + 1):
         response = client._request_repo_tree(
             f"datasets/{repo}/repo/tree",
@@ -436,9 +464,17 @@ def _dataset_entries(client, repo):
             authorized=False,
             max_attempts=1,
         )
-        entries = _listing_page(response)
+        entries, envelopes = _listing_page(response)
+        require(not more or entries, "Missing repository listing page", 6)
+        collected += len(entries)
+        total, more = _listing_pagination(envelopes, total, collected)
+        require(
+            len(entries) <= size and (not more or len(entries) == size),
+            "Incomplete repository listing page",
+            6,
+        )
         yield from entries
-        if len(entries) < size:
+        if len(entries) < size or more is False:
             return
     raise RelayError(6, "Repository listing page limit exceeded")
 
@@ -467,7 +503,20 @@ def _listing_item(raw):
 
 class Hub:
     def __init__(self, resolved: ResolvedSite, timeout, *, on_integrity=None):
-        self.api, self._spawnable = _site_api(resolved)
+        try:
+            self.api, self._spawnable = _site_api(resolved)
+        except OPERATION_ERRORS as exc:
+            # If setup teardown failed, the factory never returned its client.
+            # Recover only its own bound api, never locals from SDK frames.
+            factory = exc.__traceback__.tb_next
+            if factory is None or factory.tb_frame.f_code is not _site_api.__code__:
+                raise
+            api = factory.tb_frame.f_locals.get("api")
+            if api is None:
+                raise
+            self.api, self.site = api, resolved.site
+            with managed_hub(self):
+                cleanup_failure(None, exc)
         self._resolved = resolved
         self.site = resolved.site
         self.user = self.rtt_s = None
@@ -541,13 +590,24 @@ class Hub:
         client = getattr(uploader, "_client", None)
         commit = getattr(client, "create_commit", None)
         require(callable(commit), "Unsupported SDK upload commit hook")
+        dispatched = False
 
         def dispatch(*args, **kwargs):
-            nonlocal on_dispatch
-            if on_dispatch is not None:
-                on_dispatch()
-                on_dispatch = None  # The SDK may retry this commit.
-            return commit(*args, **kwargs)
+            nonlocal dispatched
+            if dispatched:
+                return commit(*args, **kwargs)
+            withdraw = on_dispatch()
+            dispatched = True
+            try:
+                return commit(*args, **kwargs)
+            except Exception as exc:
+                # A later rejection cannot rule out an earlier lost ACK.
+                # Only a newly journaled write supplies a withdrawal callback.
+                status = http_status(exc, structured_only=True)
+                if withdraw is not None and status in (400, 401, 403, 404, 422):
+                    withdraw()
+                    dispatched = False
+                raise
 
         # Hashing, inline reads and LFS staging all precede create_commit.
         # Scope the hook to this call while sharing sessions and rate limits.

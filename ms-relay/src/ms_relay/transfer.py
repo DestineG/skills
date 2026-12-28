@@ -371,8 +371,9 @@ def checkpoint(a, h, redactor, loc, m, *, inventory=None):
     sha = digest(raw)
 
     def on_dispatch():
-        if inventory is not None:
+        if inventory is not None and sha not in inventory.manifests:
             inventory.manifests.add(sha)
+            return lambda: inventory.manifests.remove(sha)
 
     retry(
         lambda: h.upload(repo, control, raw, m["visibility"], on_dispatch=on_dispatch),
@@ -1314,12 +1315,18 @@ def _monitor_process(process, monitor, message, status, site, folder, integrity_
             require(verified.is_file(), "Missing verified download", integrity_code)
     except BaseException as exc:  # noqa: BLE001 - propagate after reaping
         primary = exc
-    failures = []
+    # An interrupted PID read leaves open the possibility of a live writer.
+    may_have_started = True
+    pid_errors, failures = [], []
+    with _collect_download_error(pid_errors):
+        may_have_started = process.pid is not None
     with _collect_download_error(failures):
-        if process.pid is not None:
+        if may_have_started:
             failures.extend(_reap_download(process))
         else:
             process.close()
+    # Keep the reaper's unreaped flag on the leading cleanup diagnostic.
+    failures.extend(pid_errors)
     # Read after reaping. A cancellation or timeout can race the child's own
     # integrity check or interrupt its session teardown.
     if any(status) or exitcode:

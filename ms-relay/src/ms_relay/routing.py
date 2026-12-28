@@ -17,6 +17,7 @@ from .errors import (
     ExitCode,
     RelayError,
     classify_error,
+    cleanup_failure,
     error_details,
     integrity_failure,
     is_interrupted,
@@ -202,7 +203,15 @@ class _ProbedHub(Hub):
         # Each authenticated profile must have exactly one local client.
         with self._lock:
             if self._client is None:
-                self._client = Hub(self._resolved, self._timeout)
+                try:
+                    self._client = Hub(self._resolved, self._timeout)
+                except OPERATION_ERRORS as exc:
+                    # Local SDK initialization never reached a transport attempt.
+                    error = classify_error(exc)
+                    error.data = dict(error.data or {}, unresolved_cleanup=True)
+                    if error is exc:
+                        raise
+                    raise error from exc
             return getattr(self._client, name)
 
     def set_timeout(self, timeout):
@@ -354,7 +363,7 @@ def _stop_probe(process, failures):
     return not _reap_step(process.is_alive, failures, fallback=True)
 
 
-def _reap_probe(process, scratch=None):
+def _reap_probe(process, scratch=None, primary=None):
     failures = []
     stopped = _stop_probe(process, failures)
     if stopped:
@@ -368,7 +377,7 @@ def _reap_probe(process, scratch=None):
     if not stopped:
         raise RelayError(8, "Cannot stop site probe", data={"unreaped": True})
     if failures:
-        raise failures[0]
+        cleanup_failure(primary, *failures)
 
 
 def _use_local_probe():
@@ -401,7 +410,7 @@ def _start_probe(resolved, budget, deadline, waiting, threads):
                 args=args,
                 kwargs={"scratch": scratch, "status": status},
             )
-            waiting.callback(_reap_probe, process, scratch)
+            waiting.push(lambda _, exc, tb: _reap_probe(process, scratch, exc))
             setup.pop_all()
             _check_probe_deadline(deadline)
             process.start()

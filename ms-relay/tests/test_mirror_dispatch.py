@@ -1,15 +1,29 @@
 """Exercise rollback through the installed SDK, without a live repository."""
 
 from base64 import b64decode
-from contextlib import closing
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
 from conftest import CN, FIRST, HTTP, TOKEN_AI, failed_data
 from modelscope_hub.api import HubApi
+from modelscope_hub.errors import APIError
 
 from ms_relay.config import ResolvedSite
 from ms_relay.hub import Hub
+
+
+@contextmanager
+def _native_upload(monkeypatch, api, commit):
+    # Destination writes go through the SDK. Reads and deletes use the store.
+    with monkeypatch.context() as patch:
+        patch.setattr("modelscope_hub.api.HubApi", HubApi)
+        dst = Hub(ResolvedSite("ai", TOKEN_AI, "direct"), 10)
+    with closing(dst):
+        monkeypatch.setattr(dst.api, "get_repo", api.get_repo)
+        monkeypatch.setattr(dst.api.legacy, "_request", commit)
+        monkeypatch.setattr(Hub, "upload", dst.upload)
+        yield
 
 
 @pytest.mark.parametrize("failure", ["hash_denied", "lost_ack"])
@@ -39,15 +53,7 @@ def test_sdk_shard_rollback_starts_at_commit(
             raise TimeoutError("commit acknowledgement lost")
         return SimpleNamespace(json=dict)
 
-    # Use the native uploader for destination writes, keeping reads and deletes
-    # on the same in-memory store as the rest of the replication tests.
-    with monkeypatch.context() as patch:
-        patch.setattr("modelscope_hub.api.HubApi", HubApi)
-        dst = Hub(ResolvedSite("ai", TOKEN_AI, "direct"), 10)
-    with closing(dst):
-        monkeypatch.setattr(dst.api, "get_repo", api.get_repo)
-        monkeypatch.setattr(dst.api.legacy, "_request", commit)
-        monkeypatch.setattr(Hub, "upload", dst.upload)
+    with _native_upload(monkeypatch, api, commit):
         if failure == "hash_denied":
             monkeypatch.setattr("modelscope_hub._upload.compute_hash", deny_hash)
         args = ["replicate", "--from-receipt", original, "--to", "ai", "--repo", repo]
@@ -67,6 +73,50 @@ def test_sdk_shard_rollback_starts_at_commit(
         assert shard in commits
         assert deleted == [shard, control]
         assert not remote
+
+
+@pytest.mark.parametrize("target", [FIRST, "manifest.json"])
+@pytest.mark.parametrize("prior_attempt", [None, "sdk", "relay"])
+def test_sdk_rejection_preserves_only_prior_rollback_ownership(
+    dual_store, original, capsys, monkeypatch, target, prior_attempt
+):
+    repo = "bob/shared"
+    rejected = "relays/demo/" + target
+    control = "relays/demo/manifest.json"
+    remote = dual_store.repos["ai", repo] = {}
+    api = dual_store.apis["ai"]
+    api.create_repo.side_effect = HTTP(409)
+    attempts = []
+
+    def commit(method, path, *, json_body):
+        (action,) = json_body["actions"]
+        name = action["path"]
+        raw = b64decode(action["content"])
+        if name != rejected:
+            remote[name] = raw
+            return SimpleNamespace(json=dict)
+        attempts.append(raw)
+        # Identical bytes can be a concurrent writer's or our own lost ACK.
+        remote.setdefault(name, raw)
+        if len(attempts) == 1 and prior_attempt:
+            if prior_attempt == "sdk":
+                raise TimeoutError("commit acknowledgement lost")
+            raise APIError("server error", status_code=503)
+        raise APIError("commit denied", status_code=403)
+
+    args = ["replicate", "--from-receipt", original, "--to", "ai", "--repo", repo]
+    with _native_upload(monkeypatch, api, commit):
+        data = failed_data(capsys, *args, "--retries", 1, rc=3)
+    deleted = data["rollback"].get("deleted_paths", [])
+    api.delete_repo.assert_not_called()
+    if prior_attempt:
+        assert len(attempts) == 2 and attempts[0] == attempts[1]
+        assert rejected in deleted and not remote
+    else:
+        assert len(attempts) == 1 and remote == {rejected: attempts[0]}
+        assert deleted == ([control] if target == FIRST else [])
+        if target == "manifest.json":
+            api.delete_files.assert_not_called()
 
 
 def test_sdk_lfs_dispatch_once_after_blob_staging_and_governor(monkeypatch):

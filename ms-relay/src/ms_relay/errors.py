@@ -144,20 +144,32 @@ def http_status(exc, *, structured_only=False):
 
 _DENIAL = re.compile(
     r"(?i)operation[\s_-]*not[\s_-]*allowed"
-    r"|(?:access|permission)(?: is| was| has been)?[\s_-]*denied|denied access"
+    r"|(?:access|permission)(?: is| was| has been)?[\s_-]*denied"
+    r"|\b(?:denied|permissions?|authenticat(?:e|ion)|authori[sz]ation|quota)\b"
     r"|forbidden|(?:un|(?:not|n['’]t)[\s_-]*)authori[sz]ed|invalid[\s_-]*authentication"
-    r"|not[\s_-]*logged[\s_-]*in|unauthenticated|(?:login|authentication) required"
+    r"|not[\s_-]*(?:logged|signed)[\s_-]*in|unauthenticated"
+    r"|\b(?:log|sign)[\s_-]*in\b"
+    r"|(?:invalid|expired) (?:(?:access|api) )?(?:token|credentials?)"
+    r"|\b(?:token|credentials?)(?: is| was| are| were)? (?:invalid|rejected|expired)"
     r"|(?:no|insufficient|(?:not|n['’]t)\s+have(?: sufficient)?)[\s_-]*(?:permissions?|access)"
     r"|not (?:allowed|permitted) to access|cannot access"
-    r"|\b(?:401|403|10020301011|10010103009|E300[12])\b"
-    r"|无权限|没有权限|权限不足|拒绝访问|无权访问|未登录|请先登录"
+    r"|\b(?:storage[\s_-]*)?quota(?:[\s_-]*limit)?[\s_-]*exceed(?:ed)?\b"
+    r"|\binsufficient[\s_-]*(?:space|storage)\b|空间不足"
+    r"|\b(?:401|403|10020301011|10010103009|E300[12]|E3027)\b"
+    r"|无权限|没有权限|权限不足|拒绝访问|无权访问|未登录|请先?登录"
 )
-_MESSAGE_FIELDS = {"error", "errors", "message", "msg", "detail", "details", "reason"}
-_STATUS_FIELD = re.compile(r"(?:http[_-]?)?status(?:[_-]?code)?")
+_MESSAGE_FIELD = re.compile(
+    r"errors?|(?:err(?:or)?|status)?(?:message|msg|detail|reason|description)s?"
+    r"|(?:http)?status(?:code)?"
+)
 
 
 def _denial_message(value):
     return _DENIAL.search(_URL.sub("", str(value)))
+
+
+def _response_field(key):
+    return str(key).casefold().replace("-", "").replace("_", "")
 
 
 def _response_codes(body):
@@ -170,16 +182,14 @@ def _response_codes(body):
                 continue
             seen.add(id(value))
             if isinstance(value, dict):
-                pending.extend((str(k).casefold(), v) for k, v in value.items())
+                pending.extend((_response_field(k), v) for k, v in value.items())
             else:
                 pending.extend((field, item) for item in value)
-        elif field in ("code", "error_code", "errorcode") or (
+        elif field in ("code", "errorcode") or (
             field in ("error", "errors") and str(value).strip() in QUOTA_CODES
         ):
             yield value
-        elif (
-            field in _MESSAGE_FIELDS or _STATUS_FIELD.fullmatch(field)
-        ) and _denial_message(value):
+        elif _MESSAGE_FIELD.fullmatch(field) and _denial_message(value):
             # Free text only vetoes absence. Never authorize a fallback or
             # classify credentials or quota from a substring in a message.
             yield "OperationNotAllowed"
@@ -206,12 +216,13 @@ QUOTA_CODES = {
 }
 
 
+def _quota_exception(exc):
+    return "QuotaExceeded" in type(exc).__name__
+
+
 def quota_error(exc, *, chained=False):
     errors = _exception_graph(exc) if chained else (exc,)
-    return any(
-        "QuotaExceeded" in type(e).__name__ or QUOTA_CODES & structured_codes(e)
-        for e in errors
-    )
+    return any(_quota_exception(e) or QUOTA_CODES & structured_codes(e) for e in errors)
 
 
 def auth_rejected(exc):
@@ -231,7 +242,7 @@ def _absence_result(exc):
     # SDK business codes can override HTTP 404. Do not turn an ambiguous
     # response (especially a private repository denial) into proof of deletion.
     codes = structured_codes(exc)
-    if codes - {"404", "ResourceNotFound", "E3020", "E9001"}:
+    if _quota_exception(exc) or codes - {"404", "ResourceNotFound", "E3020", "E9001"}:
         return False
     # Use the SDK message without the request URL and arbitrary response metadata.
     message = getattr(exc, "message", exc.args[0] if exc.args else "")

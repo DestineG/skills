@@ -25,6 +25,16 @@ from ms_relay.errors import (
         "You are not permitted to access this dataset.",
         "You do not have sufficient permissions.",
         "You aren't authorised to view this dataset.",
+        "Access to this dataset is denied.",
+        "Please log in to access this dataset",
+        "Sign in to continue.",
+        "You need permission to view this dataset.",
+        "Authentication is required.",
+        "Please authenticate to access this dataset.",
+        "Invalid credentials.",
+        "Your access token is invalid.",
+        "Storage quota exceeded.",
+        "You have reached your storage quota.",
     ],
 )
 def test_access_denial_vetoes_404_even_with_missing_code(message):
@@ -46,8 +56,37 @@ def test_nested_denial_status_vetoes_404(field, status):
     assert not repo_missing(fallback)
 
 
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("Error-Message", "Access to this dataset is denied."),
+        ("Error-Messages", ["Please log in"]),
+        ("error_msg", "Please log in to access this dataset"),
+        ("ErrorMessage", "Unauthorized"),
+        ("ERROR-MSG", "Forbidden"),
+        ("errMsg", "Token rejected"),
+        ("error_description", "Please sign in"),
+        ("Error-Code", "InvalidAuthentication"),
+        ("ERROR-CODE", "QuotaLimitExceed"),
+    ],
+)
+def test_nested_error_alias_vetoes_404(field, value):
+    body = {"Code": "ResourceNotFound", "errors": [{"errorCode": 404, field: value}]}
+    denied = NotExistError("gone", status_code=404, response_body=body)
+    assert not repo_missing(denied)
+
+
+def test_quota_exception_without_code_vetoes_404():
+    class StorageQuotaExceededError(Exception):
+        status_code = 404
+
+    error = StorageQuotaExceededError("missing")
+    assert classify_error(error).exit_code == ExitCode.UNAVAILABLE
+    assert not repo_missing(error)
+
+
 def test_echoed_access_denial_url_does_not_veto_absence():
-    url = "https://example.test/access-denied?status=401"
+    url = "https://example.test/access-denied/sign-in/permission?status=401"
     body = {"status": 404, "Message": f"Dataset not found at {url}"}
     assert repo_missing(
         NotExistError(f"Missing {url}", status_code=404, response_body=body)
@@ -59,6 +98,8 @@ def test_echoed_access_denial_url_does_not_veto_absence():
     [
         {"Code": 404, "Message": "You do not have access to this dataset."},
         {"Code": "ResourceNotFound", "Error": {"httpStatus": 403}},
+        {"Message": "Access to this dataset is denied."},
+        {"Message": "Please log in to access this dataset"},
     ],
 )
 def test_ambiguous_404_stops_next_site_deletion(dual_store, mirror, capsys, body):
@@ -86,6 +127,9 @@ def test_ambiguous_404_stops_next_site_deletion(dual_store, mirror, capsys, body
         {"Error": "NotStorageQuotaExceeded"},
         {"Error": "https://example.test/StorageQuotaExceeded"},
         {"Message": "StorageQuotaExceeded"},
+        {"Error": {"Error-Code": "NotQuotaLimitExceed"}},
+        {"Error": {"Error-Code": "https://example.test/QuotaLimitExceed"}},
+        {"Error-Message": "QuotaLimitExceed"},
     ],
 )
 def test_quota_requires_exact_business_code(body):
@@ -109,6 +153,8 @@ def test_auth_wrapper_cannot_override_chained_quota():
     [
         ({"Error": "StorageQuotaExceeded"}, ExitCode.UNAVAILABLE),
         ({"details": [{"error": "E3027"}]}, ExitCode.UNAVAILABLE),
+        ({"Error": {"Error-Code": "QuotaLimitExceed"}}, ExitCode.UNAVAILABLE),
+        ({"errors": [{"ERROR_CODE": "E3027"}]}, ExitCode.UNAVAILABLE),
         ("QuotaLimitExceeded", ExitCode.UNAVAILABLE),
         (None, ExitCode.INTEGRITY),
     ],

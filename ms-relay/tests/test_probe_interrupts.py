@@ -94,6 +94,39 @@ def test_interrupted_kill_keeps_scratch_until_reaped(
     assert process.close.call_count == (0 if alive else 1)
 
 
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_probe_timeout_keeps_site_diagnostics_on_scratch_cleanup_failure(
+    automatic_config, monkeypatch, close_fails
+):
+    context = Mock()
+    process = context.Process.return_value
+    process.pid = 42
+    process.is_alive.side_effect = [True, False]
+    if close_fails:
+        process.close.side_effect = PermissionError("private close detail")
+    monkeypatch.setattr(routing, "_use_local_probe", lambda: False)
+    monkeypatch.setattr(routing.multiprocessing, "get_context", lambda _: context)
+    monkeypatch.setattr(routing, "_ready_probes", lambda *_: ())
+    remove = Mock(side_effect=TimeoutError("private scratch detail"))
+    monkeypatch.setattr(routing.shutil, "rmtree", remove)
+    with pytest.raises(RelayError) as caught:
+        routing.probe_ranked(automatic_config, ["cn"], 2)
+    error = caught.value
+    assert error.exit_code == 6 and not error.retryable
+    assert error.data["network"] == automatic_config.network
+    site = error.data["sites"]["cn"]
+    assert not site["ok"] and site["error"]["message"] == "Probe timed out"
+    first = error.data["cleanup_error"]
+    failures = error.data.get("cleanup_errors", [first])
+    assert failures[0] == first
+    assert [e["class"] for e in failures] == (
+        ["GUARDRAIL", "TRANSIENT"] if close_fails else ["TRANSIENT"]
+    )
+    assert "private" not in repr(error.data)
+    scratch = context.Process.call_args.kwargs["kwargs"]["scratch"]
+    remove.assert_called_once_with(scratch)
+
+
 @pytest.mark.parametrize(
     "failure,expected",
     [

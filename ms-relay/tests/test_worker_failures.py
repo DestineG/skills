@@ -353,7 +353,15 @@ def test_sibling_cancellation_cannot_hide_a_decisive_cause(cause, expected):
     assert transfer.classify_error(caught.value).exit_code == expected
 
 
-@pytest.mark.parametrize("failure", [EOFError(), gzip.BadGzipFile(), b"extra"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        EOFError(),
+        gzip.BadGzipFile(),
+        BaseExceptionGroup("stream", [EOFError(), KeyboardInterrupt()]),
+        b"extra",
+    ],
+)
 def test_stream_integrity_marked_before_file_close(failure):
     stream = io.BytesIO()
     partial = Mock()
@@ -363,11 +371,12 @@ def test_stream_integrity_marked_before_file_close(failure):
 
     def chunks(response, chunk_size):
         yield b"ok"
-        if isinstance(failure, Exception):
+        if isinstance(failure, BaseException):
             raise failure
         yield failure
 
-    with pytest.raises((EOFError, gzip.BadGzipFile, RelayError)) as caught:
+    expected = type(failure) if isinstance(failure, BaseException) else RelayError
+    with pytest.raises(expected) as caught:
         hub._checked_stream(
             response,
             SimpleNamespace(chunks=chunks),

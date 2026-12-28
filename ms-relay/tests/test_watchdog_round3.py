@@ -1,7 +1,7 @@
 """Offline coverage for interrupt, integrity and reaping races."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, PropertyMock, call
 
 import pytest
 from conftest import FIRST, REPO, TOKEN, assert_no_deletion, failure
@@ -46,6 +46,36 @@ def test_monitor_reaper_interrupt_keeps_cause(tmp_path, monkeypatch):
         )
     assert caught.value.exit_code == 1 and caught.value.__cause__ is interrupt
     assert caught.value.data["cleanup_error"]["class"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("alive", [False, True, OSError()])
+def test_pid_interrupt_defers_until_bounded_reap(tmp_path, alive):
+    interrupt = KeyboardInterrupt()
+    process = Mock(exitcode=None)
+    type(process).pid = PropertyMock(side_effect=interrupt)
+    process.is_alive.side_effect = [True, True, alive]
+    with (
+        pytest.raises(RelayError) as caught,
+        transfer._attempt_folder(tmp_path) as folder,
+    ):
+        transfer._monitor_process(
+            process, lambda wait: False, "Stall", bytearray(4), "cn", folder, 7
+        )
+    error = caught.value
+    assert error.exit_code == 1 and error.__cause__ is interrupt
+    assert not error.retryable
+    assert process.method_calls == [
+        call.start(),
+        call.is_alive(),
+        call.terminate(),
+        call.join(2),
+        call.is_alive(),
+        call.kill(),
+        call.join(5),
+        call.is_alive(),
+    ] + ([call.close()] if alive is False else [])
+    assert folder.exists() == (alive is not False)
+    assert error.data.get("unreaped", False) == (alive is not False)
 
 
 @pytest.mark.parametrize("wrapped", [False, True])

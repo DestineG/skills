@@ -335,8 +335,10 @@ def _copy_part(a, src, dst, original, p, m, stage, inventory, check):
     source = original["parts"][p["index"]]
 
     def on_dispatch():
-        # The SDK may commit this part even if it never returns an acknowledgement.
-        inventory.written[name] = dict(p, state="uploaded")
+        # A relay retry must retain any earlier attempt with an unknown outcome.
+        if name not in inventory.written:
+            inventory.written[name] = dict(p, state="uploaded")
+            return lambda: inventory.written.pop(name)
 
     with _attempt_folder(stage) as folder:
         path = folder / "part"
@@ -374,7 +376,7 @@ def _verify_replica(a, dst, m, inventory, stage, checkpoint_sha, *, published=Fa
         if _needs_readback(tree[control]):
             verify_control()
         inventory.observe(_files(dst, repo, a.retries))
-    except Exception as exc:
+    except OPERATION_ERRORS as exc:
         if classify_error(exc).exit_code in (5, 7, 8):
             inventory.changed = True
         raise

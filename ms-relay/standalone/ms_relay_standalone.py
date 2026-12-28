@@ -149,20 +149,32 @@ def http_status(exc, *, structured_only=False):
 
 _DENIAL = re.compile(
     r"(?i)operation[\s_-]*not[\s_-]*allowed"
-    r"|(?:access|permission)(?: is| was| has been)?[\s_-]*denied|denied access"
+    r"|(?:access|permission)(?: is| was| has been)?[\s_-]*denied"
+    r"|\b(?:denied|permissions?|authenticat(?:e|ion)|authori[sz]ation|quota)\b"
     r"|forbidden|(?:un|(?:not|n['’]t)[\s_-]*)authori[sz]ed|invalid[\s_-]*authentication"
-    r"|not[\s_-]*logged[\s_-]*in|unauthenticated|(?:login|authentication) required"
+    r"|not[\s_-]*(?:logged|signed)[\s_-]*in|unauthenticated"
+    r"|\b(?:log|sign)[\s_-]*in\b"
+    r"|(?:invalid|expired) (?:(?:access|api) )?(?:token|credentials?)"
+    r"|\b(?:token|credentials?)(?: is| was| are| were)? (?:invalid|rejected|expired)"
     r"|(?:no|insufficient|(?:not|n['’]t)\s+have(?: sufficient)?)[\s_-]*(?:permissions?|access)"
     r"|not (?:allowed|permitted) to access|cannot access"
-    r"|\b(?:401|403|10020301011|10010103009|E300[12])\b"
-    r"|无权限|没有权限|权限不足|拒绝访问|无权访问|未登录|请先登录"
+    r"|\b(?:storage[\s_-]*)?quota(?:[\s_-]*limit)?[\s_-]*exceed(?:ed)?\b"
+    r"|\binsufficient[\s_-]*(?:space|storage)\b|空间不足"
+    r"|\b(?:401|403|10020301011|10010103009|E300[12]|E3027)\b"
+    r"|无权限|没有权限|权限不足|拒绝访问|无权访问|未登录|请先?登录"
 )
-_MESSAGE_FIELDS = {"error", "errors", "message", "msg", "detail", "details", "reason"}
-_STATUS_FIELD = re.compile(r"(?:http[_-]?)?status(?:[_-]?code)?")
+_MESSAGE_FIELD = re.compile(
+    r"errors?|(?:err(?:or)?|status)?(?:message|msg|detail|reason|description)s?"
+    r"|(?:http)?status(?:code)?"
+)
 
 
 def _denial_message(value):
     return _DENIAL.search(_URL.sub("", str(value)))
+
+
+def _response_field(key):
+    return str(key).casefold().replace("-", "").replace("_", "")
 
 
 def _response_codes(body):
@@ -175,16 +187,14 @@ def _response_codes(body):
                 continue
             seen.add(id(value))
             if isinstance(value, dict):
-                pending.extend((str(k).casefold(), v) for k, v in value.items())
+                pending.extend((_response_field(k), v) for k, v in value.items())
             else:
                 pending.extend((field, item) for item in value)
-        elif field in ("code", "error_code", "errorcode") or (
+        elif field in ("code", "errorcode") or (
             field in ("error", "errors") and str(value).strip() in QUOTA_CODES
         ):
             yield value
-        elif (
-            field in _MESSAGE_FIELDS or _STATUS_FIELD.fullmatch(field)
-        ) and _denial_message(value):
+        elif _MESSAGE_FIELD.fullmatch(field) and _denial_message(value):
             # Free text only vetoes absence. Never authorize a fallback or
             # classify credentials or quota from a substring in a message.
             yield "OperationNotAllowed"
@@ -211,12 +221,13 @@ QUOTA_CODES = {
 }
 
 
+def _quota_exception(exc):
+    return "QuotaExceeded" in type(exc).__name__
+
+
 def quota_error(exc, *, chained=False):
     errors = _exception_graph(exc) if chained else (exc,)
-    return any(
-        "QuotaExceeded" in type(e).__name__ or QUOTA_CODES & structured_codes(e)
-        for e in errors
-    )
+    return any(_quota_exception(e) or QUOTA_CODES & structured_codes(e) for e in errors)
 
 
 def auth_rejected(exc):
@@ -236,7 +247,7 @@ def _absence_result(exc):
     # SDK business codes can override HTTP 404. Do not turn an ambiguous
     # response (especially a private repository denial) into proof of deletion.
     codes = structured_codes(exc)
-    if codes - {"404", "ResourceNotFound", "E3020", "E9001"}:
+    if _quota_exception(exc) or codes - {"404", "ResourceNotFound", "E3020", "E9001"}:
         return False
     # Use the SDK message without the request URL and arbitrary response metadata.
     message = getattr(exc, "message", exc.args[0] if exc.args else "")
@@ -1687,7 +1698,7 @@ def _checked_stream(response, control, partial, size, expected, on_integrity=Non
             require(size is None or received == size, "Download size mismatch", 7)
             if size is None:
                 verify_hash()
-        except Exception as exc:
+        except OPERATION_ERRORS as exc:
             # Both file and response teardown can block past the watchdog deadline.
             if on_integrity is not None and integrity_failure(exc):
                 on_integrity()
@@ -1985,6 +1996,7 @@ def _listing_envelope(raw):
         body.get("success", True) is True
         and code in (200, "200")
         and not body.get("error")
+        and not body.get("errors")
         and str(body.get("errorcode", "")).strip().upper() in ("", "0", "OK"),
         "Repository listing failed",
         6,
@@ -1999,15 +2011,40 @@ def _listing_page(response):
         "Incomplete repository listing response",
         6,
     )
-    files = _listing_envelope(parse_json(response.content, code=6)).get("data")
+    body = _listing_envelope(parse_json(response.content, code=6))
+    files = body.get("data")
+    envelopes = [body]
     if isinstance(files, dict):
-        files = _listing_envelope(files).get("files")
+        data = _listing_envelope(files)
+        envelopes.append(data)
+        files = data.get("files")
     require(
         isinstance(files, list) and all(isinstance(entry, dict) for entry in files),
         "Invalid repository listing data",
         6,
     )
-    return files
+    return files, envelopes
+
+
+def _listing_pagination(envelopes, total, collected):
+    """A total applies across pages. Both envelopes must agree on this page."""
+    more = None
+    message = "Inconsistent repository listing pagination"
+    for body in envelopes:
+        if "totalcount" in body:
+            count = body["totalcount"]
+            if isinstance(count, str) and count.isdecimal() and len(count) <= 20:
+                count = int(count)
+            require(type(count) is int and total in (None, count), message, 6)
+            total = count
+        if "hasmore" in body:
+            flag = body["hasmore"]
+            require(type(flag) is bool and more in (None, flag), message, 6)
+            more = flag
+    if total is not None:
+        require(total >= collected and more in (None, total > collected), message, 6)
+        more = total > collected
+    return total, more
 
 
 def _dataset_entries(client, repo):
@@ -2016,6 +2053,8 @@ def _dataset_entries(client, repo):
     from modelscope_hub.constants import REPO_TREE_MAX_REQUESTS
 
     size = 200
+    collected = 0
+    total = more = None
     for number in range(1, REPO_TREE_MAX_REQUESTS + 1):
         response = client._request_repo_tree(
             f"datasets/{repo}/repo/tree",
@@ -2029,9 +2068,17 @@ def _dataset_entries(client, repo):
             authorized=False,
             max_attempts=1,
         )
-        entries = _listing_page(response)
+        entries, envelopes = _listing_page(response)
+        require(not more or entries, "Missing repository listing page", 6)
+        collected += len(entries)
+        total, more = _listing_pagination(envelopes, total, collected)
+        require(
+            len(entries) <= size and (not more or len(entries) == size),
+            "Incomplete repository listing page",
+            6,
+        )
         yield from entries
-        if len(entries) < size:
+        if len(entries) < size or more is False:
             return
     raise RelayError(6, "Repository listing page limit exceeded")
 
@@ -2060,7 +2107,20 @@ def _listing_item(raw):
 
 class Hub:
     def __init__(self, resolved: ResolvedSite, timeout, *, on_integrity=None):
-        self.api, self._spawnable = _site_api(resolved)
+        try:
+            self.api, self._spawnable = _site_api(resolved)
+        except OPERATION_ERRORS as exc:
+            # If setup teardown failed, the factory never returned its client.
+            # Recover only its own bound api, never locals from SDK frames.
+            factory = exc.__traceback__.tb_next
+            if factory is None or factory.tb_frame.f_code is not _site_api.__code__:
+                raise
+            api = factory.tb_frame.f_locals.get("api")
+            if api is None:
+                raise
+            self.api, self.site = api, resolved.site
+            with managed_hub(self):
+                cleanup_failure(None, exc)
         self._resolved = resolved
         self.site = resolved.site
         self.user = self.rtt_s = None
@@ -2134,13 +2194,24 @@ class Hub:
         client = getattr(uploader, "_client", None)
         commit = getattr(client, "create_commit", None)
         require(callable(commit), "Unsupported SDK upload commit hook")
+        dispatched = False
 
         def dispatch(*args, **kwargs):
-            nonlocal on_dispatch
-            if on_dispatch is not None:
-                on_dispatch()
-                on_dispatch = None  # The SDK may retry this commit.
-            return commit(*args, **kwargs)
+            nonlocal dispatched
+            if dispatched:
+                return commit(*args, **kwargs)
+            withdraw = on_dispatch()
+            dispatched = True
+            try:
+                return commit(*args, **kwargs)
+            except Exception as exc:
+                # A later rejection cannot rule out an earlier lost ACK.
+                # Only a newly journaled write supplies a withdrawal callback.
+                status = http_status(exc, structured_only=True)
+                if withdraw is not None and status in (400, 401, 403, 404, 422):
+                    withdraw()
+                    dispatched = False
+                raise
 
         # Hashing, inline reads and LFS staging all precede create_commit.
         # Scope the hook to this call while sharing sessions and rate limits.
@@ -2461,7 +2532,15 @@ class _ProbedHub(Hub):
         # Each authenticated profile must have exactly one local client.
         with self._lock:
             if self._client is None:
-                self._client = Hub(self._resolved, self._timeout)
+                try:
+                    self._client = Hub(self._resolved, self._timeout)
+                except OPERATION_ERRORS as exc:
+                    # Local SDK initialization never reached a transport attempt.
+                    error = classify_error(exc)
+                    error.data = dict(error.data or {}, unresolved_cleanup=True)
+                    if error is exc:
+                        raise
+                    raise error from exc
             return getattr(self._client, name)
 
     def set_timeout(self, timeout):
@@ -2613,7 +2692,7 @@ def _stop_probe(process, failures):
     return not _reap_step(process.is_alive, failures, fallback=True)
 
 
-def _reap_probe(process, scratch=None):
+def _reap_probe(process, scratch=None, primary=None):
     failures = []
     stopped = _stop_probe(process, failures)
     if stopped:
@@ -2627,7 +2706,7 @@ def _reap_probe(process, scratch=None):
     if not stopped:
         raise RelayError(8, "Cannot stop site probe", data={"unreaped": True})
     if failures:
-        raise failures[0]
+        cleanup_failure(primary, *failures)
 
 
 def _use_local_probe():
@@ -2660,7 +2739,7 @@ def _start_probe(resolved, budget, deadline, waiting, threads):
                 args=args,
                 kwargs={"scratch": scratch, "status": status},
             )
-            waiting.callback(_reap_probe, process, scratch)
+            waiting.push(lambda _, exc, tb: _reap_probe(process, scratch, exc))
             setup.pop_all()
             _check_probe_deadline(deadline)
             process.start()
@@ -3505,8 +3584,9 @@ def checkpoint(a, h, redactor, loc, m, *, inventory=None):
     sha = digest(raw)
 
     def on_dispatch():
-        if inventory is not None:
+        if inventory is not None and sha not in inventory.manifests:
             inventory.manifests.add(sha)
+            return lambda: inventory.manifests.remove(sha)
 
     retry(
         lambda: h.upload(repo, control, raw, m["visibility"], on_dispatch=on_dispatch),
@@ -4448,12 +4528,18 @@ def _monitor_process(process, monitor, message, status, site, folder, integrity_
             require(verified.is_file(), "Missing verified download", integrity_code)
     except BaseException as exc:  # noqa: BLE001 - propagate after reaping
         primary = exc
-    failures = []
+    # An interrupted PID read leaves open the possibility of a live writer.
+    may_have_started = True
+    pid_errors, failures = [], []
+    with _collect_download_error(pid_errors):
+        may_have_started = process.pid is not None
     with _collect_download_error(failures):
-        if process.pid is not None:
+        if may_have_started:
             failures.extend(_reap_download(process))
         else:
             process.close()
+    # Keep the reaper's unreaped flag on the leading cleanup diagnostic.
+    failures.extend(pid_errors)
     # Read after reaping. A cancellation or timeout can race the child's own
     # integrity check or interrupt its session teardown.
     if any(status) or exitcode:
@@ -5305,8 +5391,10 @@ def _copy_part(a, src, dst, original, p, m, stage, inventory, check):
     source = original["parts"][p["index"]]
 
     def on_dispatch():
-        # The SDK may commit this part even if it never returns an acknowledgement.
-        inventory.written[name] = dict(p, state="uploaded")
+        # A relay retry must retain any earlier attempt with an unknown outcome.
+        if name not in inventory.written:
+            inventory.written[name] = dict(p, state="uploaded")
+            return lambda: inventory.written.pop(name)
 
     with _attempt_folder(stage) as folder:
         path = folder / "part"
@@ -5344,7 +5432,7 @@ def _verify_replica(a, dst, m, inventory, stage, checkpoint_sha, *, published=Fa
         if _needs_readback(tree[control]):
             verify_control()
         inventory.observe(_files(dst, repo, a.retries))
-    except Exception as exc:
+    except OPERATION_ERRORS as exc:
         if classify_error(exc).exit_code in (5, 7, 8):
             inventory.changed = True
         raise

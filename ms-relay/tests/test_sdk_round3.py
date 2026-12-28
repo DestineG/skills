@@ -118,6 +118,57 @@ def test_nested_listing_failure_cannot_prove_absence(sdk, failure, rc):
     send.assert_called_once()
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"Errors": [{"Code": 403}]},
+        {"errors": ["unavailable"]},
+        {"TotalCount": 1},
+        {"HasMore": True},
+    ],
+)
+def test_empty_listing_rejects_errors_and_incomplete_pagination(sdk, nested, metadata):
+    client, send = sdk
+    body = {"Code": 200, "Data": {"Files": []}}
+    (body["Data"] if nested else body).update(metadata)
+    send.side_effect = lambda request, **kw: _response(request, body)
+    with pytest.raises(RelayError) as caught:
+        client.files(REPO)
+    assert caught.value.exit_code == 6
+    send.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "first,last,valid",
+    [
+        ({"TotalCount": 202}, {}, False),
+        ({}, {"total_count": "202"}, False),
+        ({}, {"has-more": True}, False),
+        ({"TotalCount": 201}, {"TotalCount": 202}, False),
+        ({"HasMore": True}, {"TotalCount": 201, "HasMore": False}, True),
+    ],
+)
+def test_short_listing_page_reconciles_all_collected_entries(sdk, first, last, valid):
+    client, send = sdk
+
+    def reply(request, **kw):
+        page = parse_qs(urlsplit(request.url).query)["PageNumber"][0]
+        indices = range(200) if page == "1" else [200]
+        data = {"Files": [{"Path": str(i)} for i in indices], "Errors": []}
+        data.update(first if page == "1" else last)
+        return _response(request, {"Code": 200, "Data": data, "Errors": []})
+
+    send.side_effect = reply
+    if valid:
+        assert len(client.files(REPO)) == 201
+    else:
+        with pytest.raises(RelayError) as caught:
+            client.files(REPO)
+        assert caught.value.exit_code == 6
+    assert send.call_count == 2
+
+
 @pytest.mark.parametrize(
     "status,body,partial",
     [
