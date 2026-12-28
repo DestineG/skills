@@ -100,9 +100,13 @@ def _empty_target(a, dst, loc, visibility):
                 return {}  # A new target repository need not exist yet.
             raise
     tree = _files(dst, repo, a.retries)
+    required = (prefix + "manifest.json", prefix + "data")
     require(
-        prefix + "manifest.json" not in tree
-        and not any(n.startswith(prefix + "data/") for n in tree),
+        not any(
+            name == path or name.startswith(path + "/") or path.startswith(name + "/")
+            for name in tree
+            for path in required
+        ),
         "Target transfer already exists",
     )
     return tree
@@ -291,6 +295,7 @@ class _ReplicaInventory:
 
     def __init__(self, prefix):
         self.prefix = prefix
+        self.created = False
         self.known = {}
         self.changed = False
         self.written = {}
@@ -387,7 +392,6 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
     verified = _check_split_sources(a, src, original, stage, secrets)
     records = {f["relpath"]: f for f in m["files"]}
     inventory = _ReplicaInventory(m["remote_prefix"])
-    created = False
 
     def check(path, source):
         _check_volume(path, source, original, secrets, records, verified)
@@ -396,10 +400,10 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
         return checkpoint(a, dst, redactor, loc, m, inventory=inventory)
 
     try:
-        created = dst.prepare(repo, m["visibility"])
+        inventory.created = dst.prepare(repo, m["visibility"]) is True
         tree = _empty_target(a, dst, loc, m["visibility"])
         inventory.known = tree_snapshot(tree, m["remote_prefix"])
-        record_boilerplate(a, dst, loc, m, tree, created)
+        record_boilerplate(a, dst, loc, m, tree, inventory.created)
         sha = publish()
         for p in m["parts"]:
             _copy_part(a, src, dst, original, p, m, stage, inventory, check)
@@ -422,7 +426,7 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
     error = classify_error(primary)
     rollback = {"repo_deleted": False, "files_deleted": False}
     error.data = dict(error.data or {}, target=loc, rollback=rollback)
-    if created or inventory.manifests:
+    if inventory.created or inventory.manifests:
         try:
             _rollback(a, dst, m, stage, inventory, rollback)
         except OPERATION_ERRORS as cleanup:
@@ -457,7 +461,7 @@ def _rollback(a, dst, m, stage, inventory, result):
     )
     drop = False
     baseline = m.get("initial_boilerplate")
-    if baseline is not None and m["repo_mode"] == "ephemeral":
+    if inventory.created and baseline is not None and m["repo_mode"] == "ephemeral":
         initial = {b["path"]: tree[b["path"]] for b in baseline}
         plan.baseline = boilerplate(dst, repo, initial, a.retries)
         require(

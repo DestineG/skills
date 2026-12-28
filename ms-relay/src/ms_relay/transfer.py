@@ -23,6 +23,7 @@ from .errors import (
     check_teardown,
     classify_error,
     cleanup_failure,
+    cleanup_flags,
     error_details,
     forbidden,
     integrity_failure,
@@ -58,7 +59,7 @@ from .manifest import (
     validate,
 )
 from .network import network_isolation
-from .packer import push_lock, restore, volume, zstd_backend
+from .packer import push_lock, restore, tar_pass, volume, zstd_backend
 
 
 def target(a, h, c):
@@ -142,21 +143,21 @@ def _check_manifest_listing(control, raw, sha, tree, code):
     require(present(expected, tree), "Manifest listing contradicts readback", code)
 
 
-def _verify_remote_part(a, h, repo, p, tree, *, code, folder=None):
+def _verify_remote_part(a, h, repo, p, tree, *, code, folder=None, records=None):
     name = p["remote_path"]
     require(
         p["state"] == "uploaded" and valid_sha(p["sha256"]) and present(p, tree),
         f"Unconfirmed or changed remote part: {name}",
         code,
     )
-    if getattr(tree[name], "sha256", None):
+    if records is None and getattr(tree[name], "sha256", None):
         return
 
     # A part can exceed the manifest read limit. Hash a fresh download on disk.
     def readback():
         with _attempt_folder(folder) as tmp:
             disk_check(tmp, p["size_bytes"])
-            _download_with_stall_watchdog(
+            path = _download_with_stall_watchdog(
                 h,
                 repo,
                 name,
@@ -166,6 +167,8 @@ def _verify_remote_part(a, h, repo, p, tree, *, code, folder=None):
                 integrity_code=code,
                 range_workers=a.workers if a.cmd == "replicate" else None,
             )
+            if records is not None:
+                tar_pass(path, p, a.compress, records)
 
     retry(readback, a.retries)
 
@@ -325,7 +328,7 @@ def boilerplate(h, repo, items, retries):
 
 
 def record_boilerplate(a, h, loc, m, tree, created):
-    if created and loc["repo_mode"] == "ephemeral":
+    if created is True and loc["repo_mode"] == "ephemeral":
         baseline = boilerplate(h, loc["repo_id"], tree, a.retries)
         if baseline is not None:
             m["initial_boilerplate"] = baseline
@@ -500,10 +503,18 @@ def _upload_volumes(a, h, redactor, loc, m, sha, folder, sources):
                 stale.unlink()
     consumed = []
     ends = {}
+    records = None
     for f in m["files"]:
         if a.consume and f["relpath"] in sources:
             ends.setdefault(f["part_indices"][-1], []).append(f)
     for p in m["parts"]:
+        # Only a pinned receipt or this run's packer binds the archive digest
+        # to the source records. Check every member before consuming a resume.
+        check_members = (
+            p["state"] == "uploaded"
+            and p["members"]
+            and not (a.locator and a.locator[1])
+        )
         if p["state"] == "pending":
             with volume(folder, p, sources, m["compress"], a.consume) as (
                 path,
@@ -520,9 +531,18 @@ def _upload_volumes(a, h, redactor, loc, m, sha, folder, sources):
                 sha = checkpoint(a, h, redactor, loc, m)
         if group := ends.get(p["index"]):
             live = _files(h, repo, a.retries)
+            if check_members and records is None:
+                records = {f["relpath"]: f for f in m["files"]}
             for i in sorted({i for f in group for i in f["part_indices"]}):
                 _verify_remote_part(
-                    a, h, repo, m["parts"][i], live, code=7, folder=folder
+                    a,
+                    h,
+                    repo,
+                    m["parts"][i],
+                    live,
+                    code=7,
+                    folder=folder,
+                    records=records if check_members else None,
                 )
             raw = _read(h, repo, control, a.retries, sha)
             require(digest(raw) == sha, "Checkpoint changed", 7)
@@ -1060,11 +1080,11 @@ def _clean(a, h, loc, r, expected, result, mirror, snapshots):
 class _UnreapedDownload(RelayError):
     """Leave the private directory untouched if the OS cannot stop the child."""
 
+    unreaped = True
+
 
 def _unreaped(error):
-    return isinstance(error, _UnreapedDownload) or bool(
-        isinstance(error, RelayError) and error.data and error.data.get("unreaped")
-    )
+    return cleanup_flags(error).get("unreaped", False)
 
 
 def _only_cancelled(exc):
@@ -1072,6 +1092,7 @@ def _only_cancelled(exc):
         isinstance(exc, CancelledError)
         and not is_interrupted(exc)
         and not integrity_failure(exc)
+        and not cleanup_flags(exc)
     )
 
 
@@ -1169,6 +1190,10 @@ def _record_child_failure(status, exc):
     error = classify_error(exc)
     if is_interrupted(exc):
         status[3] = 1
+    if len(status) >= 6 and error.unresolved_cleanup:
+        status[4] = 1
+        if _unreaped(error):
+            status[5] = 1
     # A blocked close can leave the parent with only the first observation.
     if status[0] != ExitCode.INTEGRITY:
         status[0] = error.exit_code
@@ -1193,11 +1218,26 @@ def _download_temp_root(folder):
                 os.environ[name] = value
 
 
+def _publish_child_download(hub, repo, name, folder, part, status):
+    # Include our own hash pass in the bounded verification window.
+    try:
+        path = _receive_part(hub, repo, name, folder, part, 7)
+        exclusive_publish(path, folder / "verified")
+        _release_download_link(path)
+    except OPERATION_ERRORS as exc:
+        _record_child_failure(status, exc)
+        raise
+    finally:
+        # A watchdog kill during close must not look like an ordinary
+        # transport stall eligible for mirror failover.
+        status[1] = ExitCode.TRANSIENT
+
+
 def _download_child(settings, repo, name, folder, part, range_workers):
     # Spawn passes settings over a private pipe, never in argv or a temp file.
     # SDK diagnostics must not bypass the parent's redaction or JSON protocol.
     network, site, token, timeout = settings
-    status = part.get("_status", bytearray(4))
+    status = part.get("_status", bytearray(6))
 
     def mark_integrity():
         status[0] = ExitCode.INTEGRITY
@@ -1221,18 +1261,7 @@ def _download_child(settings, repo, name, folder, part, range_workers):
                     Hub(resolved, timeout, on_integrity=mark_integrity), {}
                 ) as hub,
             ):
-                # Include our own hash pass in the bounded verification window.
-                try:
-                    path = _receive_part(hub, repo, name, folder, part, 7)
-                    exclusive_publish(path, folder / "verified")
-                    _release_download_link(path)
-                except OPERATION_ERRORS as exc:
-                    _record_child_failure(status, exc)
-                    raise
-                finally:
-                    # A watchdog kill during close must not look like an
-                    # ordinary transport stall eligible for mirror failover.
-                    status[1] = ExitCode.TRANSIENT
+                _publish_child_download(hub, repo, name, folder, part, status)
             status[1] = 0
         except OPERATION_ERRORS as exc:
             data = _record_child_failure(status, exc)
@@ -1288,6 +1317,10 @@ def _child_error(status, exitcode, site, integrity_code):
     if status[2]:
         cleanup = RelayError(status[2], "Download cleanup failed")
         record_cleanup(error, error_details(cleanup))
+    if len(status) >= 6 and status[4]:
+        error.data = dict(error.data or {}, unresolved_cleanup=True)
+        if status[5]:
+            error.data["unreaped"] = True
     return error
 
 
@@ -1304,6 +1337,37 @@ def _merge_download_diagnostics(error, other):
         if error.data is None:
             error.data = {}
         error.data.setdefault("close_errors", []).extend(data["close_errors"])
+    if other.unresolved_cleanup and not error.unresolved_cleanup:
+        error.data = dict(error.data or {}, unresolved_cleanup=True)
+
+
+def _arbitrate_watchdog(download, watchdog):
+    """A local guardrail cannot be bypassed by switching download sites."""
+    if watchdog is None or _only_cancelled(watchdog):
+        return download
+    error, local = classify_error(download), classify_error(watchdog)
+    interrupted = is_interrupted(watchdog)
+    prefer_local = (
+        local.exit_code == ExitCode.INTEGRITY
+        or (interrupted and error.exit_code != ExitCode.INTEGRITY)
+        or (local.exit_code == ExitCode.GUARDRAIL and error.exit_code in (4, 5, 6))
+    )
+    if prefer_local:
+        data = dict(error.data or {}, download_error=error_details(error))
+        error = RelayError(local.exit_code, str(local), data=data)
+    elif interrupted:
+        # Preserve the interrupt as well as the higher-priority integrity error.
+        error = RelayError(error.exit_code, str(error), data=error.data)
+    if error is not local:
+        _merge_download_diagnostics(error, local)
+    error.data = dict(error.data or {}, watchdog_error=error_details(local))
+    if is_interrupted(download) and not interrupted and error is not download:
+        error.__cause__ = download
+    elif prefer_local or interrupted:
+        error.__cause__ = watchdog
+    elif error is not download:
+        error.__cause__ = download
+    return error
 
 
 def _monitor_process(process, monitor, message, status, site, folder, integrity_code):
@@ -1327,6 +1391,8 @@ def _monitor_process(process, monitor, message, status, site, folder, integrity_
     pid_errors, failures = [], []
     with _collect_download_error(pid_errors):
         may_have_started = process.pid is not None
+        if may_have_started and exitcode is None:
+            exitcode = process.exitcode
     with _collect_download_error(failures):
         if may_have_started:
             failures.extend(_reap_download(process))
@@ -1338,21 +1404,7 @@ def _monitor_process(process, monitor, message, status, site, folder, integrity_
     # integrity check or interrupt its session teardown.
     if any(status) or exitcode:
         child = _child_error(status, exitcode, site, integrity_code)
-        if integrity_failure(primary) or (
-            is_interrupted(primary) and not integrity_failure(child)
-        ):
-            error = classify_error(primary)
-            _merge_download_diagnostics(error, child)
-        else:
-            error = child
-            if primary is not None and not _only_cancelled(primary):
-                error.data = dict(
-                    error.data or {},
-                    watchdog_error=error_details(classify_error(primary)),
-                )
-        if primary is not None and error is not primary and not is_interrupted(error):
-            error.__cause__ = primary
-        primary = error
+        primary = _arbitrate_watchdog(child, primary)
     if failures:
         cleanup = classify_error(failures[0])
         if not (cleanup.data and "cleanup_error" in cleanup.data):
@@ -1415,8 +1467,8 @@ def _download_with_stall_watchdog(
     if isinstance(h, Hub) and h.worker is not None:
         # Never fork an SDK client or live locks from the pull thread pool.
         details = {key: part[key] for key in ("size_bytes", "sha256")}
-        # One writer: primary, close, staging cleanup, explicit interruption.
-        status = details["_status"] = multiprocessing.RawArray("B", 4)
+        # One writer: primary, close, cleanup, interrupt, unresolved, unreaped.
+        status = details["_status"] = multiprocessing.RawArray("B", 6)
         process = multiprocessing.get_context("spawn").Process(
             target=_download_child,
             args=(h.worker, repo_id, remote_path, folder, details, range_workers),
@@ -1437,26 +1489,16 @@ def _injected_failure(primary, watchdog):
     if primary is None or (
         isinstance(primary, OSError)
         and not is_interrupted(primary)
+        and not cleanup_flags(primary)
         and classify_error(primary).exit_code == 1
     ):
         if not is_interrupted(watchdog):
             return watchdog
-        primary = watchdog
-    if _only_cancelled(watchdog):
-        return primary
-    error = classify_error(primary)
-    error.data = dict(
-        error.data or {}, watchdog_error=error_details(classify_error(watchdog))
-    )
-    if is_interrupted(watchdog):
-        if error.exit_code == ExitCode.INTEGRITY:
-            error = RelayError(7, str(error), data=error.data)
-        else:
-            error = RelayError(1, "KeyboardInterrupt", data=error.data)
-        error.__cause__ = watchdog
-    elif error is not primary:
-        error.__cause__ = primary
-    return error
+        error = classify_error(watchdog)
+        if error is not watchdog:
+            error.__cause__ = watchdog
+        return error
+    return _arbitrate_watchdog(primary, watchdog)
 
 
 def _injected_download(
@@ -1792,7 +1834,7 @@ def _pull_parts(a, h, m, stage, paths, attempt):
         _run_part_workers(a.workers, paths, get, cancelled, interrupted=interrupted)
     except BaseException as exc:
         # Preserve v1's resumable cache on ordinary download failures.
-        cleanup = isinstance(exc, RelayError) and exc.unresolved_cleanup
+        cleanup = cleanup_flags(exc)
         if not a.keep_staging and (
             attempt
             or cleanup

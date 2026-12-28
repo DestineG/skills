@@ -14,6 +14,7 @@ from multiprocessing.connection import wait as wait_probes
 from .config import SITES, ResolvedSite, new_id
 from .errors import (
     OPERATION_ERRORS,
+    TEARDOWN_KEYS,
     ExitCode,
     RelayError,
     classify_error,
@@ -21,6 +22,7 @@ from .errors import (
     error_details,
     integrity_failure,
     is_interrupted,
+    record_cleanup,
     require,
 )
 from .hub import Hub, _authenticate_hub, managed_hub
@@ -281,6 +283,34 @@ def _probe_identity(resolved, budget, deadline, local, status):
             raise
 
 
+def _probe_teardown(error):
+    """Send only classifications and flags, never SDK cleanup messages or objects."""
+    if not error.unresolved_cleanup:
+        return {}
+
+    def details(item, message="Probe cleanup failed"):
+        code = ExitCode[item["class"]]
+        return {
+            "class": code.name,
+            "message": message,
+            "retryable": item.get("retryable") is True,
+        }
+
+    data = error.data or {}
+    report = {"unresolved_cleanup": True, "retryable": error.retryable}
+    if data.get("unreaped"):
+        report["unreaped"] = True
+    if "cleanup_error" in data:
+        report["cleanup_error"] = details(data["cleanup_error"])
+    if "cleanup_errors" in data:
+        report["cleanup_errors"] = [details(item) for item in data["cleanup_errors"]]
+    if "close_errors" in data:
+        report["close_errors"] = [
+            details(item, "Probe session close failed") for item in data["close_errors"]
+        ]
+    return report
+
+
 def _probe_worker(
     sender, resolved, budget, deadline, local=None, *, scratch=None, status=None
 ):
@@ -299,34 +329,29 @@ def _probe_worker(
                 # A wrapped interrupt must stop selection even with a healthy peer.
                 result = None, None, None, ()
             else:
-                # No SDK exceptions or close messages should cross the pipe.
-                close = (error.data or {}).get("close_errors", ())
-                codes = tuple(int(ExitCode[item["class"]]) for item in close)
-                result = int(error.exit_code), str(error), None, codes
+                result = int(error.exit_code), str(error), None, _probe_teardown(error)
         with suppress(OSError):  # The deadline may already have closed the receiver.
             sender.send(result)
 
 
 def _receive_probe(reader, site):
     try:
-        code, value, rtt, close_codes = reader.recv()
+        code, value, rtt, teardown = reader.recv()
     except (OSError, EOFError) as exc:
         if is_interrupted(exc):
             raise
         # Keep a control pipe EOF local to the probe transport.
-        code, value, rtt, close_codes = 6, "Probe connection lost", None, ()
+        code, value, rtt, teardown = 6, "Probe connection lost", None, {}
     if code is None:
         raise KeyboardInterrupt
     if not code:
         return value, rtt
-    error = RelayError(code, value)
-    if close_codes:
-        errors = []
-        for close_code in close_codes:
-            close = RelayError(close_code, "Probe session close failed")
-            errors.append(dict(error_details(close), site=site))
-        error.data = {"close_errors": errors}
-    raise error
+    data = dict(teardown or {})
+    if data.pop("retryable", True) is False:
+        data["unresolved_cleanup"] = True
+    for close in data.get("close_errors", ()):
+        close["site"] = site
+    raise RelayError(code, value, data=data or None)
 
 
 def _reap_step(operation, failures, *, timeout=None, fallback=None):
@@ -346,36 +371,54 @@ def _reap_step(operation, failures, *, timeout=None, fallback=None):
 
 def _stop_probe(process, failures):
     """Only a never-started or confirmed dead child can release its directory."""
-
-    def kill():
-        try:
-            process.kill()
-        except OSError as exc:
-            # The child can exit between the liveness check and kill().
-            if is_interrupted(exc) or integrity_failure(exc):
-                raise
-
     if _reap_step(lambda: process.pid is None, failures):
         return True
+    kill_errors, later = [], []
     if _reap_step(process.is_alive, failures, fallback=True):
-        _reap_step(kill, failures)
-    _reap_step(process.join, failures, timeout=5)
-    return not _reap_step(process.is_alive, failures, fallback=True)
+        _reap_step(process.kill, kill_errors)
+    _reap_step(process.join, later, timeout=5)
+    stopped = not _reap_step(process.is_alive, later, fallback=True)
+    # A child can exit between the liveness check and kill(). Only ignore
+    # that race after confirming the child is dead.
+    for exc in kill_errors:
+        if (
+            not stopped
+            or not isinstance(exc, OSError)
+            or is_interrupted(exc)
+            or integrity_failure(exc)
+        ):
+            failures.append(exc)
+    failures.extend(later)
+    return stopped
 
 
 def _reap_probe(process, scratch=None, primary=None):
     failures = []
-    stopped = _stop_probe(process, failures)
-    if stopped:
-        _reap_step(process.close, failures)
-        if scratch is not None:
-            _reap_step(lambda: shutil.rmtree(scratch), failures)
+    if not _stop_probe(process, failures):
+        prior = classify_error(primary).data if primary is not None else None
+        data = dict(prior or {}, unreaped=True)
+        error = RelayError(8, "Cannot stop site probe", data=data)
+        for failure in failures:
+            record_cleanup(error, error_details(classify_error(failure, chained=False)))
+        if integrity_failure(primary) or any(map(integrity_failure, failures)):
+            raise RelayError(7, "Probe integrity check failed", data=data) from primary
+        if is_interrupted(primary):
+            raise RelayError(1, "KeyboardInterrupt", data=data) from primary
+        if any(map(is_interrupted, failures)):
+            # Keep Ctrl-C visible to callers even if the interrupted kill failed.
+            error.__cause__ = primary
+            raise KeyboardInterrupt from error
+        raise error from primary
+    _reap_step(process.close, failures)
+    if scratch is not None:
+        scratch_errors = []
+        _reap_step(lambda: shutil.rmtree(scratch), scratch_errors)
+        if scratch_errors:
+            cleanup_failure(primary, *failures, *scratch_errors)
     for terminal in (integrity_failure, is_interrupted):
         for failure in failures:
             if terminal(failure):
                 raise failure
-    if not stopped:
-        raise RelayError(8, "Cannot stop site probe", data={"unreaped": True})
     if failures:
         cleanup_failure(primary, *failures)
 
@@ -468,8 +511,13 @@ def _reconcile_probes(statuses, primary):
     if integrity_failure(primary):
         return
     if _PROBE_INTEGRITY in codes:
-        raise RelayError(7, "Probe integrity check failed") from primary
+        data = primary.data if isinstance(primary, RelayError) else None
+        raise RelayError(7, "Probe integrity check failed", data=data) from primary
     if _PROBE_INTERRUPTED in codes and not is_interrupted(primary):
+        if isinstance(primary, RelayError) and primary.unresolved_cleanup:
+            interrupt = KeyboardInterrupt()
+            interrupt.__cause__ = primary
+            raise RelayError(1, "KeyboardInterrupt", data=primary.data) from interrupt
         raise KeyboardInterrupt from primary
 
 
@@ -543,7 +591,6 @@ def _probe_connections(config, candidates, budget, cleanup):
 
 def _probe_diagnostics(config, candidates, healthy, failures):
     sites = {}
-    close_errors = []
     for site in candidates:
         ok = site in healthy
         info = sites[site] = {
@@ -559,9 +606,10 @@ def _probe_diagnostics(config, candidates, healthy, failures):
         else:
             failure = failures[site]
             info["error"] = error_details(failure)
-            if close := (failure.data or {}).get("close_errors"):
-                info["close_errors"] = close
-                close_errors.extend(close)
+            if failure.unresolved_cleanup:
+                info["unresolved_cleanup"] = True
+                data = failure.data or {}
+                info.update({key: data[key] for key in TEARDOWN_KEYS & data.keys()})
     if not healthy:
         # Safety failures take priority. A transient failure on either site
         # makes a later retry useful even when the other rejected its token.
@@ -573,9 +621,16 @@ def _probe_diagnostics(config, candidates, healthy, failures):
             str(failures[candidates[0]]) if len(candidates) == 1 else "No healthy site"
         )
         data = {"sites": sites, "network": config.network}
-        if close_errors:
-            data["close_errors"] = close_errors
-        raise RelayError(code, message, data=data)
+        error = RelayError(code, message, data=data)
+        for info in sites.values():
+            if close := info.get("close_errors"):
+                data.setdefault("close_errors", []).extend(close)
+            if info.get("unreaped"):
+                data["unreaped"] = True
+            if "cleanup_error" in info:
+                for details in info.get("cleanup_errors", [info["cleanup_error"]]):
+                    record_cleanup(error, details)
+        raise error
     return sites
 
 

@@ -8,7 +8,7 @@ from copy import copy
 from inspect import getattr_static, signature
 from pathlib import Path
 from threading import Lock
-from types import SimpleNamespace
+from types import MemberDescriptorType, SimpleNamespace
 from urllib.parse import unquote, urlsplit
 
 from .config import SITES, ResolvedSite
@@ -287,22 +287,40 @@ class managed_hub:
         _close_hub(self.hub, primary, self.result)
 
 
+def _close_failures(exc):
+    if isinstance(exc, BaseExceptionGroup):
+        for member in exc.exceptions:
+            yield from _close_failures(member)
+    else:
+        yield exc
+
+
 def _close_hub(hub, primary, result):
     try:
         hub.close()
     except OPERATION_ERRORS as secondary:
         if primary is not None and not isinstance(primary, OPERATION_ERRORS):
             return  # Preserve process exit and generator shutdown.
-        if primary is None and result is None and not is_interrupted(secondary):
+        if (
+            primary is None
+            and result is None
+            and not isinstance(secondary, BaseExceptionGroup)
+            and not is_interrupted(secondary)
+        ):
             raise
-        error = classify_error(primary if primary is not None else secondary)
+        failures = list(_close_failures(secondary))
+        error = classify_error(primary if primary is not None else failures[0])
         if primary is None and result is not None:
             error.data = result
         elif error.data is None:
             error.data = {}
-        details = error_details(classify_error(secondary, chained=False))
-        error.data.setdefault("close_errors", []).append(dict(details, site=hub.site))
-        check_teardown(error, (secondary,))
+        for failure in failures:
+            details = error_details(classify_error(failure, chained=False))
+            error.data.setdefault("close_errors", []).append(
+                dict(details, site=hub.site)
+            )
+        # An SDK exception group can also have its own cause or context.
+        check_teardown(error, [*failures, secondary])
         if error is secondary:
             raise
         if error is not primary:
@@ -360,9 +378,9 @@ def _authenticate_hub(hub, probe):
     hub.user = user.username
 
 
-def _listing_fields(raw, *, code=8):
+def _repository_fields(raw, *, code=8, operation="listing"):
     """Match provider keys such as BlobId/blob_id and ETag/etag without data loss."""
-    require(isinstance(raw, dict), "Invalid repository listing", code)
+    require(isinstance(raw, dict), f"Invalid repository {operation}", code)
     fields = {}
     for key, value in raw.items():
         name = key.replace("_", "").replace("-", "").lower()
@@ -370,16 +388,38 @@ def _listing_fields(raw, *, code=8):
             name not in fields
             or type(fields[name]) is type(value)
             and fields[name] == value,
-            "Ambiguous repository listing",
+            f"Ambiguous repository {operation}",
             code,
         )
         fields[name] = value
     return fields
 
 
+def _successful_envelope(body):
+    return (
+        body.get("success", True) is True
+        and body.get("code", 200) in (200, "200")
+        and not body.get("error")
+        and not body.get("errors")
+        and str(body.get("errorcode", "")).strip().upper() in ("", "0", "OK")
+    )
+
+
+def _creation_confirmed(raw):
+    """Only an affirmative legacy ACK can establish exclusive creation."""
+    body = _repository_fields(raw, code=6, operation="creation")
+    if body.get("success") is not True or not _successful_envelope(body):
+        return False
+    data = body.get("data")
+    return data is None or (
+        isinstance(data, dict)
+        and _successful_envelope(_repository_fields(data, code=6, operation="creation"))
+    )
+
+
 def _listing_envelope(raw):
     """Both the response and its Data object can carry business failures."""
-    body = _listing_fields(raw, code=6)
+    body = _repository_fields(raw, code=6)
     code = body.get("code", 200)
     if str(code).strip() in AUTH_CODES | {
         "401",
@@ -388,15 +428,7 @@ def _listing_envelope(raw):
         "10020301011",
     }:
         raise RelayError(3, "Repository listing denied")
-    require(
-        body.get("success", True) is True
-        and code in (200, "200")
-        and not body.get("error")
-        and not body.get("errors")
-        and str(body.get("errorcode", "")).strip().upper() in ("", "0", "OK"),
-        "Repository listing failed",
-        6,
-    )
+    require(_successful_envelope(body), "Repository listing failed", 6)
     return body
 
 
@@ -480,7 +512,7 @@ def _dataset_entries(client, repo):
 
 
 def _listing_item(raw):
-    fields = _listing_fields(raw)
+    fields = _repository_fields(raw)
     size = fields.get("size")
     if isinstance(size, str) and size.isdecimal():
         size = int(size)
@@ -493,7 +525,7 @@ def _listing_item(raw):
         blob_id=fields.get("blobid"),
         etag=fields.get("etag"),
         oid=fields.get("oid"),
-        lfs=_listing_fields(lfs) if isinstance(lfs, dict) else lfs,
+        lfs=_repository_fields(lfs) if isinstance(lfs, dict) else lfs,
         revision=fields.get("revision"),
         commit_id=fields.get("commitid"),
         version_id=fields.get("versionid"),
@@ -542,7 +574,7 @@ class Hub:
         with ExitStack() as cleanup:
             cleanup.enter_context(managed_hub(self))
             self._native_sdk = self._spawnable and hasattr(self.api, "downloader")
-            self._delete_lock = Lock()
+            self._mutation_lock = Lock()
             if self._native_sdk:
                 _strict_sdk_downloads(self.api.downloader, on_integrity)
             self.set_timeout(timeout)
@@ -560,24 +592,42 @@ class Hub:
         if getattr_static(self.api, "close", None) is not None:
             self.api.close()
             return
-        with ExitStack() as cleanup:
-            for name in ("openapi", "legacy"):
-                cleanup.callback(self._close_client, name)
+        # ExitStack would chain later failures over earlier ones, losing the
+        # individual diagnostics and possibly the original interrupt.
+        failures = []
+        for name in ("legacy", "openapi"):
+            try:
+                client = self._cached_client(name)
+            except OPERATION_ERRORS as exc:
+                failures.append(exc)
+                continue
+            for session in ("_read_session", "_session"):
+                try:
+                    _close_session(client, session)
+                except OPERATION_ERRORS as exc:
+                    failures.append(exc)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup("Hub session close failures", failures)
 
-    def _close_client(self, name):
+    def _cached_client(self, name):
         # _site_api may fail before set_timeout binds either client. Inspect
         # cached clients only, since the public properties construct them lazily.
-        state = getattr(self.api, "__dict__", {})
         cache = "_" + name
-        client = vars(self).get(cache, state.get(name, state.get(cache)))
-        if client is None and cache not in state:
-            # Injected adapters can expose clients dynamically or through slots.
-            if isinstance(getattr_static(self.api, name, None), property):
-                return
-            client = getattr(self.api, name, None)
-        with ExitStack() as cleanup:
-            for session in ("_session", "_read_session"):
-                cleanup.callback(_close_session, client, session)
+        if cache in vars(self):
+            return vars(self)[cache]
+        cached = getattr_static(self.api, cache, None)
+        if isinstance(cached, MemberDescriptorType):
+            try:
+                return cached.__get__(self.api)
+            except AttributeError:
+                pass  # Uninitialized slot.
+        elif cached is not None and not isinstance(cached, property):
+            return cached
+        if isinstance(getattr_static(self.api, name, None), property):
+            return None
+        return getattr(self.api, name, None)
 
     def verify_repo(self, repo, visibility):
         info = self.api.get_repo(repo_id=repo, repo_type="dataset")
@@ -600,13 +650,52 @@ class Hub:
                 info.private == (visibility == "private"), "Contradictory visibility"
             )
 
+    def _create_dataset(self, repo, visibility):
+        options = {
+            "repo_id": repo,
+            "repo_type": "dataset",
+            "visibility": visibility,
+            "exist_ok": False,
+        }
+        if not getattr(self, "_native_sdk", False):
+            # Injected adapters may signal exclusive success by returning None.
+            result = self.api.create_repo(**options)
+            if isinstance(result, dict):
+                return _creation_confirmed(result)
+            return result is None or result is True
+
+        # SDK 0.7.3 discards Success/Code and can synthesize a RepoInfo from
+        # the request even for HTTP 200 + duplicate dataset + null Data.
+        # Observe only this call's raw creation response, before conversion.
+        client = self.api.legacy
+        api = copy(self.api)
+        api._legacy = copy(client)
+        acknowledgements = []
+
+        def request(method, path, **kwargs):
+            response = client._request(method, path, **kwargs)
+            if method == "POST" and path == "datasets":
+                content = getattr(response, "content", None)
+                body = (
+                    parse_json(content, code=6)
+                    if isinstance(content, bytes)
+                    else response.json()
+                )
+                acknowledgements.append(
+                    getattr(response, "status_code", None) in (200, 201)
+                    and "Content-Range" not in getattr(response, "headers", {})
+                    and _creation_confirmed(body)
+                )
+            return response
+
+        api._legacy._request = request
+        with self._single_mutation():
+            info = api.create_repo(**options)
+        return acknowledgements == [True] and getattr(info, "repo_id", None) == repo
+
     def prepare(self, repo, visibility):
-        # Never suppress conflicts. Only an exclusive creation can establish provenance.
-        created = True
         try:
-            self.api.create_repo(
-                repo_id=repo, repo_type="dataset", visibility=visibility, exist_ok=False
-            )
+            created = self._create_dataset(repo, visibility)
         except Exception as exc:
             if is_interrupted(exc):
                 raise
@@ -620,7 +709,9 @@ class Hub:
     def _definitive_rejection(exc):
         status = http_status(exc, structured_only=True)
         if status != 200:
-            return status in (400, 401, 403, 404, 422)
+            return status in (400, 401, 403, 404, 409, 412, 413, 422) and not getattr(
+                exc, "retryable", False
+            )
         # SDK 0.7.3 create_commit reports business rejections even on HTTP 200.
         # Require its explicit flag and no underlying transport failure.
         from modelscope_hub.errors import APIError
@@ -635,29 +726,31 @@ class Hub:
             and (body.get("Success") is False or body.get("success") is False)
         )
 
-    @staticmethod
-    def _tracked_upload(uploader, on_dispatch):
-        """Journal only when SDK 0.7.3 can publish the repository path."""
-        client = getattr(uploader, "_client", None)
-        commit = getattr(client, "create_commit", None)
+    def _tracked_upload(self, uploader, on_dispatch):
+        """Journal at the SDK commit boundary or the injected adapter's write."""
+        client, commit = None, self.api.upload_file
+        if self._native_sdk:
+            client = getattr(uploader, "_client", None)
+            commit = getattr(client, "create_commit", None)
         require(callable(commit), "Unsupported SDK upload commit hook")
         dispatched = False
 
         def dispatch(*args, **kwargs):
             nonlocal dispatched
-            if dispatched:
-                return commit(*args, **kwargs)
-            withdraw = on_dispatch()
-            dispatched = True
-            try:
-                return commit(*args, **kwargs)
-            except Exception as exc:
-                # A later rejection cannot rule out an earlier lost ACK.
-                # Only a newly journaled write supplies a withdrawal callback.
-                if withdraw is not None and Hub._definitive_rejection(exc):
-                    withdraw()
-                    dispatched = False
-                raise
+            with self._single_mutation(client):
+                withdraw = None if dispatched else on_dispatch()
+                dispatched = True
+                try:
+                    return commit(*args, **kwargs)
+                except Exception as exc:
+                    # A later rejection cannot rule out an earlier lost ACK.
+                    if withdraw is not None and self._definitive_rejection(exc):
+                        withdraw()
+                        dispatched = False
+                    raise
+
+        if not self._native_sdk:
+            return dispatch
 
         # Hashing, inline reads and LFS staging all precede create_commit.
         # Scope the hook to this call while sharing sessions and rate limits.
@@ -675,10 +768,8 @@ class Hub:
         uploader._create_repo_fn = None
         upload = self.api.upload_file
         require(callable(upload), "Unsupported SDK upload method")
-        if on_dispatch is not None and self._native_sdk:
+        if on_dispatch is not None:
             upload = self._tracked_upload(uploader, on_dispatch)
-        elif on_dispatch is not None:
-            on_dispatch()
         upload(
             repo_id=repo,
             repo_type="dataset",
@@ -737,15 +828,16 @@ class Hub:
             return path.read_bytes()
 
     @contextmanager
-    def _single_delete(self):
+    def _single_mutation(self, client=None):
         """Prevent HTTP retries and method-preserving redirects after a lost ACK."""
         if not self._native_sdk:
             yield
             return
         from requests.adapters import Retry
 
-        client = self.api.legacy
-        with self._delete_lock, ExitStack() as restore:
+        if client is None:
+            client = self.api.legacy
+        with self._mutation_lock, ExitStack() as restore:
             for session in (client._session, client._read_session):
                 restore.callback(
                     setattr, session, "max_redirects", session.max_redirects
@@ -759,7 +851,7 @@ class Hub:
             yield
 
     def delete_repo(self, repo):
-        with self._single_delete():
+        with self._single_mutation():
             self.api.delete_repo(repo_id=repo, repo_type="dataset")
 
     def delete_files(self, repo, paths):
@@ -778,7 +870,7 @@ class Hub:
         # Reuse its action builder and issue exactly one checked legacy commit.
         build = getattr(self.api.uploader, "_build_delete_operations", None)
         require(callable(build), "Unsupported SDK delete operation builder")
-        with self._single_delete():
+        with self._single_mutation():
             self.api.legacy.create_commit(
                 repo_id=repo,
                 repo_type="dataset",

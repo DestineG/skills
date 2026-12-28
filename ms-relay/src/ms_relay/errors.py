@@ -29,36 +29,53 @@ _RETRYABLE_CLASSES = {
     ErrorClass.TRANSIENT,
     ErrorClass.WAIT_TIMEOUT,
 }
-TEARDOWN_KEYS = frozenset(
-    {"cleanup_error", "cleanup_errors", "close_errors", "unreaped"}
-)
+_CLEANUP_KEYS = frozenset({"cleanup_error", "cleanup_errors", "close_errors"})
+TEARDOWN_KEYS = _CLEANUP_KEYS | {"unreaped"}
 
 
-def _unresolved_cleanup(data):
-    """Check teardown diagnostics retained in clean and per-site reports."""
+def _cleanup_reports(data):
+    """Inspect nested site, worker and rollback reports, including cycles."""
     pending, seen = [data], set()
     while pending:
         report = pending.pop()
-        if not isinstance(report, dict) or id(report) in seen:
+        if not isinstance(report, (dict, list, tuple)) or id(report) in seen:
             continue
         seen.add(id(report))
-        if report.get("unresolved_cleanup") or TEARDOWN_KEYS & report.keys():
-            return True
-        # Some aggregates retain only error_details(). A normally retryable
-        # class with retryable=False carries the same teardown restriction.
+        if isinstance(report, dict):
+            yield report
+            pending.extend(report.values())
+        else:
+            pending.extend(report)
+
+
+def cleanup_flags(exc, *, chained=True):
+    """Retain safety flags without copying arbitrary exception data into reports."""
+    flags = {}
+    errors = _exception_graph(exc) if chained else (exc,)
+    for error in errors:
+        if getattr(error, "unreaped", False) is True:
+            return {"unresolved_cleanup": True, "unreaped": True}
         if (
-            report.get("retryable") is False
-            and report.get("class") in _RETRYABLE_CLASSES
+            not isinstance(error, RelayError)
+            and getattr(error, "unresolved_cleanup", False) is True
         ):
-            return True
-        pending.extend(
-            report.get(key)
-            for key in ("clean", "error", "rollback", "confirmation_error")
-        )
-        sites = report.get("sites")
-        if isinstance(sites, dict):
-            pending.extend(sites.values())
-    return False
+            flags["unresolved_cleanup"] = True
+        for report in _cleanup_reports(getattr(error, "data", None)):
+            if report.get("unreaped"):
+                return {"unresolved_cleanup": True, "unreaped": True}
+            # Some aggregates retain only error_details(). A normally retryable
+            # class with retryable=False carries the same teardown restriction.
+            if (
+                report.get("unresolved_cleanup")
+                or _CLEANUP_KEYS & report.keys()
+                or (
+                    report.get("retryable") is False
+                    and isinstance(report.get("class"), str)
+                    and report["class"] in _RETRYABLE_CLASSES
+                )
+            ):
+                flags["unresolved_cleanup"] = True
+    return flags
 
 
 class RelayError(Exception):
@@ -70,7 +87,7 @@ class RelayError(Exception):
 
     @property
     def unresolved_cleanup(self):
-        return _unresolved_cleanup(self.data)
+        return bool(cleanup_flags(self, chained=False))
 
     @property
     def retryable(self):
@@ -152,6 +169,9 @@ _DENIAL = re.compile(
     r"|\b(?:must|(?:need|have|required) to)\s+(?:first\s+)?be\s+(?:logged|signed)[\s_-]*in\b"
     r"|\b(?:log|sign)[\s_-]*in(?:[\s_-]*required)?\b"
     r"|\b(?:needs?|requires?)[\s_-]*(?:log|sign)[\s_-]*in\b"
+    r"|\b(?:auth(?:entication)?|(?:logged|signed)[\s_-]*in)[\s_-]*required\b"
+    r"|\b(?:logged|signed)[\s_-]*in\s+users?\b"
+    r"|\b(?:is|was|may be|might be|could be)\s+(?:private|restricted)\b"
     r"|\baccess(?: to (?:this |the )?(?:private )?(?:datasets?|repositor(?:y|ies)|repos?|resources?|models?))?"
     r"(?: is| was| has been)?[\s_-]*restricted\b|\brestricted[\s_-]*access\b"
     r"|\bprivate (?:dataset|repository|repo) (?:access )?is restricted\b"
@@ -169,7 +189,7 @@ _MESSAGE_FIELD = re.compile(
     r"|(?:http)?status(?:code)?|(?:err(?:or)?)?type"
 )
 _DENIAL_FLAG = re.compile(
-    r"(?:is)?(?:(?:login|signin|auth|authentication)required"
+    r"(?:is)?(?:(?:login|signin|loggedin|signedin|auth|authentication)required"
     r"|(?:needs?|requires?)(?:login|signin|auth|authentication)|accessrestricted)"
 )
 
@@ -198,6 +218,11 @@ def _response_field(key):
     return str(key).casefold().replace("-", "").replace("_", "")
 
 
+def _canonical_code(value):
+    text = str(value).strip()
+    return _CODE_ALIASES.get(_response_field(text), text)
+
+
 def _response_codes(body):
     """Inspect response fields without treating echoed request URLs as denials."""
     pending, seen = [("error", body)], set()
@@ -211,9 +236,16 @@ def _response_codes(body):
                 pending.extend((_response_field(k), v) for k, v in value.items())
             else:
                 pending.extend((field, item) for item in value)
-        elif field in ("code", "errorcode") or (
-            field in ("error", "errors") and str(value).strip() in _NON_AUTH_CODES
+            continue
+        if field in ("code", "errorcode") or (
+            field in ("error", "errors", "type", "errortype")
+            and _canonical_code(value) in _BUSINESS_CODES
         ):
+            yield value
+        elif field in ("status", "statuscode", "httpstatus", "httpstatuscode") and (
+            re.fullmatch(r"[45]\d\d", str(value).strip())
+        ):
+            # Conflicting HTTP failures in an error envelope veto a 404.
             yield value
         elif _denial_field(field, value):
             # Free text only vetoes absence. Never authorize a fallback or
@@ -226,10 +258,11 @@ def structured_codes(exc):
     body = getattr(exc, "response_body", None)
     codes = [getattr(exc, "error_code", None), getattr(exc, "code", None)]
     codes.extend(_response_codes(body))
-    return {str(code).strip() for code in codes if code is not None}
+    return {_canonical_code(code) for code in codes if code is not None}
 
 
 AUTH_CODES = {"10010103009", "InvalidAuthentication"}
+_AUTH_REJECT_SIGNALS = AUTH_CODES | {"AuthenticationError", "E3001"}
 QUOTA_CODES = {
     "E3027",
     "QuotaLimitExceed",
@@ -268,6 +301,10 @@ _NON_AUTH_SIGNALS = {
     },
 }
 _NON_AUTH_CODES = set().union(*_NON_AUTH_SIGNALS.values())
+_BUSINESS_CODES = _NON_AUTH_CODES | _AUTH_REJECT_SIGNALS | {"401"}
+_CODE_ALIASES = {
+    _response_field(code): code for code in _BUSINESS_CODES if code[0].isalpha()
+}
 
 
 def _quota_exception(exc):
@@ -279,16 +316,27 @@ def quota_error(exc, *, chained=False):
     return any(_quota_exception(e) or QUOTA_CODES & structured_codes(e) for e in errors)
 
 
+def _explicit_auth_rejection(exc):
+    codes = structured_codes(exc)
+    response_status = getattr(getattr(exc, "response", None), "status_code", None)
+    return (
+        type(exc).__name__ in ("AuthenticationError", "InvalidAuthentication")
+        or str(response_status) == "401"
+        or "401" in codes
+        or bool(_AUTH_REJECT_SIGNALS & codes)
+    )
+
+
 def auth_rejected(exc):
     status = http_status(exc)
-    return status == 401 or (
-        status in (None, 400)
-        and not quota_error(exc)
-        and (
-            type(exc).__name__ in ("AuthenticationError", "InvalidAuthentication")
-            or bool(AUTH_CODES & structured_codes(exc))
-            or str(exc).strip().casefold() == "token rejected"
-        )
+    if status == 401:
+        return True
+    if status not in (None, 400, 403) or quota_error(exc):
+        return False
+    if status == 403 and _permission_result(exc, status, chained=True) != ExitCode.AUTH:
+        return False
+    return _explicit_auth_rejection(exc) or (
+        status != 403 and str(exc).strip().casefold() == "token rejected"
     )
 
 
@@ -355,6 +403,11 @@ def forbidden(exc, *, structured_only=False):
     return (
         _permission_result(exc, status, chained=True) == ExitCode.AUTH
         and classify_error(exc).exit_code == ExitCode.AUTH
+        and not any(
+            http_status(error, structured_only=True) == 401
+            or _explicit_auth_rejection(error)
+            for error in _exception_graph(exc)
+        )
     )
 
 
@@ -404,6 +457,21 @@ def integrity_failure(exc):
 
 
 def classify_error(exc, *, chained=True):
+    error = _classify_error(exc, chained=chained)
+    flags = cleanup_flags(exc, chained=chained)
+    if not flags:
+        return error
+    if flags.get("unreaped"):
+        if (error.data or {}).get("unreaped"):
+            return error
+    elif error.unresolved_cleanup:
+        return error
+    # A secondary diagnostic may later be classified with chained=False.
+    # Preserve the wrapper's own data and never add its causes' flags in place.
+    return RelayError(error.exit_code, str(error), data=dict(error.data or {}, **flags))
+
+
+def _classify_error(exc, *, chained):
     # A response close or SDK wrapper can mask the first, decisive failure.
     # Secondary diagnostics must not inherit that failure via __context__.
     data = exc.data if isinstance(exc, RelayError) else None
@@ -486,6 +554,11 @@ def record_cleanup(error, details):
 
 def check_teardown(error, failures):
     """After recording diagnostics, prioritize corruption and then Ctrl-C."""
+    for exc in failures:
+        flags = cleanup_flags(exc)
+        if flags.get("unreaped"):
+            error.data = dict(error.data or {}, **flags)
+            break
     if error.exit_code == ExitCode.INTEGRITY:
         return
     for exc in failures:

@@ -34,36 +34,53 @@ _RETRYABLE_CLASSES = {
     ErrorClass.TRANSIENT,
     ErrorClass.WAIT_TIMEOUT,
 }
-TEARDOWN_KEYS = frozenset(
-    {"cleanup_error", "cleanup_errors", "close_errors", "unreaped"}
-)
+_CLEANUP_KEYS = frozenset({"cleanup_error", "cleanup_errors", "close_errors"})
+TEARDOWN_KEYS = _CLEANUP_KEYS | {"unreaped"}
 
 
-def _unresolved_cleanup(data):
-    """Check teardown diagnostics retained in clean and per-site reports."""
+def _cleanup_reports(data):
+    """Inspect nested site, worker and rollback reports, including cycles."""
     pending, seen = [data], set()
     while pending:
         report = pending.pop()
-        if not isinstance(report, dict) or id(report) in seen:
+        if not isinstance(report, (dict, list, tuple)) or id(report) in seen:
             continue
         seen.add(id(report))
-        if report.get("unresolved_cleanup") or TEARDOWN_KEYS & report.keys():
-            return True
-        # Some aggregates retain only error_details(). A normally retryable
-        # class with retryable=False carries the same teardown restriction.
+        if isinstance(report, dict):
+            yield report
+            pending.extend(report.values())
+        else:
+            pending.extend(report)
+
+
+def cleanup_flags(exc, *, chained=True):
+    """Retain safety flags without copying arbitrary exception data into reports."""
+    flags = {}
+    errors = _exception_graph(exc) if chained else (exc,)
+    for error in errors:
+        if getattr(error, "unreaped", False) is True:
+            return {"unresolved_cleanup": True, "unreaped": True}
         if (
-            report.get("retryable") is False
-            and report.get("class") in _RETRYABLE_CLASSES
+            not isinstance(error, RelayError)
+            and getattr(error, "unresolved_cleanup", False) is True
         ):
-            return True
-        pending.extend(
-            report.get(key)
-            for key in ("clean", "error", "rollback", "confirmation_error")
-        )
-        sites = report.get("sites")
-        if isinstance(sites, dict):
-            pending.extend(sites.values())
-    return False
+            flags["unresolved_cleanup"] = True
+        for report in _cleanup_reports(getattr(error, "data", None)):
+            if report.get("unreaped"):
+                return {"unresolved_cleanup": True, "unreaped": True}
+            # Some aggregates retain only error_details(). A normally retryable
+            # class with retryable=False carries the same teardown restriction.
+            if (
+                report.get("unresolved_cleanup")
+                or _CLEANUP_KEYS & report.keys()
+                or (
+                    report.get("retryable") is False
+                    and isinstance(report.get("class"), str)
+                    and report["class"] in _RETRYABLE_CLASSES
+                )
+            ):
+                flags["unresolved_cleanup"] = True
+    return flags
 
 
 class RelayError(Exception):
@@ -75,7 +92,7 @@ class RelayError(Exception):
 
     @property
     def unresolved_cleanup(self):
-        return _unresolved_cleanup(self.data)
+        return bool(cleanup_flags(self, chained=False))
 
     @property
     def retryable(self):
@@ -156,6 +173,9 @@ _DENIAL = re.compile(
     r"|\b(?:must|(?:need|have|required) to)\s+(?:first\s+)?be\s+(?:logged|signed)[\s_-]*in\b"
     r"|\b(?:log|sign)[\s_-]*in(?:[\s_-]*required)?\b"
     r"|\b(?:needs?|requires?)[\s_-]*(?:log|sign)[\s_-]*in\b"
+    r"|\b(?:auth(?:entication)?|(?:logged|signed)[\s_-]*in)[\s_-]*required\b"
+    r"|\b(?:logged|signed)[\s_-]*in\s+users?\b"
+    r"|\b(?:is|was|may be|might be|could be)\s+(?:private|restricted)\b"
     r"|\baccess(?: to (?:this |the )?(?:private )?(?:datasets?|repositor(?:y|ies)|repos?|resources?|models?))?"
     r"(?: is| was| has been)?[\s_-]*restricted\b|\brestricted[\s_-]*access\b"
     r"|\bprivate (?:dataset|repository|repo) (?:access )?is restricted\b"
@@ -173,7 +193,7 @@ _MESSAGE_FIELD = re.compile(
     r"|(?:http)?status(?:code)?|(?:err(?:or)?)?type"
 )
 _DENIAL_FLAG = re.compile(
-    r"(?:is)?(?:(?:login|signin|auth|authentication)required"
+    r"(?:is)?(?:(?:login|signin|loggedin|signedin|auth|authentication)required"
     r"|(?:needs?|requires?)(?:login|signin|auth|authentication)|accessrestricted)"
 )
 
@@ -202,6 +222,11 @@ def _response_field(key):
     return str(key).casefold().replace("-", "").replace("_", "")
 
 
+def _canonical_code(value):
+    text = str(value).strip()
+    return _CODE_ALIASES.get(_response_field(text), text)
+
+
 def _response_codes(body):
     """Inspect response fields without treating echoed request URLs as denials."""
     pending, seen = [("error", body)], set()
@@ -215,9 +240,16 @@ def _response_codes(body):
                 pending.extend((_response_field(k), v) for k, v in value.items())
             else:
                 pending.extend((field, item) for item in value)
-        elif field in ("code", "errorcode") or (
-            field in ("error", "errors") and str(value).strip() in _NON_AUTH_CODES
+            continue
+        if field in ("code", "errorcode") or (
+            field in ("error", "errors", "type", "errortype")
+            and _canonical_code(value) in _BUSINESS_CODES
         ):
+            yield value
+        elif field in ("status", "statuscode", "httpstatus", "httpstatuscode") and (
+            re.fullmatch(r"[45]\d\d", str(value).strip())
+        ):
+            # Conflicting HTTP failures in an error envelope veto a 404.
             yield value
         elif _denial_field(field, value):
             # Free text only vetoes absence. Never authorize a fallback or
@@ -230,10 +262,11 @@ def structured_codes(exc):
     body = getattr(exc, "response_body", None)
     codes = [getattr(exc, "error_code", None), getattr(exc, "code", None)]
     codes.extend(_response_codes(body))
-    return {str(code).strip() for code in codes if code is not None}
+    return {_canonical_code(code) for code in codes if code is not None}
 
 
 AUTH_CODES = {"10010103009", "InvalidAuthentication"}
+_AUTH_REJECT_SIGNALS = AUTH_CODES | {"AuthenticationError", "E3001"}
 QUOTA_CODES = {
     "E3027",
     "QuotaLimitExceed",
@@ -270,6 +303,10 @@ _NON_AUTH_SIGNALS = {
     },
 }
 _NON_AUTH_CODES = set().union(*_NON_AUTH_SIGNALS.values())
+_BUSINESS_CODES = _NON_AUTH_CODES | _AUTH_REJECT_SIGNALS | {"401"}
+_CODE_ALIASES = {
+    _response_field(code): code for code in _BUSINESS_CODES if code[0].isalpha()
+}
 
 
 def _quota_exception(exc):
@@ -281,16 +318,27 @@ def quota_error(exc, *, chained=False):
     return any(_quota_exception(e) or QUOTA_CODES & structured_codes(e) for e in errors)
 
 
+def _explicit_auth_rejection(exc):
+    codes = structured_codes(exc)
+    response_status = getattr(getattr(exc, "response", None), "status_code", None)
+    return (
+        type(exc).__name__ in ("AuthenticationError", "InvalidAuthentication")
+        or str(response_status) == "401"
+        or "401" in codes
+        or bool(_AUTH_REJECT_SIGNALS & codes)
+    )
+
+
 def auth_rejected(exc):
     status = http_status(exc)
-    return status == 401 or (
-        status in (None, 400)
-        and not quota_error(exc)
-        and (
-            type(exc).__name__ in ("AuthenticationError", "InvalidAuthentication")
-            or bool(AUTH_CODES & structured_codes(exc))
-            or str(exc).strip().casefold() == "token rejected"
-        )
+    if status == 401:
+        return True
+    if status not in (None, 400, 403) or quota_error(exc):
+        return False
+    if status == 403 and _permission_result(exc, status, chained=True) != ExitCode.AUTH:
+        return False
+    return _explicit_auth_rejection(exc) or (
+        status != 403 and str(exc).strip().casefold() == "token rejected"
     )
 
 
@@ -357,6 +405,11 @@ def forbidden(exc, *, structured_only=False):
     return (
         _permission_result(exc, status, chained=True) == ExitCode.AUTH
         and classify_error(exc).exit_code == ExitCode.AUTH
+        and not any(
+            http_status(error, structured_only=True) == 401
+            or _explicit_auth_rejection(error)
+            for error in _exception_graph(exc)
+        )
     )
 
 
@@ -406,6 +459,21 @@ def integrity_failure(exc):
 
 
 def classify_error(exc, *, chained=True):
+    error = _classify_error(exc, chained=chained)
+    flags = cleanup_flags(exc, chained=chained)
+    if not flags:
+        return error
+    if flags.get("unreaped"):
+        if (error.data or {}).get("unreaped"):
+            return error
+    elif error.unresolved_cleanup:
+        return error
+    # A secondary diagnostic may later be classified with chained=False.
+    # Preserve the wrapper's own data and never add its causes' flags in place.
+    return RelayError(error.exit_code, str(error), data=dict(error.data or {}, **flags))
+
+
+def _classify_error(exc, *, chained):
     # A response close or SDK wrapper can mask the first, decisive failure.
     # Secondary diagnostics must not inherit that failure via __context__.
     data = exc.data if isinstance(exc, RelayError) else None
@@ -488,6 +556,11 @@ def record_cleanup(error, details):
 
 def check_teardown(error, failures):
     """After recording diagnostics, prioritize corruption and then Ctrl-C."""
+    for exc in failures:
+        flags = cleanup_flags(exc)
+        if flags.get("unreaped"):
+            error.data = dict(error.data or {}, **flags)
+            break
     if error.exit_code == ExitCode.INTEGRITY:
         return
     for exc in failures:
@@ -1702,7 +1775,7 @@ from contextlib import ExitStack, contextmanager
 from copy import copy
 from inspect import getattr_static, signature
 from threading import Lock
-from types import SimpleNamespace
+from types import MemberDescriptorType, SimpleNamespace
 from urllib.parse import unquote, urlsplit
 
 
@@ -1963,22 +2036,40 @@ class managed_hub:
         _close_hub(self.hub, primary, self.result)
 
 
+def _close_failures(exc):
+    if isinstance(exc, BaseExceptionGroup):
+        for member in exc.exceptions:
+            yield from _close_failures(member)
+    else:
+        yield exc
+
+
 def _close_hub(hub, primary, result):
     try:
         hub.close()
     except OPERATION_ERRORS as secondary:
         if primary is not None and not isinstance(primary, OPERATION_ERRORS):
             return  # Preserve process exit and generator shutdown.
-        if primary is None and result is None and not is_interrupted(secondary):
+        if (
+            primary is None
+            and result is None
+            and not isinstance(secondary, BaseExceptionGroup)
+            and not is_interrupted(secondary)
+        ):
             raise
-        error = classify_error(primary if primary is not None else secondary)
+        failures = list(_close_failures(secondary))
+        error = classify_error(primary if primary is not None else failures[0])
         if primary is None and result is not None:
             error.data = result
         elif error.data is None:
             error.data = {}
-        details = error_details(classify_error(secondary, chained=False))
-        error.data.setdefault("close_errors", []).append(dict(details, site=hub.site))
-        check_teardown(error, (secondary,))
+        for failure in failures:
+            details = error_details(classify_error(failure, chained=False))
+            error.data.setdefault("close_errors", []).append(
+                dict(details, site=hub.site)
+            )
+        # An SDK exception group can also have its own cause or context.
+        check_teardown(error, [*failures, secondary])
         if error is secondary:
             raise
         if error is not primary:
@@ -2036,9 +2127,9 @@ def _authenticate_hub(hub, probe):
     hub.user = user.username
 
 
-def _listing_fields(raw, *, code=8):
+def _repository_fields(raw, *, code=8, operation="listing"):
     """Match provider keys such as BlobId/blob_id and ETag/etag without data loss."""
-    require(isinstance(raw, dict), "Invalid repository listing", code)
+    require(isinstance(raw, dict), f"Invalid repository {operation}", code)
     fields = {}
     for key, value in raw.items():
         name = key.replace("_", "").replace("-", "").lower()
@@ -2046,16 +2137,38 @@ def _listing_fields(raw, *, code=8):
             name not in fields
             or type(fields[name]) is type(value)
             and fields[name] == value,
-            "Ambiguous repository listing",
+            f"Ambiguous repository {operation}",
             code,
         )
         fields[name] = value
     return fields
 
 
+def _successful_envelope(body):
+    return (
+        body.get("success", True) is True
+        and body.get("code", 200) in (200, "200")
+        and not body.get("error")
+        and not body.get("errors")
+        and str(body.get("errorcode", "")).strip().upper() in ("", "0", "OK")
+    )
+
+
+def _creation_confirmed(raw):
+    """Only an affirmative legacy ACK can establish exclusive creation."""
+    body = _repository_fields(raw, code=6, operation="creation")
+    if body.get("success") is not True or not _successful_envelope(body):
+        return False
+    data = body.get("data")
+    return data is None or (
+        isinstance(data, dict)
+        and _successful_envelope(_repository_fields(data, code=6, operation="creation"))
+    )
+
+
 def _listing_envelope(raw):
     """Both the response and its Data object can carry business failures."""
-    body = _listing_fields(raw, code=6)
+    body = _repository_fields(raw, code=6)
     code = body.get("code", 200)
     if str(code).strip() in AUTH_CODES | {
         "401",
@@ -2064,15 +2177,7 @@ def _listing_envelope(raw):
         "10020301011",
     }:
         raise RelayError(3, "Repository listing denied")
-    require(
-        body.get("success", True) is True
-        and code in (200, "200")
-        and not body.get("error")
-        and not body.get("errors")
-        and str(body.get("errorcode", "")).strip().upper() in ("", "0", "OK"),
-        "Repository listing failed",
-        6,
-    )
+    require(_successful_envelope(body), "Repository listing failed", 6)
     return body
 
 
@@ -2156,7 +2261,7 @@ def _dataset_entries(client, repo):
 
 
 def _listing_item(raw):
-    fields = _listing_fields(raw)
+    fields = _repository_fields(raw)
     size = fields.get("size")
     if isinstance(size, str) and size.isdecimal():
         size = int(size)
@@ -2169,7 +2274,7 @@ def _listing_item(raw):
         blob_id=fields.get("blobid"),
         etag=fields.get("etag"),
         oid=fields.get("oid"),
-        lfs=_listing_fields(lfs) if isinstance(lfs, dict) else lfs,
+        lfs=_repository_fields(lfs) if isinstance(lfs, dict) else lfs,
         revision=fields.get("revision"),
         commit_id=fields.get("commitid"),
         version_id=fields.get("versionid"),
@@ -2218,7 +2323,7 @@ class Hub:
         with ExitStack() as cleanup:
             cleanup.enter_context(managed_hub(self))
             self._native_sdk = self._spawnable and hasattr(self.api, "downloader")
-            self._delete_lock = Lock()
+            self._mutation_lock = Lock()
             if self._native_sdk:
                 _strict_sdk_downloads(self.api.downloader, on_integrity)
             self.set_timeout(timeout)
@@ -2236,24 +2341,42 @@ class Hub:
         if getattr_static(self.api, "close", None) is not None:
             self.api.close()
             return
-        with ExitStack() as cleanup:
-            for name in ("openapi", "legacy"):
-                cleanup.callback(self._close_client, name)
+        # ExitStack would chain later failures over earlier ones, losing the
+        # individual diagnostics and possibly the original interrupt.
+        failures = []
+        for name in ("legacy", "openapi"):
+            try:
+                client = self._cached_client(name)
+            except OPERATION_ERRORS as exc:
+                failures.append(exc)
+                continue
+            for session in ("_read_session", "_session"):
+                try:
+                    _close_session(client, session)
+                except OPERATION_ERRORS as exc:
+                    failures.append(exc)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup("Hub session close failures", failures)
 
-    def _close_client(self, name):
+    def _cached_client(self, name):
         # _site_api may fail before set_timeout binds either client. Inspect
         # cached clients only, since the public properties construct them lazily.
-        state = getattr(self.api, "__dict__", {})
         cache = "_" + name
-        client = vars(self).get(cache, state.get(name, state.get(cache)))
-        if client is None and cache not in state:
-            # Injected adapters can expose clients dynamically or through slots.
-            if isinstance(getattr_static(self.api, name, None), property):
-                return
-            client = getattr(self.api, name, None)
-        with ExitStack() as cleanup:
-            for session in ("_session", "_read_session"):
-                cleanup.callback(_close_session, client, session)
+        if cache in vars(self):
+            return vars(self)[cache]
+        cached = getattr_static(self.api, cache, None)
+        if isinstance(cached, MemberDescriptorType):
+            try:
+                return cached.__get__(self.api)
+            except AttributeError:
+                pass  # Uninitialized slot.
+        elif cached is not None and not isinstance(cached, property):
+            return cached
+        if isinstance(getattr_static(self.api, name, None), property):
+            return None
+        return getattr(self.api, name, None)
 
     def verify_repo(self, repo, visibility):
         info = self.api.get_repo(repo_id=repo, repo_type="dataset")
@@ -2276,13 +2399,52 @@ class Hub:
                 info.private == (visibility == "private"), "Contradictory visibility"
             )
 
+    def _create_dataset(self, repo, visibility):
+        options = {
+            "repo_id": repo,
+            "repo_type": "dataset",
+            "visibility": visibility,
+            "exist_ok": False,
+        }
+        if not getattr(self, "_native_sdk", False):
+            # Injected adapters may signal exclusive success by returning None.
+            result = self.api.create_repo(**options)
+            if isinstance(result, dict):
+                return _creation_confirmed(result)
+            return result is None or result is True
+
+        # SDK 0.7.3 discards Success/Code and can synthesize a RepoInfo from
+        # the request even for HTTP 200 + duplicate dataset + null Data.
+        # Observe only this call's raw creation response, before conversion.
+        client = self.api.legacy
+        api = copy(self.api)
+        api._legacy = copy(client)
+        acknowledgements = []
+
+        def request(method, path, **kwargs):
+            response = client._request(method, path, **kwargs)
+            if method == "POST" and path == "datasets":
+                content = getattr(response, "content", None)
+                body = (
+                    parse_json(content, code=6)
+                    if isinstance(content, bytes)
+                    else response.json()
+                )
+                acknowledgements.append(
+                    getattr(response, "status_code", None) in (200, 201)
+                    and "Content-Range" not in getattr(response, "headers", {})
+                    and _creation_confirmed(body)
+                )
+            return response
+
+        api._legacy._request = request
+        with self._single_mutation():
+            info = api.create_repo(**options)
+        return acknowledgements == [True] and getattr(info, "repo_id", None) == repo
+
     def prepare(self, repo, visibility):
-        # Never suppress conflicts. Only an exclusive creation can establish provenance.
-        created = True
         try:
-            self.api.create_repo(
-                repo_id=repo, repo_type="dataset", visibility=visibility, exist_ok=False
-            )
+            created = self._create_dataset(repo, visibility)
         except Exception as exc:
             if is_interrupted(exc):
                 raise
@@ -2296,7 +2458,9 @@ class Hub:
     def _definitive_rejection(exc):
         status = http_status(exc, structured_only=True)
         if status != 200:
-            return status in (400, 401, 403, 404, 422)
+            return status in (400, 401, 403, 404, 409, 412, 413, 422) and not getattr(
+                exc, "retryable", False
+            )
         # SDK 0.7.3 create_commit reports business rejections even on HTTP 200.
         # Require its explicit flag and no underlying transport failure.
         from modelscope_hub.errors import APIError
@@ -2311,29 +2475,31 @@ class Hub:
             and (body.get("Success") is False or body.get("success") is False)
         )
 
-    @staticmethod
-    def _tracked_upload(uploader, on_dispatch):
-        """Journal only when SDK 0.7.3 can publish the repository path."""
-        client = getattr(uploader, "_client", None)
-        commit = getattr(client, "create_commit", None)
+    def _tracked_upload(self, uploader, on_dispatch):
+        """Journal at the SDK commit boundary or the injected adapter's write."""
+        client, commit = None, self.api.upload_file
+        if self._native_sdk:
+            client = getattr(uploader, "_client", None)
+            commit = getattr(client, "create_commit", None)
         require(callable(commit), "Unsupported SDK upload commit hook")
         dispatched = False
 
         def dispatch(*args, **kwargs):
             nonlocal dispatched
-            if dispatched:
-                return commit(*args, **kwargs)
-            withdraw = on_dispatch()
-            dispatched = True
-            try:
-                return commit(*args, **kwargs)
-            except Exception as exc:
-                # A later rejection cannot rule out an earlier lost ACK.
-                # Only a newly journaled write supplies a withdrawal callback.
-                if withdraw is not None and Hub._definitive_rejection(exc):
-                    withdraw()
-                    dispatched = False
-                raise
+            with self._single_mutation(client):
+                withdraw = None if dispatched else on_dispatch()
+                dispatched = True
+                try:
+                    return commit(*args, **kwargs)
+                except Exception as exc:
+                    # A later rejection cannot rule out an earlier lost ACK.
+                    if withdraw is not None and self._definitive_rejection(exc):
+                        withdraw()
+                        dispatched = False
+                    raise
+
+        if not self._native_sdk:
+            return dispatch
 
         # Hashing, inline reads and LFS staging all precede create_commit.
         # Scope the hook to this call while sharing sessions and rate limits.
@@ -2351,10 +2517,8 @@ class Hub:
         uploader._create_repo_fn = None
         upload = self.api.upload_file
         require(callable(upload), "Unsupported SDK upload method")
-        if on_dispatch is not None and self._native_sdk:
+        if on_dispatch is not None:
             upload = self._tracked_upload(uploader, on_dispatch)
-        elif on_dispatch is not None:
-            on_dispatch()
         upload(
             repo_id=repo,
             repo_type="dataset",
@@ -2413,15 +2577,16 @@ class Hub:
             return path.read_bytes()
 
     @contextmanager
-    def _single_delete(self):
+    def _single_mutation(self, client=None):
         """Prevent HTTP retries and method-preserving redirects after a lost ACK."""
         if not self._native_sdk:
             yield
             return
         from requests.adapters import Retry
 
-        client = self.api.legacy
-        with self._delete_lock, ExitStack() as restore:
+        if client is None:
+            client = self.api.legacy
+        with self._mutation_lock, ExitStack() as restore:
             for session in (client._session, client._read_session):
                 restore.callback(
                     setattr, session, "max_redirects", session.max_redirects
@@ -2435,7 +2600,7 @@ class Hub:
             yield
 
     def delete_repo(self, repo):
-        with self._single_delete():
+        with self._single_mutation():
             self.api.delete_repo(repo_id=repo, repo_type="dataset")
 
     def delete_files(self, repo, paths):
@@ -2454,7 +2619,7 @@ class Hub:
         # Reuse its action builder and issue exactly one checked legacy commit.
         build = getattr(self.api.uploader, "_build_delete_operations", None)
         require(callable(build), "Unsupported SDK delete operation builder")
-        with self._single_delete():
+        with self._single_mutation():
             self.api.legacy.create_commit(
                 repo_id=repo,
                 repo_type="dataset",
@@ -2728,6 +2893,34 @@ def _probe_identity(resolved, budget, deadline, local, status):
             raise
 
 
+def _probe_teardown(error):
+    """Send only classifications and flags, never SDK cleanup messages or objects."""
+    if not error.unresolved_cleanup:
+        return {}
+
+    def details(item, message="Probe cleanup failed"):
+        code = ExitCode[item["class"]]
+        return {
+            "class": code.name,
+            "message": message,
+            "retryable": item.get("retryable") is True,
+        }
+
+    data = error.data or {}
+    report = {"unresolved_cleanup": True, "retryable": error.retryable}
+    if data.get("unreaped"):
+        report["unreaped"] = True
+    if "cleanup_error" in data:
+        report["cleanup_error"] = details(data["cleanup_error"])
+    if "cleanup_errors" in data:
+        report["cleanup_errors"] = [details(item) for item in data["cleanup_errors"]]
+    if "close_errors" in data:
+        report["close_errors"] = [
+            details(item, "Probe session close failed") for item in data["close_errors"]
+        ]
+    return report
+
+
 def _probe_worker(
     sender, resolved, budget, deadline, local=None, *, scratch=None, status=None
 ):
@@ -2746,34 +2939,29 @@ def _probe_worker(
                 # A wrapped interrupt must stop selection even with a healthy peer.
                 result = None, None, None, ()
             else:
-                # No SDK exceptions or close messages should cross the pipe.
-                close = (error.data or {}).get("close_errors", ())
-                codes = tuple(int(ExitCode[item["class"]]) for item in close)
-                result = int(error.exit_code), str(error), None, codes
+                result = int(error.exit_code), str(error), None, _probe_teardown(error)
         with suppress(OSError):  # The deadline may already have closed the receiver.
             sender.send(result)
 
 
 def _receive_probe(reader, site):
     try:
-        code, value, rtt, close_codes = reader.recv()
+        code, value, rtt, teardown = reader.recv()
     except (OSError, EOFError) as exc:
         if is_interrupted(exc):
             raise
         # Keep a control pipe EOF local to the probe transport.
-        code, value, rtt, close_codes = 6, "Probe connection lost", None, ()
+        code, value, rtt, teardown = 6, "Probe connection lost", None, {}
     if code is None:
         raise KeyboardInterrupt
     if not code:
         return value, rtt
-    error = RelayError(code, value)
-    if close_codes:
-        errors = []
-        for close_code in close_codes:
-            close = RelayError(close_code, "Probe session close failed")
-            errors.append(dict(error_details(close), site=site))
-        error.data = {"close_errors": errors}
-    raise error
+    data = dict(teardown or {})
+    if data.pop("retryable", True) is False:
+        data["unresolved_cleanup"] = True
+    for close in data.get("close_errors", ()):
+        close["site"] = site
+    raise RelayError(code, value, data=data or None)
 
 
 def _reap_step(operation, failures, *, timeout=None, fallback=None):
@@ -2793,36 +2981,54 @@ def _reap_step(operation, failures, *, timeout=None, fallback=None):
 
 def _stop_probe(process, failures):
     """Only a never-started or confirmed dead child can release its directory."""
-
-    def kill():
-        try:
-            process.kill()
-        except OSError as exc:
-            # The child can exit between the liveness check and kill().
-            if is_interrupted(exc) or integrity_failure(exc):
-                raise
-
     if _reap_step(lambda: process.pid is None, failures):
         return True
+    kill_errors, later = [], []
     if _reap_step(process.is_alive, failures, fallback=True):
-        _reap_step(kill, failures)
-    _reap_step(process.join, failures, timeout=5)
-    return not _reap_step(process.is_alive, failures, fallback=True)
+        _reap_step(process.kill, kill_errors)
+    _reap_step(process.join, later, timeout=5)
+    stopped = not _reap_step(process.is_alive, later, fallback=True)
+    # A child can exit between the liveness check and kill(). Only ignore
+    # that race after confirming the child is dead.
+    for exc in kill_errors:
+        if (
+            not stopped
+            or not isinstance(exc, OSError)
+            or is_interrupted(exc)
+            or integrity_failure(exc)
+        ):
+            failures.append(exc)
+    failures.extend(later)
+    return stopped
 
 
 def _reap_probe(process, scratch=None, primary=None):
     failures = []
-    stopped = _stop_probe(process, failures)
-    if stopped:
-        _reap_step(process.close, failures)
-        if scratch is not None:
-            _reap_step(lambda: shutil.rmtree(scratch), failures)
+    if not _stop_probe(process, failures):
+        prior = classify_error(primary).data if primary is not None else None
+        data = dict(prior or {}, unreaped=True)
+        error = RelayError(8, "Cannot stop site probe", data=data)
+        for failure in failures:
+            record_cleanup(error, error_details(classify_error(failure, chained=False)))
+        if integrity_failure(primary) or any(map(integrity_failure, failures)):
+            raise RelayError(7, "Probe integrity check failed", data=data) from primary
+        if is_interrupted(primary):
+            raise RelayError(1, "KeyboardInterrupt", data=data) from primary
+        if any(map(is_interrupted, failures)):
+            # Keep Ctrl-C visible to callers even if the interrupted kill failed.
+            error.__cause__ = primary
+            raise KeyboardInterrupt from error
+        raise error from primary
+    _reap_step(process.close, failures)
+    if scratch is not None:
+        scratch_errors = []
+        _reap_step(lambda: shutil.rmtree(scratch), scratch_errors)
+        if scratch_errors:
+            cleanup_failure(primary, *failures, *scratch_errors)
     for terminal in (integrity_failure, is_interrupted):
         for failure in failures:
             if terminal(failure):
                 raise failure
-    if not stopped:
-        raise RelayError(8, "Cannot stop site probe", data={"unreaped": True})
     if failures:
         cleanup_failure(primary, *failures)
 
@@ -2915,8 +3121,13 @@ def _reconcile_probes(statuses, primary):
     if integrity_failure(primary):
         return
     if _PROBE_INTEGRITY in codes:
-        raise RelayError(7, "Probe integrity check failed") from primary
+        data = primary.data if isinstance(primary, RelayError) else None
+        raise RelayError(7, "Probe integrity check failed", data=data) from primary
     if _PROBE_INTERRUPTED in codes and not is_interrupted(primary):
+        if isinstance(primary, RelayError) and primary.unresolved_cleanup:
+            interrupt = KeyboardInterrupt()
+            interrupt.__cause__ = primary
+            raise RelayError(1, "KeyboardInterrupt", data=primary.data) from interrupt
         raise KeyboardInterrupt from primary
 
 
@@ -2990,7 +3201,6 @@ def _probe_connections(config, candidates, budget, cleanup):
 
 def _probe_diagnostics(config, candidates, healthy, failures):
     sites = {}
-    close_errors = []
     for site in candidates:
         ok = site in healthy
         info = sites[site] = {
@@ -3006,9 +3216,10 @@ def _probe_diagnostics(config, candidates, healthy, failures):
         else:
             failure = failures[site]
             info["error"] = error_details(failure)
-            if close := (failure.data or {}).get("close_errors"):
-                info["close_errors"] = close
-                close_errors.extend(close)
+            if failure.unresolved_cleanup:
+                info["unresolved_cleanup"] = True
+                data = failure.data or {}
+                info.update({key: data[key] for key in TEARDOWN_KEYS & data.keys()})
     if not healthy:
         # Safety failures take priority. A transient failure on either site
         # makes a later retry useful even when the other rejected its token.
@@ -3020,9 +3231,16 @@ def _probe_diagnostics(config, candidates, healthy, failures):
             str(failures[candidates[0]]) if len(candidates) == 1 else "No healthy site"
         )
         data = {"sites": sites, "network": config.network}
-        if close_errors:
-            data["close_errors"] = close_errors
-        raise RelayError(code, message, data=data)
+        error = RelayError(code, message, data=data)
+        for info in sites.values():
+            if close := info.get("close_errors"):
+                data.setdefault("close_errors", []).extend(close)
+            if info.get("unreaped"):
+                data["unreaped"] = True
+            if "cleanup_error" in info:
+                for details in info.get("cleanup_errors", [info["cleanup_error"]]):
+                    record_cleanup(error, details)
+        raise error
     return sites
 
 
@@ -3486,21 +3704,21 @@ def _check_manifest_listing(control, raw, sha, tree, code):
     require(present(expected, tree), "Manifest listing contradicts readback", code)
 
 
-def _verify_remote_part(a, h, repo, p, tree, *, code, folder=None):
+def _verify_remote_part(a, h, repo, p, tree, *, code, folder=None, records=None):
     name = p["remote_path"]
     require(
         p["state"] == "uploaded" and valid_sha(p["sha256"]) and present(p, tree),
         f"Unconfirmed or changed remote part: {name}",
         code,
     )
-    if getattr(tree[name], "sha256", None):
+    if records is None and getattr(tree[name], "sha256", None):
         return
 
     # A part can exceed the manifest read limit. Hash a fresh download on disk.
     def readback():
         with _attempt_folder(folder) as tmp:
             disk_check(tmp, p["size_bytes"])
-            _download_with_stall_watchdog(
+            path = _download_with_stall_watchdog(
                 h,
                 repo,
                 name,
@@ -3510,6 +3728,8 @@ def _verify_remote_part(a, h, repo, p, tree, *, code, folder=None):
                 integrity_code=code,
                 range_workers=a.workers if a.cmd == "replicate" else None,
             )
+            if records is not None:
+                tar_pass(path, p, a.compress, records)
 
     retry(readback, a.retries)
 
@@ -3669,7 +3889,7 @@ def boilerplate(h, repo, items, retries):
 
 
 def record_boilerplate(a, h, loc, m, tree, created):
-    if created and loc["repo_mode"] == "ephemeral":
+    if created is True and loc["repo_mode"] == "ephemeral":
         baseline = boilerplate(h, loc["repo_id"], tree, a.retries)
         if baseline is not None:
             m["initial_boilerplate"] = baseline
@@ -3844,10 +4064,18 @@ def _upload_volumes(a, h, redactor, loc, m, sha, folder, sources):
                 stale.unlink()
     consumed = []
     ends = {}
+    records = None
     for f in m["files"]:
         if a.consume and f["relpath"] in sources:
             ends.setdefault(f["part_indices"][-1], []).append(f)
     for p in m["parts"]:
+        # Only a pinned receipt or this run's packer binds the archive digest
+        # to the source records. Check every member before consuming a resume.
+        check_members = (
+            p["state"] == "uploaded"
+            and p["members"]
+            and not (a.locator and a.locator[1])
+        )
         if p["state"] == "pending":
             with volume(folder, p, sources, m["compress"], a.consume) as (
                 path,
@@ -3864,9 +4092,18 @@ def _upload_volumes(a, h, redactor, loc, m, sha, folder, sources):
                 sha = checkpoint(a, h, redactor, loc, m)
         if group := ends.get(p["index"]):
             live = _files(h, repo, a.retries)
+            if check_members and records is None:
+                records = {f["relpath"]: f for f in m["files"]}
             for i in sorted({i for f in group for i in f["part_indices"]}):
                 _verify_remote_part(
-                    a, h, repo, m["parts"][i], live, code=7, folder=folder
+                    a,
+                    h,
+                    repo,
+                    m["parts"][i],
+                    live,
+                    code=7,
+                    folder=folder,
+                    records=records if check_members else None,
                 )
             raw = _read(h, repo, control, a.retries, sha)
             require(digest(raw) == sha, "Checkpoint changed", 7)
@@ -4404,11 +4641,11 @@ def _clean(a, h, loc, r, expected, result, mirror, snapshots):
 class _UnreapedDownload(RelayError):
     """Leave the private directory untouched if the OS cannot stop the child."""
 
+    unreaped = True
+
 
 def _unreaped(error):
-    return isinstance(error, _UnreapedDownload) or bool(
-        isinstance(error, RelayError) and error.data and error.data.get("unreaped")
-    )
+    return cleanup_flags(error).get("unreaped", False)
 
 
 def _only_cancelled(exc):
@@ -4416,6 +4653,7 @@ def _only_cancelled(exc):
         isinstance(exc, CancelledError)
         and not is_interrupted(exc)
         and not integrity_failure(exc)
+        and not cleanup_flags(exc)
     )
 
 
@@ -4513,6 +4751,10 @@ def _record_child_failure(status, exc):
     error = classify_error(exc)
     if is_interrupted(exc):
         status[3] = 1
+    if len(status) >= 6 and error.unresolved_cleanup:
+        status[4] = 1
+        if _unreaped(error):
+            status[5] = 1
     # A blocked close can leave the parent with only the first observation.
     if status[0] != ExitCode.INTEGRITY:
         status[0] = error.exit_code
@@ -4537,11 +4779,26 @@ def _download_temp_root(folder):
                 os.environ[name] = value
 
 
+def _publish_child_download(hub, repo, name, folder, part, status):
+    # Include our own hash pass in the bounded verification window.
+    try:
+        path = _receive_part(hub, repo, name, folder, part, 7)
+        exclusive_publish(path, folder / "verified")
+        _release_download_link(path)
+    except OPERATION_ERRORS as exc:
+        _record_child_failure(status, exc)
+        raise
+    finally:
+        # A watchdog kill during close must not look like an ordinary
+        # transport stall eligible for mirror failover.
+        status[1] = ExitCode.TRANSIENT
+
+
 def _download_child(settings, repo, name, folder, part, range_workers):
     # Spawn passes settings over a private pipe, never in argv or a temp file.
     # SDK diagnostics must not bypass the parent's redaction or JSON protocol.
     network, site, token, timeout = settings
-    status = part.get("_status", bytearray(4))
+    status = part.get("_status", bytearray(6))
 
     def mark_integrity():
         status[0] = ExitCode.INTEGRITY
@@ -4565,18 +4822,7 @@ def _download_child(settings, repo, name, folder, part, range_workers):
                     Hub(resolved, timeout, on_integrity=mark_integrity), {}
                 ) as hub,
             ):
-                # Include our own hash pass in the bounded verification window.
-                try:
-                    path = _receive_part(hub, repo, name, folder, part, 7)
-                    exclusive_publish(path, folder / "verified")
-                    _release_download_link(path)
-                except OPERATION_ERRORS as exc:
-                    _record_child_failure(status, exc)
-                    raise
-                finally:
-                    # A watchdog kill during close must not look like an
-                    # ordinary transport stall eligible for mirror failover.
-                    status[1] = ExitCode.TRANSIENT
+                _publish_child_download(hub, repo, name, folder, part, status)
             status[1] = 0
         except OPERATION_ERRORS as exc:
             data = _record_child_failure(status, exc)
@@ -4632,6 +4878,10 @@ def _child_error(status, exitcode, site, integrity_code):
     if status[2]:
         cleanup = RelayError(status[2], "Download cleanup failed")
         record_cleanup(error, error_details(cleanup))
+    if len(status) >= 6 and status[4]:
+        error.data = dict(error.data or {}, unresolved_cleanup=True)
+        if status[5]:
+            error.data["unreaped"] = True
     return error
 
 
@@ -4648,6 +4898,37 @@ def _merge_download_diagnostics(error, other):
         if error.data is None:
             error.data = {}
         error.data.setdefault("close_errors", []).extend(data["close_errors"])
+    if other.unresolved_cleanup and not error.unresolved_cleanup:
+        error.data = dict(error.data or {}, unresolved_cleanup=True)
+
+
+def _arbitrate_watchdog(download, watchdog):
+    """A local guardrail cannot be bypassed by switching download sites."""
+    if watchdog is None or _only_cancelled(watchdog):
+        return download
+    error, local = classify_error(download), classify_error(watchdog)
+    interrupted = is_interrupted(watchdog)
+    prefer_local = (
+        local.exit_code == ExitCode.INTEGRITY
+        or (interrupted and error.exit_code != ExitCode.INTEGRITY)
+        or (local.exit_code == ExitCode.GUARDRAIL and error.exit_code in (4, 5, 6))
+    )
+    if prefer_local:
+        data = dict(error.data or {}, download_error=error_details(error))
+        error = RelayError(local.exit_code, str(local), data=data)
+    elif interrupted:
+        # Preserve the interrupt as well as the higher-priority integrity error.
+        error = RelayError(error.exit_code, str(error), data=error.data)
+    if error is not local:
+        _merge_download_diagnostics(error, local)
+    error.data = dict(error.data or {}, watchdog_error=error_details(local))
+    if is_interrupted(download) and not interrupted and error is not download:
+        error.__cause__ = download
+    elif prefer_local or interrupted:
+        error.__cause__ = watchdog
+    elif error is not download:
+        error.__cause__ = download
+    return error
 
 
 def _monitor_process(process, monitor, message, status, site, folder, integrity_code):
@@ -4671,6 +4952,8 @@ def _monitor_process(process, monitor, message, status, site, folder, integrity_
     pid_errors, failures = [], []
     with _collect_download_error(pid_errors):
         may_have_started = process.pid is not None
+        if may_have_started and exitcode is None:
+            exitcode = process.exitcode
     with _collect_download_error(failures):
         if may_have_started:
             failures.extend(_reap_download(process))
@@ -4682,21 +4965,7 @@ def _monitor_process(process, monitor, message, status, site, folder, integrity_
     # integrity check or interrupt its session teardown.
     if any(status) or exitcode:
         child = _child_error(status, exitcode, site, integrity_code)
-        if integrity_failure(primary) or (
-            is_interrupted(primary) and not integrity_failure(child)
-        ):
-            error = classify_error(primary)
-            _merge_download_diagnostics(error, child)
-        else:
-            error = child
-            if primary is not None and not _only_cancelled(primary):
-                error.data = dict(
-                    error.data or {},
-                    watchdog_error=error_details(classify_error(primary)),
-                )
-        if primary is not None and error is not primary and not is_interrupted(error):
-            error.__cause__ = primary
-        primary = error
+        primary = _arbitrate_watchdog(child, primary)
     if failures:
         cleanup = classify_error(failures[0])
         if not (cleanup.data and "cleanup_error" in cleanup.data):
@@ -4759,8 +5028,8 @@ def _download_with_stall_watchdog(
     if isinstance(h, Hub) and h.worker is not None:
         # Never fork an SDK client or live locks from the pull thread pool.
         details = {key: part[key] for key in ("size_bytes", "sha256")}
-        # One writer: primary, close, staging cleanup, explicit interruption.
-        status = details["_status"] = multiprocessing.RawArray("B", 4)
+        # One writer: primary, close, cleanup, interrupt, unresolved, unreaped.
+        status = details["_status"] = multiprocessing.RawArray("B", 6)
         process = multiprocessing.get_context("spawn").Process(
             target=_download_child,
             args=(h.worker, repo_id, remote_path, folder, details, range_workers),
@@ -4781,26 +5050,16 @@ def _injected_failure(primary, watchdog):
     if primary is None or (
         isinstance(primary, OSError)
         and not is_interrupted(primary)
+        and not cleanup_flags(primary)
         and classify_error(primary).exit_code == 1
     ):
         if not is_interrupted(watchdog):
             return watchdog
-        primary = watchdog
-    if _only_cancelled(watchdog):
-        return primary
-    error = classify_error(primary)
-    error.data = dict(
-        error.data or {}, watchdog_error=error_details(classify_error(watchdog))
-    )
-    if is_interrupted(watchdog):
-        if error.exit_code == ExitCode.INTEGRITY:
-            error = RelayError(7, str(error), data=error.data)
-        else:
-            error = RelayError(1, "KeyboardInterrupt", data=error.data)
-        error.__cause__ = watchdog
-    elif error is not primary:
-        error.__cause__ = primary
-    return error
+        error = classify_error(watchdog)
+        if error is not watchdog:
+            error.__cause__ = watchdog
+        return error
+    return _arbitrate_watchdog(primary, watchdog)
 
 
 def _injected_download(
@@ -5136,7 +5395,7 @@ def _pull_parts(a, h, m, stage, paths, attempt):
         _run_part_workers(a.workers, paths, get, cancelled, interrupted=interrupted)
     except BaseException as exc:
         # Preserve v1's resumable cache on ordinary download failures.
-        cleanup = isinstance(exc, RelayError) and exc.unresolved_cleanup
+        cleanup = cleanup_flags(exc)
         if not a.keep_staging and (
             attempt
             or cleanup
@@ -5294,9 +5553,13 @@ def _empty_target(a, dst, loc, visibility):
                 return {}  # A new target repository need not exist yet.
             raise
     tree = _files(dst, repo, a.retries)
+    required = (prefix + "manifest.json", prefix + "data")
     require(
-        prefix + "manifest.json" not in tree
-        and not any(n.startswith(prefix + "data/") for n in tree),
+        not any(
+            name == path or name.startswith(path + "/") or path.startswith(name + "/")
+            for name in tree
+            for path in required
+        ),
         "Target transfer already exists",
     )
     return tree
@@ -5485,6 +5748,7 @@ class _ReplicaInventory:
 
     def __init__(self, prefix):
         self.prefix = prefix
+        self.created = False
         self.known = {}
         self.changed = False
         self.written = {}
@@ -5581,7 +5845,6 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
     verified = _check_split_sources(a, src, original, stage, secrets)
     records = {f["relpath"]: f for f in m["files"]}
     inventory = _ReplicaInventory(m["remote_prefix"])
-    created = False
 
     def check(path, source):
         _check_volume(path, source, original, secrets, records, verified)
@@ -5590,10 +5853,10 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
         return checkpoint(a, dst, redactor, loc, m, inventory=inventory)
 
     try:
-        created = dst.prepare(repo, m["visibility"])
+        inventory.created = dst.prepare(repo, m["visibility"]) is True
         tree = _empty_target(a, dst, loc, m["visibility"])
         inventory.known = tree_snapshot(tree, m["remote_prefix"])
-        record_boilerplate(a, dst, loc, m, tree, created)
+        record_boilerplate(a, dst, loc, m, tree, inventory.created)
         sha = publish()
         for p in m["parts"]:
             _copy_part(a, src, dst, original, p, m, stage, inventory, check)
@@ -5616,7 +5879,7 @@ def _replicate_locked(a, redactor, src, dst, original, loc, m, stage, secrets):
     error = classify_error(primary)
     rollback = {"repo_deleted": False, "files_deleted": False}
     error.data = dict(error.data or {}, target=loc, rollback=rollback)
-    if created or inventory.manifests:
+    if inventory.created or inventory.manifests:
         try:
             _rollback(a, dst, m, stage, inventory, rollback)
         except OPERATION_ERRORS as cleanup:
@@ -5651,7 +5914,7 @@ def _rollback(a, dst, m, stage, inventory, result):
     )
     drop = False
     baseline = m.get("initial_boilerplate")
-    if baseline is not None and m["repo_mode"] == "ephemeral":
+    if inventory.created and baseline is not None and m["repo_mode"] == "ephemeral":
         initial = {b["path"]: tree[b["path"]] for b in baseline}
         plan.baseline = boilerplate(dst, repo, initial, a.retries)
         require(
