@@ -97,12 +97,17 @@ def test_force_orphans(cli, store):
     extra = {
         "data/parts/a[bc].part": b"x",
         "README.md": b"keep",
-        "data/parts/../000000.part": b"keep",
+        "data/parts/nested/000000.part": b"keep",
     }
     store.data.update(extra)
     args = ("clean", REPO, "--force-no-manifest")
     cli(*args, "--yes", rc=8)
     cli(*args, "--endpoint", "cn", rc=8)
+    invalid = "data/parts/../000000.part"
+    store.data[invalid] = b"keep"
+    cli(*args, "--endpoint", "cn", "--yes", "--retries", 0, rc=6)
+    store.api.delete_files.assert_not_called()
+    assert store.data.pop(invalid) == b"keep"
 
     def partial(**kw):
         if len(kw["file_paths"]) > 1:

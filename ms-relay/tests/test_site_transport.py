@@ -1,11 +1,12 @@
 """Exercise the real SDK through requests, stopping before network I/O."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 from urllib.parse import quote
 
 import pytest
 import requests
-from conftest import REPO, TOKEN, TOKENS
+from conftest import REPO, TOKEN, TOKENS, assert_sessions_closed
 from modelscope_hub.constants import API_MAX_RETRIES
 from modelscope_hub.errors import HubError
 
@@ -48,6 +49,53 @@ def test_requires_concrete_site_before_sdk_creation(store, invalid):
     with pytest.raises(RelayError):
         Hub(invalid, 10)
     assert store.calls == []
+
+
+def test_partial_sdk_setup_closes_openapi_without_reconstructing_legacy(monkeypatch):
+    # Leave the installed HubApi's lazy properties in place.
+    client = SimpleNamespace(_session=Mock(), _read_session=Mock())
+    openapi = Mock(return_value=client)
+    legacy = Mock(side_effect=PermissionError("legacy initialization failed"))
+    monkeypatch.setattr("modelscope_hub.api.OpenAPIClient", openapi)
+    monkeypatch.setattr("modelscope_hub.api.LegacyClient", legacy)
+    with pytest.raises(RelayError) as caught:
+        Hub(ResolvedSite("cn", TOKEN, "direct"), 10)
+    assert caught.value.exit_code == 8
+    openapi.assert_called_once()
+    legacy.assert_called_once()
+    client._session.close.assert_called_once_with()
+    client._read_session.close.assert_called_once_with()
+
+
+def test_direct_client_attributes_close_independently(monkeypatch):
+    def client():
+        return SimpleNamespace(_session=Mock(), _read_session=Mock())
+
+    api = SimpleNamespace(openapi=client(), legacy=client())
+    api.legacy._read_session.close.side_effect = TimeoutError
+    monkeypatch.setattr("modelscope_hub.api.HubApi", lambda **kwargs: api)
+    hub = Hub(ResolvedSite("cn", TOKEN, "direct"), 10)
+    with pytest.raises(TimeoutError):
+        hub.close()
+    assert_sessions_closed(api)
+
+
+def test_injected_client_is_closed_even_when_other_property_fails(monkeypatch):
+    build = Mock(side_effect=PermissionError("openapi initialization failed"))
+
+    class PartialApi:
+        @property
+        def openapi(self):
+            return build()
+
+    api = PartialApi()
+    api.legacy = SimpleNamespace(_session=Mock(), _read_session=Mock())
+    monkeypatch.setattr("modelscope_hub.api.HubApi", lambda **kwargs: api)
+    with pytest.raises(PermissionError):
+        Hub(ResolvedSite("cn", TOKEN, "direct"), 10)
+    build.assert_called_once()
+    api.legacy._session.close.assert_called_once_with()
+    api.legacy._read_session.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize("mode", ["env", "direct"])

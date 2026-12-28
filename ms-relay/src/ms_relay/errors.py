@@ -124,7 +124,8 @@ class SecretRedactor:
                 self.check(v)
 
 
-_URL = re.compile(r"""(?i)https?://[^\s<>"']+""")
+# The SDK's default "HTTP 404 on GET /..." message echoes a relative URL.
+_URL = re.compile(r"""(?i)(?:https?://|\b(?:GET|HEAD|DELETE)\s+/)[^\s<>"']+""")
 
 
 def http_status(exc, *, structured_only=False):
@@ -148,7 +149,12 @@ _DENIAL = re.compile(
     r"|\b(?:denied|permissions?|authenticat(?:e|ion)|authori[sz]ation|quota)\b"
     r"|forbidden|(?:un|(?:not|n['’]t)[\s_-]*)authori[sz]ed|invalid[\s_-]*authentication"
     r"|not[\s_-]*(?:logged|signed)[\s_-]*in|unauthenticated"
-    r"|\b(?:log|sign)[\s_-]*in\b"
+    r"|\b(?:must|(?:need|have|required) to)\s+(?:first\s+)?be\s+(?:logged|signed)[\s_-]*in\b"
+    r"|\b(?:log|sign)[\s_-]*in(?:[\s_-]*required)?\b"
+    r"|\b(?:needs?|requires?)[\s_-]*(?:log|sign)[\s_-]*in\b"
+    r"|\baccess(?: to (?:this |the )?(?:private )?(?:datasets?|repositor(?:y|ies)|repos?|resources?|models?))?"
+    r"(?: is| was| has been)?[\s_-]*restricted\b|\brestricted[\s_-]*access\b"
+    r"|\bprivate (?:dataset|repository|repo) (?:access )?is restricted\b"
     r"|(?:invalid|expired) (?:(?:access|api) )?(?:token|credentials?)"
     r"|\b(?:token|credentials?)(?: is| was| are| were)? (?:invalid|rejected|expired)"
     r"|(?:no|insufficient|(?:not|n['’]t)\s+have(?: sufficient)?)[\s_-]*(?:permissions?|access)"
@@ -160,12 +166,32 @@ _DENIAL = re.compile(
 )
 _MESSAGE_FIELD = re.compile(
     r"errors?|(?:err(?:or)?|status)?(?:message|msg|detail|reason|description)s?"
-    r"|(?:http)?status(?:code)?"
+    r"|(?:http)?status(?:code)?|(?:err(?:or)?)?type"
+)
+_DENIAL_FLAG = re.compile(
+    r"(?:is)?(?:(?:login|signin|auth|authentication)required"
+    r"|(?:needs?|requires?)(?:login|signin|auth|authentication)|accessrestricted)"
 )
 
 
 def _denial_message(value):
     return _DENIAL.search(_URL.sub("", str(value)))
+
+
+def _denial_field(field, value):
+    if _DENIAL_FLAG.fullmatch(field):
+        return str(value).strip().casefold() in {"true", "yes", "1"}
+    if field in {
+        "loggedin",
+        "isloggedin",
+        "signedin",
+        "issignedin",
+        "authenticated",
+        "isauthenticated",
+        "hasaccess",
+    }:
+        return str(value).strip().casefold() in {"false", "no", "0"}
+    return _MESSAGE_FIELD.fullmatch(field) and _denial_message(value)
 
 
 def _response_field(key):
@@ -186,10 +212,10 @@ def _response_codes(body):
             else:
                 pending.extend((field, item) for item in value)
         elif field in ("code", "errorcode") or (
-            field in ("error", "errors") and str(value).strip() in QUOTA_CODES
+            field in ("error", "errors") and str(value).strip() in _NON_AUTH_CODES
         ):
             yield value
-        elif _MESSAGE_FIELD.fullmatch(field) and _denial_message(value):
+        elif _denial_field(field, value):
             # Free text only vetoes absence. Never authorize a fallback or
             # classify credentials or quota from a substring in a message.
             yield "OperationNotAllowed"
@@ -214,6 +240,34 @@ QUOTA_CODES = {
     "InsufficientStorage",
     "空间不足",
 }
+# The SDK decodes business codes before consulting a generic 4xx status.
+# Wrappers may preserve only the exception name, SDK code or server code.
+_NON_AUTH_SIGNALS = {
+    ExitCode.UNAVAILABLE: QUOTA_CODES
+    | {
+        "InvalidParameter",
+        "InputParameterError",
+        "E3021",
+        "AlreadyExistsError",
+        "DuplicateEntity",
+        "E3026",
+        "10020101001",
+        "10010101001",
+        "10010202004",
+    },
+    ExitCode.NOT_FOUND: {"NotExistError", "ResourceNotFound", "E3020"},
+    ExitCode.TRANSIENT: {
+        "RateLimitError",
+        "RateLimitExceed",
+        "RateLimitExceeded",
+        "E1021",
+        "ServerError",
+        "ServiceUnavailable",
+        "InternalServerError",
+        "E1002",
+    },
+}
+_NON_AUTH_CODES = set().union(*_NON_AUTH_SIGNALS.values())
 
 
 def _quota_exception(exc):
@@ -266,21 +320,40 @@ def _absence_result(exc):
     return status == 404 or type(exc).__name__ == "NotExistError"
 
 
-def _permission_denied(exc, status):
+def _permission_result(exc, status, *, chained):
     if status == 404 or (status is not None and status >= 500):
-        return False
-    return (
+        return None
+    if not (
         status == 403
         or type(exc).__name__ == "PermissionDeniedError"
         or (status in (None, 400) and "10020301011" in structured_codes(exc))
-    )
+    ):
+        return None
+    # A contradictory SDK failure must never authorize file deletion.
+    signals = set()
+    errors = _exception_graph(exc) if chained else (exc,)
+    for error in errors:
+        if _quota_exception(error):
+            return ExitCode.UNAVAILABLE
+        codes = structured_codes(error)
+        kind = type(error).__name__
+        # InvalidParameter is also the SDK's default for *any* HTTP 400.
+        # Preserve the explicit legacy permission code on that response.
+        if status == 400 and error is exc and kind == "InvalidParameter":
+            codes.discard("E3021")
+        else:
+            signals.add(kind)
+        signals.update(codes)
+    for code, names in _NON_AUTH_SIGNALS.items():
+        if names & signals:
+            return code
+    return ExitCode.AUTH
 
 
 def forbidden(exc, *, structured_only=False):
     status = http_status(exc, structured_only=structured_only)
     return (
-        _permission_denied(exc, status)
-        and not quota_error(exc, chained=True)
+        _permission_result(exc, status, chained=True) == ExitCode.AUTH
         and classify_error(exc).exit_code == ExitCode.AUTH
     )
 
@@ -355,10 +428,12 @@ def _error_code(exc, s, *, chained):
     kind = type(exc).__name__
     if _is_integrity_error(exc):
         return 7
-    denied = _permission_denied(exc, s)
-    if quota_error(exc, chained=chained and denied):
+    permission = _permission_result(exc, s, chained=chained)
+    if permission is not None:
+        return permission
+    if quota_error(exc):
         return 4
-    if denied or auth_rejected(exc):
+    if auth_rejected(exc):
         return 3
     if s == 404 or kind == "NotExistError":
         return 5

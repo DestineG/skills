@@ -42,7 +42,7 @@ from .guardrails import (
     output_path,
     scan,
 )
-from .hub import Hub, managed_hub, retry
+from .hub import Hub, check_listing_path, managed_hub, retry
 from .manifest import (
     Manifest,
     auto_mode,
@@ -734,26 +734,33 @@ def _file_snapshot(item):
     )
 
 
-def _strong_identifier(value):
-    # Keep opaque IDs intact in snapshots, but never trust weak or malformed tags.
-    if not isinstance(value, str) or value.lower().startswith("w/"):
+def _strong_identifier(value, *, etag=True):
+    # Keep all metadata in snapshots, but only trust bare IDs shaped like digests.
+    if not isinstance(value, str):
         return False
-    if value.startswith('"') and value.endswith('"'):
-        value = value[1:-1]
-    # Visible ASCII except the double quote that delimits a quoted tag.
-    return bool(re.fullmatch(r"[!#-~]+", value))
+    if len(value) in (32, 40, 64) and re.fullmatch(r"[0-9a-fA-F]+", value):
+        return True
+    # Strong entity tags are quoted. Exclude empty, wildcard and weak tags.
+    return etag and value != '"*"' and bool(re.fullmatch(r'"[!#-~]+"', value))
 
 
 def _needs_readback(item):
     # A repository revision alone does not identify an individual object.
-    sha, *identifiers = _object_ids(item)
+    sha, blob, etag, oid, lfs_oid = _object_ids(item)
     if isinstance(sha, str) and valid_sha(sha.lower()):
         return False
-    return not any(_strong_identifier(value) for value in identifiers)
+    return not _strong_identifier(etag) and not any(
+        _strong_identifier(value, etag=False) for value in (blob, oid, lfs_oid)
+    )
 
 
 def tree_snapshot(tree, prefix):
-    return {n: _file_snapshot(item) for n, item in tree.items() if n.startswith(prefix)}
+    snapshot = {}
+    for name, item in tree.items():
+        check_listing_path(name)
+        if name.startswith(prefix):
+            snapshot[name] = _file_snapshot(item)
+    return snapshot
 
 
 @dataclass

@@ -11,7 +11,7 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass, replace
 from multiprocessing.connection import wait as wait_probes
 
-from .config import SITES, new_id
+from .config import SITES, ResolvedSite, new_id
 from .errors import (
     OPERATION_ERRORS,
     ExitCode,
@@ -473,9 +473,17 @@ def _reconcile_probes(statuses, primary):
         raise KeyboardInterrupt from primary
 
 
+@dataclass(frozen=True)
+class _ProbeReply:
+    resolved: ResolvedSite
+    local: _LocalProbe | None
+    user: str
+    rtt_s: float
+
+
 def _collect_probes(config, candidates, budget, waiting, cleanup):
     deadline = time.monotonic() + budget
-    pending, replies, failures = {}, [], {}
+    pending, replies, failures = {}, {}, {}
     threads, statuses = [], []
     # LIFO: cancel clients and reap processes, join threads, then read statuses.
     waiting.push(lambda _, exc, tb: _reconcile_probes(statuses, exc))
@@ -505,7 +513,7 @@ def _collect_probes(config, candidates, budget, waiting, cleanup):
             # Hold a successful client through cancellation of its peers.
             # The caller closes it if reconciliation aborts selection.
             cleanup.enter_context(local.owner.pop_all())
-        replies.append((resolved, local, user, rtt))
+        replies[resolved.site] = _ProbeReply(resolved, local, user, rtt)
     for resolved, _ in pending.values():
         failures[resolved.site] = RelayError(6, "Probe timed out")
     return replies, failures
@@ -513,19 +521,24 @@ def _collect_probes(config, candidates, budget, waiting, cleanup):
 
 def _probe_connections(config, candidates, budget, cleanup):
     """Promote clients only after every worker's terminal status is checked."""
+    sites = None
+    try:
+        with ExitStack() as waiting:
+            replies, failures = _collect_probes(
+                config, candidates, budget, waiting, cleanup
+            )
+            # Authentication results remain useful even when reaping fails.
+            sites = _probe_diagnostics(config, candidates, replies, failures)
+    except RelayError as error:
+        if sites is not None:
+            error.data = dict(error.data or {}, sites=sites, network=config.network)
+        raise
     healthy = {}
-    with ExitStack() as waiting:
-        replies, failures = _collect_probes(
-            config, candidates, budget, waiting, cleanup
-        )
-        if not replies:
-            # Preserve the primary diagnostics if closing a cancelled client fails.
-            _probe_diagnostics(config, candidates, healthy, failures)
-    for resolved, local, user, rtt in replies:
-        h = _promote_probe(resolved, local, budget, cleanup)
-        h.user, h.rtt_s = user, rtt
-        healthy[h.site] = h
-    return healthy, _probe_diagnostics(config, candidates, healthy, failures)
+    for site, reply in replies.items():
+        h = _promote_probe(reply.resolved, reply.local, budget, cleanup)
+        h.user, h.rtt_s = reply.user, reply.rtt_s
+        healthy[site] = h
+    return healthy, sites
 
 
 def _probe_diagnostics(config, candidates, healthy, failures):

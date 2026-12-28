@@ -5,7 +5,7 @@ import tempfile
 import time
 from contextlib import ExitStack, contextmanager
 from copy import copy
-from inspect import signature
+from inspect import getattr_static, signature
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
@@ -501,6 +501,25 @@ def _listing_item(raw):
     )
 
 
+def check_listing_path(path):
+    # Normalizing an alias could hide a surviving file or an occupied prefix.
+    require(
+        isinstance(path, str)
+        and path.strip()
+        and "\\" not in path
+        and "\x00" not in path
+        and all(part not in ("", ".", "..") for part in path.split("/")),
+        "Invalid repository listing path",
+        6,
+    )
+
+
+def _close_session(client, name):
+    close = getattr(getattr(client, name, None), "close", None)
+    if close:
+        close()
+
+
 class Hub:
     def __init__(self, resolved: ResolvedSite, timeout, *, on_integrity=None):
         try:
@@ -530,22 +549,35 @@ class Hub:
             cleanup.pop_all()
 
     def set_timeout(self, timeout):
-        self.api.openapi._timeout = self.api.legacy._timeout = (timeout, timeout)
+        self._openapi = self.api.openapi
+        self._legacy = self.api.legacy
+        self._openapi._timeout = self._legacy._timeout = (timeout, timeout)
         r = self._resolved
         self.worker = (r.network, r.site, r.token, timeout) if self._spawnable else None
 
     def close(self):
         """Release all HTTP sessions, including each client's read-only pool."""
-        close = getattr(self.api, "close", None)
-        if close:
-            close()
+        if getattr_static(self.api, "close", None) is not None:
+            self.api.close()
             return
         with ExitStack() as cleanup:
-            for client in (self.api.openapi, self.api.legacy):
-                for name in ("_session", "_read_session"):
-                    close = getattr(getattr(client, name, None), "close", None)
-                    if close:
-                        cleanup.callback(close)
+            for name in ("openapi", "legacy"):
+                cleanup.callback(self._close_client, name)
+
+    def _close_client(self, name):
+        # _site_api may fail before set_timeout binds either client. Inspect
+        # cached clients only, since the public properties construct them lazily.
+        state = getattr(self.api, "__dict__", {})
+        cache = "_" + name
+        client = vars(self).get(cache, state.get(name, state.get(cache)))
+        if client is None and cache not in state:
+            # Injected adapters can expose clients dynamically or through slots.
+            if isinstance(getattr_static(self.api, name, None), property):
+                return
+            client = getattr(self.api, name, None)
+        with ExitStack() as cleanup:
+            for session in ("_session", "_read_session"):
+                cleanup.callback(_close_session, client, session)
 
     def verify_repo(self, repo, visibility):
         info = self.api.get_repo(repo_id=repo, repo_type="dataset")
@@ -585,6 +617,25 @@ class Hub:
         return created
 
     @staticmethod
+    def _definitive_rejection(exc):
+        status = http_status(exc, structured_only=True)
+        if status != 200:
+            return status in (400, 401, 403, 404, 422)
+        # SDK 0.7.3 create_commit reports business rejections even on HTTP 200.
+        # Require its explicit flag and no underlying transport failure.
+        from modelscope_hub.errors import APIError
+
+        body = getattr(exc, "response_body", None)
+        return (
+            isinstance(exc, APIError)
+            and exc.__cause__ is None
+            and exc.__context__ is None
+            and not exc.retryable
+            and isinstance(body, dict)
+            and (body.get("Success") is False or body.get("success") is False)
+        )
+
+    @staticmethod
     def _tracked_upload(uploader, on_dispatch):
         """Journal only when SDK 0.7.3 can publish the repository path."""
         client = getattr(uploader, "_client", None)
@@ -603,8 +654,7 @@ class Hub:
             except Exception as exc:
                 # A later rejection cannot rule out an earlier lost ACK.
                 # Only a newly journaled write supplies a withdrawal callback.
-                status = http_status(exc, structured_only=True)
-                if withdraw is not None and status in (400, 401, 403, 404, 422):
+                if withdraw is not None and Hub._definitive_rejection(exc):
                     withdraw()
                     dispatched = False
                 raise
@@ -651,11 +701,7 @@ class Hub:
             if isinstance(item, dict):
                 item = _listing_item(item)
             path = getattr(item, "path", None)
-            require(
-                isinstance(path, str) and path.strip(),
-                "Invalid repository listing path",
-                6,
-            )
+            check_listing_path(path)
             require(path not in seen, "Ambiguous repository listing")
             seen.add(path)
             if item.type != "tree":

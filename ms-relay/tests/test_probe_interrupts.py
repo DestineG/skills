@@ -127,6 +127,40 @@ def test_probe_timeout_keeps_site_diagnostics_on_scratch_cleanup_failure(
     remove.assert_called_once_with(scratch)
 
 
+def test_mixed_probe_results_survive_scratch_cleanup_failure(
+    automatic_config, monkeypatch
+):
+    replies = {"cn": (3, "Token rejected", None, ()), "ai": (0, "bob", 0.012, ())}
+
+    def process(*, target, args, kwargs):
+        sender, resolved, *_ = args
+        child = Mock(pid=42)
+        child.start.side_effect = lambda: sender.send(replies[resolved.site])
+        child.is_alive.return_value = False
+        return child
+
+    context = Mock(Process=process)
+    monkeypatch.setattr(routing, "_use_local_probe", lambda: False)
+    monkeypatch.setattr(routing.multiprocessing, "get_context", lambda _: context)
+    remove = Mock(side_effect=[PermissionError("private scratch detail"), None])
+    monkeypatch.setattr(routing.shutil, "rmtree", remove)
+    promote = Mock(wraps=routing._promote_probe)
+    monkeypatch.setattr(routing, "_promote_probe", promote)
+    with pytest.raises(RelayError) as caught:
+        routing.probe_ranked(automatic_config, SITES, 2)
+    error = caught.value
+    assert error.exit_code == 8 and not error.retryable
+    assert error.data["cleanup_error"]["class"] == "GUARDRAIL"
+    assert error.data["network"] == automatic_config.network
+    sites = error.data["sites"]
+    assert not sites["cn"]["ok"] and sites["cn"]["error"]["class"] == "AUTH"
+    assert sites["ai"]["ok"] and sites["ai"]["authenticated"]
+    assert sites["ai"]["username"] == "bob" and sites["ai"]["rtt_ms"] == 12
+    assert "private" not in repr(error.data)
+    assert remove.call_count == 2
+    promote.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "failure,expected",
     [

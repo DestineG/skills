@@ -61,7 +61,9 @@ def test_files_only_preflight_locks_action_and_boilerplate_digest(
     assert_no_deletion(dual_store)
 
 
-@pytest.mark.parametrize("etag", [None, True, "   ", 'W/"same"'])
+@pytest.mark.parametrize(
+    "etag", [None, True, "   ", 'W/"x"', "W/*", "*", '"*"', '""', '"broken', "x"]
+)
 @pytest.mark.parametrize("flags", [[], ["--files-only"]])
 def test_immediate_predelete_rehash_blocks_unidentified_swap(
     cli, store, pushed, flags, etag
@@ -79,6 +81,14 @@ def test_immediate_predelete_rehash_blocks_unidentified_swap(
     assert store.events.count(("download", FIRST)) == 2
     assert store.data[FIRST] == b"other"
     assert_no_deletion(store)
+
+
+@pytest.mark.parametrize("etag", ['"opaque-v1"', digest(b"alpha")])
+def test_stable_strong_etag_keeps_initial_hashless_readback(cli, store, pushed, etag):
+    omit_identity(store.api, FIRST, etag)
+    result = cli("clean", REPO, "--yes")
+    assert result["repo_deleted"]
+    assert store.events.count(("download", FIRST)) == 1
 
 
 def test_revalidate_after_ambiguous_orphan_batch(capsys, store):

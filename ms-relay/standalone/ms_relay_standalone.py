@@ -129,7 +129,7 @@ class SecretRedactor:
                 self.check(v)
 
 
-_URL = re.compile(r"""(?i)https?://[^\s<>"']+""")
+_URL = re.compile(r"""(?i)(?:https?://|\b(?:GET|HEAD|DELETE)\s+/)[^\s<>"']+""")
 
 
 def http_status(exc, *, structured_only=False):
@@ -153,7 +153,12 @@ _DENIAL = re.compile(
     r"|\b(?:denied|permissions?|authenticat(?:e|ion)|authori[sz]ation|quota)\b"
     r"|forbidden|(?:un|(?:not|n['’]t)[\s_-]*)authori[sz]ed|invalid[\s_-]*authentication"
     r"|not[\s_-]*(?:logged|signed)[\s_-]*in|unauthenticated"
-    r"|\b(?:log|sign)[\s_-]*in\b"
+    r"|\b(?:must|(?:need|have|required) to)\s+(?:first\s+)?be\s+(?:logged|signed)[\s_-]*in\b"
+    r"|\b(?:log|sign)[\s_-]*in(?:[\s_-]*required)?\b"
+    r"|\b(?:needs?|requires?)[\s_-]*(?:log|sign)[\s_-]*in\b"
+    r"|\baccess(?: to (?:this |the )?(?:private )?(?:datasets?|repositor(?:y|ies)|repos?|resources?|models?))?"
+    r"(?: is| was| has been)?[\s_-]*restricted\b|\brestricted[\s_-]*access\b"
+    r"|\bprivate (?:dataset|repository|repo) (?:access )?is restricted\b"
     r"|(?:invalid|expired) (?:(?:access|api) )?(?:token|credentials?)"
     r"|\b(?:token|credentials?)(?: is| was| are| were)? (?:invalid|rejected|expired)"
     r"|(?:no|insufficient|(?:not|n['’]t)\s+have(?: sufficient)?)[\s_-]*(?:permissions?|access)"
@@ -165,12 +170,32 @@ _DENIAL = re.compile(
 )
 _MESSAGE_FIELD = re.compile(
     r"errors?|(?:err(?:or)?|status)?(?:message|msg|detail|reason|description)s?"
-    r"|(?:http)?status(?:code)?"
+    r"|(?:http)?status(?:code)?|(?:err(?:or)?)?type"
+)
+_DENIAL_FLAG = re.compile(
+    r"(?:is)?(?:(?:login|signin|auth|authentication)required"
+    r"|(?:needs?|requires?)(?:login|signin|auth|authentication)|accessrestricted)"
 )
 
 
 def _denial_message(value):
     return _DENIAL.search(_URL.sub("", str(value)))
+
+
+def _denial_field(field, value):
+    if _DENIAL_FLAG.fullmatch(field):
+        return str(value).strip().casefold() in {"true", "yes", "1"}
+    if field in {
+        "loggedin",
+        "isloggedin",
+        "signedin",
+        "issignedin",
+        "authenticated",
+        "isauthenticated",
+        "hasaccess",
+    }:
+        return str(value).strip().casefold() in {"false", "no", "0"}
+    return _MESSAGE_FIELD.fullmatch(field) and _denial_message(value)
 
 
 def _response_field(key):
@@ -191,10 +216,10 @@ def _response_codes(body):
             else:
                 pending.extend((field, item) for item in value)
         elif field in ("code", "errorcode") or (
-            field in ("error", "errors") and str(value).strip() in QUOTA_CODES
+            field in ("error", "errors") and str(value).strip() in _NON_AUTH_CODES
         ):
             yield value
-        elif _MESSAGE_FIELD.fullmatch(field) and _denial_message(value):
+        elif _denial_field(field, value):
             # Free text only vetoes absence. Never authorize a fallback or
             # classify credentials or quota from a substring in a message.
             yield "OperationNotAllowed"
@@ -219,6 +244,32 @@ QUOTA_CODES = {
     "InsufficientStorage",
     "空间不足",
 }
+_NON_AUTH_SIGNALS = {
+    ExitCode.UNAVAILABLE: QUOTA_CODES
+    | {
+        "InvalidParameter",
+        "InputParameterError",
+        "E3021",
+        "AlreadyExistsError",
+        "DuplicateEntity",
+        "E3026",
+        "10020101001",
+        "10010101001",
+        "10010202004",
+    },
+    ExitCode.NOT_FOUND: {"NotExistError", "ResourceNotFound", "E3020"},
+    ExitCode.TRANSIENT: {
+        "RateLimitError",
+        "RateLimitExceed",
+        "RateLimitExceeded",
+        "E1021",
+        "ServerError",
+        "ServiceUnavailable",
+        "InternalServerError",
+        "E1002",
+    },
+}
+_NON_AUTH_CODES = set().union(*_NON_AUTH_SIGNALS.values())
 
 
 def _quota_exception(exc):
@@ -271,21 +322,40 @@ def _absence_result(exc):
     return status == 404 or type(exc).__name__ == "NotExistError"
 
 
-def _permission_denied(exc, status):
+def _permission_result(exc, status, *, chained):
     if status == 404 or (status is not None and status >= 500):
-        return False
-    return (
+        return None
+    if not (
         status == 403
         or type(exc).__name__ == "PermissionDeniedError"
         or (status in (None, 400) and "10020301011" in structured_codes(exc))
-    )
+    ):
+        return None
+    # A contradictory SDK failure must never authorize file deletion.
+    signals = set()
+    errors = _exception_graph(exc) if chained else (exc,)
+    for error in errors:
+        if _quota_exception(error):
+            return ExitCode.UNAVAILABLE
+        codes = structured_codes(error)
+        kind = type(error).__name__
+        # InvalidParameter is also the SDK's default for *any* HTTP 400.
+        # Preserve the explicit legacy permission code on that response.
+        if status == 400 and error is exc and kind == "InvalidParameter":
+            codes.discard("E3021")
+        else:
+            signals.add(kind)
+        signals.update(codes)
+    for code, names in _NON_AUTH_SIGNALS.items():
+        if names & signals:
+            return code
+    return ExitCode.AUTH
 
 
 def forbidden(exc, *, structured_only=False):
     status = http_status(exc, structured_only=structured_only)
     return (
-        _permission_denied(exc, status)
-        and not quota_error(exc, chained=True)
+        _permission_result(exc, status, chained=True) == ExitCode.AUTH
         and classify_error(exc).exit_code == ExitCode.AUTH
     )
 
@@ -360,10 +430,12 @@ def _error_code(exc, s, *, chained):
     kind = type(exc).__name__
     if _is_integrity_error(exc):
         return 7
-    denied = _permission_denied(exc, s)
-    if quota_error(exc, chained=chained and denied):
+    permission = _permission_result(exc, s, chained=chained)
+    if permission is not None:
+        return permission
+    if quota_error(exc):
         return 4
-    if denied or auth_rejected(exc):
+    if auth_rejected(exc):
         return 3
     if s == 404 or kind == "NotExistError":
         return 5
@@ -1628,7 +1700,7 @@ def validate(m, loc):
 import time
 from contextlib import ExitStack, contextmanager
 from copy import copy
-from inspect import signature
+from inspect import getattr_static, signature
 from threading import Lock
 from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
@@ -2105,6 +2177,25 @@ def _listing_item(raw):
     )
 
 
+def check_listing_path(path):
+    # Normalizing an alias could hide a surviving file or an occupied prefix.
+    require(
+        isinstance(path, str)
+        and path.strip()
+        and "\\" not in path
+        and "\x00" not in path
+        and all(part not in ("", ".", "..") for part in path.split("/")),
+        "Invalid repository listing path",
+        6,
+    )
+
+
+def _close_session(client, name):
+    close = getattr(getattr(client, name, None), "close", None)
+    if close:
+        close()
+
+
 class Hub:
     def __init__(self, resolved: ResolvedSite, timeout, *, on_integrity=None):
         try:
@@ -2134,22 +2225,35 @@ class Hub:
             cleanup.pop_all()
 
     def set_timeout(self, timeout):
-        self.api.openapi._timeout = self.api.legacy._timeout = (timeout, timeout)
+        self._openapi = self.api.openapi
+        self._legacy = self.api.legacy
+        self._openapi._timeout = self._legacy._timeout = (timeout, timeout)
         r = self._resolved
         self.worker = (r.network, r.site, r.token, timeout) if self._spawnable else None
 
     def close(self):
         """Release all HTTP sessions, including each client's read-only pool."""
-        close = getattr(self.api, "close", None)
-        if close:
-            close()
+        if getattr_static(self.api, "close", None) is not None:
+            self.api.close()
             return
         with ExitStack() as cleanup:
-            for client in (self.api.openapi, self.api.legacy):
-                for name in ("_session", "_read_session"):
-                    close = getattr(getattr(client, name, None), "close", None)
-                    if close:
-                        cleanup.callback(close)
+            for name in ("openapi", "legacy"):
+                cleanup.callback(self._close_client, name)
+
+    def _close_client(self, name):
+        # _site_api may fail before set_timeout binds either client. Inspect
+        # cached clients only, since the public properties construct them lazily.
+        state = getattr(self.api, "__dict__", {})
+        cache = "_" + name
+        client = vars(self).get(cache, state.get(name, state.get(cache)))
+        if client is None and cache not in state:
+            # Injected adapters can expose clients dynamically or through slots.
+            if isinstance(getattr_static(self.api, name, None), property):
+                return
+            client = getattr(self.api, name, None)
+        with ExitStack() as cleanup:
+            for session in ("_session", "_read_session"):
+                cleanup.callback(_close_session, client, session)
 
     def verify_repo(self, repo, visibility):
         info = self.api.get_repo(repo_id=repo, repo_type="dataset")
@@ -2189,6 +2293,25 @@ class Hub:
         return created
 
     @staticmethod
+    def _definitive_rejection(exc):
+        status = http_status(exc, structured_only=True)
+        if status != 200:
+            return status in (400, 401, 403, 404, 422)
+        # SDK 0.7.3 create_commit reports business rejections even on HTTP 200.
+        # Require its explicit flag and no underlying transport failure.
+        from modelscope_hub.errors import APIError
+
+        body = getattr(exc, "response_body", None)
+        return (
+            isinstance(exc, APIError)
+            and exc.__cause__ is None
+            and exc.__context__ is None
+            and not exc.retryable
+            and isinstance(body, dict)
+            and (body.get("Success") is False or body.get("success") is False)
+        )
+
+    @staticmethod
     def _tracked_upload(uploader, on_dispatch):
         """Journal only when SDK 0.7.3 can publish the repository path."""
         client = getattr(uploader, "_client", None)
@@ -2207,8 +2330,7 @@ class Hub:
             except Exception as exc:
                 # A later rejection cannot rule out an earlier lost ACK.
                 # Only a newly journaled write supplies a withdrawal callback.
-                status = http_status(exc, structured_only=True)
-                if withdraw is not None and status in (400, 401, 403, 404, 422):
+                if withdraw is not None and Hub._definitive_rejection(exc):
                     withdraw()
                     dispatched = False
                 raise
@@ -2255,11 +2377,7 @@ class Hub:
             if isinstance(item, dict):
                 item = _listing_item(item)
             path = getattr(item, "path", None)
-            require(
-                isinstance(path, str) and path.strip(),
-                "Invalid repository listing path",
-                6,
-            )
+            check_listing_path(path)
             require(path not in seen, "Ambiguous repository listing")
             seen.add(path)
             if item.type != "tree":
@@ -2802,9 +2920,17 @@ def _reconcile_probes(statuses, primary):
         raise KeyboardInterrupt from primary
 
 
+@dataclass(frozen=True)
+class _ProbeReply:
+    resolved: ResolvedSite
+    local: _LocalProbe | None
+    user: str
+    rtt_s: float
+
+
 def _collect_probes(config, candidates, budget, waiting, cleanup):
     deadline = time.monotonic() + budget
-    pending, replies, failures = {}, [], {}
+    pending, replies, failures = {}, {}, {}
     threads, statuses = [], []
     # LIFO: cancel clients and reap processes, join threads, then read statuses.
     waiting.push(lambda _, exc, tb: _reconcile_probes(statuses, exc))
@@ -2834,7 +2960,7 @@ def _collect_probes(config, candidates, budget, waiting, cleanup):
             # Hold a successful client through cancellation of its peers.
             # The caller closes it if reconciliation aborts selection.
             cleanup.enter_context(local.owner.pop_all())
-        replies.append((resolved, local, user, rtt))
+        replies[resolved.site] = _ProbeReply(resolved, local, user, rtt)
     for resolved, _ in pending.values():
         failures[resolved.site] = RelayError(6, "Probe timed out")
     return replies, failures
@@ -2842,19 +2968,24 @@ def _collect_probes(config, candidates, budget, waiting, cleanup):
 
 def _probe_connections(config, candidates, budget, cleanup):
     """Promote clients only after every worker's terminal status is checked."""
+    sites = None
+    try:
+        with ExitStack() as waiting:
+            replies, failures = _collect_probes(
+                config, candidates, budget, waiting, cleanup
+            )
+            # Authentication results remain useful even when reaping fails.
+            sites = _probe_diagnostics(config, candidates, replies, failures)
+    except RelayError as error:
+        if sites is not None:
+            error.data = dict(error.data or {}, sites=sites, network=config.network)
+        raise
     healthy = {}
-    with ExitStack() as waiting:
-        replies, failures = _collect_probes(
-            config, candidates, budget, waiting, cleanup
-        )
-        if not replies:
-            # Preserve the primary diagnostics if closing a cancelled client fails.
-            _probe_diagnostics(config, candidates, healthy, failures)
-    for resolved, local, user, rtt in replies:
-        h = _promote_probe(resolved, local, budget, cleanup)
-        h.user, h.rtt_s = user, rtt
-        healthy[h.site] = h
-    return healthy, _probe_diagnostics(config, candidates, healthy, failures)
+    for site, reply in replies.items():
+        h = _promote_probe(reply.resolved, reply.local, budget, cleanup)
+        h.user, h.rtt_s = reply.user, reply.rtt_s
+        healthy[site] = h
+    return healthy, sites
 
 
 def _probe_diagnostics(config, candidates, healthy, failures):
@@ -3947,26 +4078,33 @@ def _file_snapshot(item):
     )
 
 
-def _strong_identifier(value):
-    # Keep opaque IDs intact in snapshots, but never trust weak or malformed tags.
-    if not isinstance(value, str) or value.lower().startswith("w/"):
+def _strong_identifier(value, *, etag=True):
+    # Keep all metadata in snapshots, but only trust bare IDs shaped like digests.
+    if not isinstance(value, str):
         return False
-    if value.startswith('"') and value.endswith('"'):
-        value = value[1:-1]
-    # Visible ASCII except the double quote that delimits a quoted tag.
-    return bool(re.fullmatch(r"[!#-~]+", value))
+    if len(value) in (32, 40, 64) and re.fullmatch(r"[0-9a-fA-F]+", value):
+        return True
+    # Strong entity tags are quoted. Exclude empty, wildcard and weak tags.
+    return etag and value != '"*"' and bool(re.fullmatch(r'"[!#-~]+"', value))
 
 
 def _needs_readback(item):
     # A repository revision alone does not identify an individual object.
-    sha, *identifiers = _object_ids(item)
+    sha, blob, etag, oid, lfs_oid = _object_ids(item)
     if isinstance(sha, str) and valid_sha(sha.lower()):
         return False
-    return not any(_strong_identifier(value) for value in identifiers)
+    return not _strong_identifier(etag) and not any(
+        _strong_identifier(value, etag=False) for value in (blob, oid, lfs_oid)
+    )
 
 
 def tree_snapshot(tree, prefix):
-    return {n: _file_snapshot(item) for n, item in tree.items() if n.startswith(prefix)}
+    snapshot = {}
+    for name, item in tree.items():
+        check_listing_path(name)
+        if name.startswith(prefix):
+            snapshot[name] = _file_snapshot(item)
+    return snapshot
 
 
 @dataclass
