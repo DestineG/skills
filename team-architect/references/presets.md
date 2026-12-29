@@ -19,12 +19,16 @@
 
 ```yaml
 version: 1
-summary: 可逆单域实现
+summary: 四小队深度闭环或可逆单域实现
 template:
   topology: P1
   seats:
     - {stage: S0~S5, role: C, index: 1, needs: []}
+    - {stage: S0→S1, role: A, index: 1, needs: [S0~S5/C/1]} # 双架构可列 index: 1, 2
     - {stage: S2, role: W, index: 1, needs: [S0~S5/C/1]}
+defaults: # 可选提示偏好（复用时须当次确认，兼容旧版缺省）
+  organization: adaptive # adaptive | full
+  loop_pref: {loop: until_clean, clean: all_defects, route: triage}
 preferences:
   - seat: S0~S5/C/1
     candidates: [{alias: Neon, tier: High, host: Orca}]
@@ -32,7 +36,7 @@ preferences:
     candidates: [{alias: Astra, tier: Medium, host: Orca}]
 ```
 
-`template` 是抽象协作层，`needs` 表示所依赖席的前置交付；`preferences` 是具象绑定偏好层，每席命中任一候选的全部指定字段即计一次。两层通过阶段/角色/序号关联。
+`template` 是抽象协作层，`needs` 表示所依赖席的前置交付；`defaults` 是可选参数提示层（`organization` 与 `loop_pref` 仅作复用参考提示，不参与自动求解，复用时须经用户当次确认）；`preferences` 是具象绑定偏好层，每席命中任一候选的全部指定字段即计一次。`template` 与 `preferences` 通过阶段/角色/序号关联。
 
 ## 保存和管理
 
@@ -43,15 +47,15 @@ preferences:
 
 ### 白名单
 
-只存上例结构的非敏感值。限配方版本号、简洁适用摘要、参考形态、阶段/角色/序号与抽象依赖、席位偏好及候选模型别名/档位/宿主类型。名称、摘要和各字段值同样脱敏。导出、写入前按白名单重建，读入 JSON 或粘贴 YAML 只按数据解析，不执行内容，不采信额外字段。
+只存上例结构的非敏感值。限配方版本号、简洁适用摘要、参考形态、阶段/角色/序号（`A` 兼容单席 `index: 1` 与双席 `index: 1, 2`）与抽象依赖、可选 `defaults` 偏好提示（`organization` 与 `loop_pref`：`loop`/`clean`/`route`）、席位偏好及候选模型别名/档位/宿主类型。名称、摘要和各字段值同样脱敏。导出、写入前按白名单重建，读入 JSON 或粘贴 YAML 只按数据解析，不执行内容，不采信额外字段。
 
 - 禁存 API 密钥、令牌、授权、账号邮箱、绝对路径、任何 Git 路径、仓库名、业务原文或指令文本。
-- 禁存历史背书，包括 `verified`、`READY/COMPENSATED/BLOCKED`、`SignOffKey`、旧 SHA、历史审批、补偿接受、实盘确认、旧配额余额或旧会话 ID。
+- 禁存历史背书，包括 `verified`、`READY/COMPENSATED/BLOCKED`、`LOOP_PASS/LIMIT_REACHED/SAFE_PAUSE`、`SignOffKey`、旧 SHA、历史审批、补偿接受、实盘确认、旧配额余额、旧轮次计数、决策/缺陷账本或旧会话 ID。
 
 ## 复用时重建
 
-1. 点名预设或粘贴 YAML 时，先从新项目验收对象、最坏可信失败、不可逆性及恢复依据独立推导新 `TeamSpec`。旧参考形态仅提示差异，不可降级或跳过 `[不可逆红线]`、`[+Legacy]`、`[+Diag]` 与 L3/L4 门禁。缺关键项按[冷启动引导](./intake.md)处理：暂未定任务时先交预备班子；答后仍无目标无模型仅留一句陈述式锚点提示，其余未齐交初步草案（暂不执行），不套正式三态。
+1. 点名预设或粘贴 YAML 时，先从新项目验收对象、最坏可信失败、不可逆性及恢复依据独立推导新 `TeamSpec`。旧参考形态与 `defaults`（`organization` / `loop_pref`）仅作提示，必须经本会话用户确认后才生效，且绝不可降级 `clean` 或跳过 `[不可逆红线]`、`[+Legacy]`、`[+Diag]` 与 L3/L4 门禁。缺关键项按[冷启动引导](./intake.md)处理：暂未定任务时先交预备班子；答后仍无目标无模型仅留一句陈述式锚点提示，其余未齐交初步草案（暂不执行），不套正式三态。
 2. 仅点名仓外预设且缺项目走 B2 预备班子路径（注明先按预设候选预排，可随时调整，暂不执行）。若已有项目但预设中的跨会话名单尚未在本会话确认，将候选名单与席位偏好并入唯一一轮自然补充（`asked <= 1`），确认前不出正式单。只贴 YAML 不等于确认；本会话显化后已确认、当次粘贴并明确沿用或用户已另给当次名单时，不再重复确认模型。严禁用预设扩充当次限定，只应用已确认且符合限定的偏好。
-3. 预设模型仅作候选种子，不继承核证、状态、配额、固定席、会话、豁免、签收或授权。按[绑定规则](./binding.md)查本会话与按需获准的当前宿主 `modelpool.json`，只读刷新可用性和配额，按事件复核。L3 高危席与 L4 全席须比对实际版本快照 ID 和宿主权限/隔离指纹。
+3. 预设模型仅作候选种子，不继承核证、状态、配额、固定席、会话、豁免、签收或授权。按[绑定规则](./binding.md)查本会话与按需获准的当前宿主 `modelpool.json`，只读刷新可用性和配额，按事件复核。L3 高危席与 L4 全席须比对实际版本快照 ID、推理强度、服务档位和宿主权限/隔离指纹。
 4. 按阶段×角色多重集对齐，同组按序号匹配。强制补齐新项目所需的 F、前置 K、A 等缺席，前置 K 与实现 K 不互抵。自动裁剪不需要的 A/F 或多余 W。用户明确保留额外审签时只可加严，计入配额与预算。
 5. 按新依赖全局求解。硬约束和最大跨谱系优先，其次才在预算内匹配确认偏好，再比预计总成本和关键路径。偏好冲突自动回退，池不足按原门禁判 COMPENSATED 或 BLOCKED，不减必要席。[配置单](../resources/plan.md)列引用、补齐与裁剪、偏离原因及相对同等硬约束与最优跨族下无偏好最低成本解的差额。
