@@ -1,0 +1,66 @@
+schema_version = 1
+
+[presets.minimal-safe]
+scope = "global"
+title = "Minimal Safe"
+file = "minimal-safe.md"
+summary = "Lightweight everyday safety, honesty, and clarity guardrails with minimal token footprint."
+characteristics = [
+  "Ultra-low token overhead (~180 tokens)",
+  "Enforces factual reporting, no fabricated tool outputs, and confirmation before destructive operations",
+  "Best default when you want maximum context budget with essential safety"
+]
+token_estimate = 180
+canary = "RULES_CANARY_GLOBAL_MINIMAL_SAFE_V1"
+
+[presets.strict-engineering]
+scope = "global"
+title = "Strict Engineering"
+file = "strict-engineering.md"
+summary = "High-rigor software engineering rules emphasizing contract fidelity, verification evidence, and minimal clean diffs."
+characteristics = [
+  "Moderate token overhead (~420 tokens)",
+  "Requires reading contracts/code before editing, proving changes with real test commands, and avoiding scope creep",
+  "Enforces secret hygiene, rollback awareness, and explicit edge-case handling"
+]
+token_estimate = 420
+canary = "RULES_CANARY_GLOBAL_STRICT_ENG_V1"
+
+[presets.research-ml]
+scope = "global"
+title = "Research & ML"
+file = "research-ml.md"
+summary = "Reproducibility-focused rules for ML experiments, data pipelines, and scientific analysis."
+characteristics = [
+  "Moderate token overhead (~380 tokens)",
+  "Requires deterministic seeds, config/metric provenance, dataset split hygiene, and leak checks",
+  "Avoids silent hyperparameter drift and enforces explicit compute/GPU cost awareness"
+]
+token_estimate = 380
+canary = "RULES_CANARY_GLOBAL_RESEARCH_ML_V1"
+
+[presets.project-minimal]
+scope = "project"
+title = "Project Minimal"
+file = "project-minimal.md"
+summary = "Compact repository-level collaboration rules for prototypes, utilities, and small tools."
+characteristics = [
+  "Very low token overhead (~160 tokens)",
+  "Keeps edits focused on task scope, preserves existing formatting/line endings, and runs smoke checks before finishing",
+  "Suitable for scripts, skills, and lightweight personal repositories"
+]
+token_estimate = 160
+canary = "RULES_CANARY_PROJECT_MINIMAL_V1"
+
+[presets.project-strict]
+scope = "project"
+title = "Project Strict"
+file = "project-strict.md"
+summary = "Production-grade repository standards for multi-file services, libraries, and critical tooling."
+characteristics = [
+  "Moderate token overhead (~360 tokens)",
+  "Requires contract/schema alignment, adversarial edge-case tests, zero secret literals, and explicit migration/rollback notes",
+  "Suitable for team repositories, infrastructure tooling, and long-lived codebases"
+]
+token_estimate = 360
+canary = "RULES_CANARY_PROJECT_STRICT_V1"
