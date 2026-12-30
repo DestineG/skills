@@ -1,0 +1,40 @@
+---
+verified_at: <git_sha>
+anchors:
+  - pyproject.toml
+  - package.json
+  - Makefile
+  - Cargo.toml
+---
+
+# AGENTS.md
+
+> TODO(owner): 一句话说明本仓库用途、目标运行环境与主要技术栈。
+
+## Commands
+
+> TODO(owner): 填入从仓库配置文件探测到的真实命令；探测不到保持 TODO，严禁编造。
+
+- Build: `> TODO(owner)`
+- Test: `> TODO(owner)`
+- Lint / Typecheck: `> TODO(owner)`
+- Verify: 见 `.agents/verify.toml`
+
+## Repo Map
+
+> TODO(owner): 仅列最关键的顶层入口目录或文件。
+
+- `src/` — TODO(owner): 核心源码
+- `tests/` — TODO(owner): 自动化测试
+
+## On-Demand Docs
+
+仅在任务涉及对应维度时按需读取，切勿开场全量预读（仅保留本仓库实际存在的文档行）：
+
+- 需求范围、取舍与 Non-goals → `docs/PRODUCT.md`
+- 架构分层与编码约定 → `docs/DESIGN.md`
+- 威胁模型、鉴权与外部输入边界 → `docs/SECURITY.md`
+
+## Verification
+
+- 实质代码改动前先核对 `.agents/verify.toml`；证据 JSON 输出至 `.agents/evidence/`（请确保已加入 `.gitignore`）。

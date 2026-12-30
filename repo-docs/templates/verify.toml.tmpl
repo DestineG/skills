@@ -1,0 +1,20 @@
+# Machine-readable verification config for the `verify` skill.
+# Evidence JSON is written to .agents/evidence/ (ensure .agents/evidence/ is in .gitignore).
+version = 1
+
+[evidence]
+dir = ".agents/evidence"
+max_tail_lines = 40
+
+[docs]
+check_after_verify = true
+
+[[checks]]
+name = "unit-tests"
+# TODO(owner): replace with the real test command detected from this repo.
+cmd = ["uv", "run", "pytest"]
+timeout_sec = 120
+required = true
+# cwd = "."
+# max_duration_ms = 60000
+# shell = false

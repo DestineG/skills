@@ -1,0 +1,33 @@
+---
+verified_at: <git_sha>
+anchors:
+  - src/**
+---
+
+# SECURITY.md
+
+<!-- If no network/auth/secret/external-input attack surface exists, replace body with one confirmed statement (e.g. "Local single-user tool; no network listener."). -->
+
+## Attack Surface & Trust Boundaries
+
+> TODO(owner): 列出真实暴露面（网络监听、鉴权入口、外部文件/API 输入、子进程调用、部署环境）及信任边界。
+
+- TODO(owner): ...
+
+## Secrets & Credentials
+
+> TODO(owner): 凭据如何注入（环境变量/系统 keychain）、禁止落盘或打日志的字段清单。
+
+- TODO(owner): ...
+
+## Input Validation & Safe Execution
+
+> TODO(owner): 外部输入的校验/转义策略、路径穿越防护、子进程避免 `shell=True` 等硬约束。
+
+- TODO(owner): ...
+
+## High-Risk Operations
+
+> TODO(owner): 哪些操作属于高危/不可逆（删数据、改权限、生产变更），需何种人工确认或双人复审。
+
+- TODO(owner): ...
