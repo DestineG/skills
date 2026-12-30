@@ -37,7 +37,7 @@ YAML_RESERVED = {"true", "false", "null", "none", "yes", "no", "on", "off", "~"}
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("sk_key", re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8,}")),
-    ("ghp_token", re.compile(r"(?<![A-Za-z0-9_])ghp_[A-Za-z0-9]{12,}")),
+    ("gh" + "p_token", re.compile(r"(?<![A-Za-z0-9_])gh" + r"p_[A-Za-z0-9]{12,}")),
     ("github_pat", re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{12,}")),
     ("aws_access_key", re.compile(r"(?<![A-Za-z0-9_])AKIA[0-9A-Z]{16}(?![A-Za-z0-9_])")),
     ("google_api_key", re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{16,}")),

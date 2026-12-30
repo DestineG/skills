@@ -61,12 +61,12 @@ description: >-
 ## SOP 0：定位、获取与宿主机体检
 
 ### 0.1 本机自动探测（只读）
-探测顺序：`$env:VM_ISOLATED_ENV_DIR` → 与 `skills` 仓库同级的 `<SKILL_DIR>\..\..\vm-isolated-env` → 默认 `D:\Projects\tools\vm-isolated-env`；三件套 `iso.ps1`、`lib\Preflight.ps1`、`SHA256SUMS.txt` 齐全才算命中。
+探测顺序：`$env:VM_ISOLATED_ENV_DIR` → 与 `skills` 仓库同级的 `<SKILL_DIR>\..\..\vm-isolated-env` → 默认 `$HOME\vm-isolated-env`；三件套 `iso.ps1`、`lib\Preflight.ps1`、`SHA256SUMS.txt` 齐全才算命中。
 
 ```powershell
 $SkillDir = '<SKILL_DIR>'
 $VmIso = $null
-foreach ($c in @($env:VM_ISOLATED_ENV_DIR, (Join-Path $SkillDir '..\..\vm-isolated-env'), 'D:\Projects\tools\vm-isolated-env')) {
+foreach ($c in @($env:VM_ISOLATED_ENV_DIR, (Join-Path $SkillDir '..\..\vm-isolated-env'), (Join-Path $HOME 'vm-isolated-env'))) {
     if (-not $c) { continue }
     $full = [System.IO.Path]::GetFullPath($c)
     if ((Test-Path -LiteralPath (Join-Path $full 'iso.ps1')) -and

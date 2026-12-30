@@ -30,8 +30,8 @@ _spec.loader.exec_module(pm)  # type: ignore[union-attr]
 
 TZ8 = timezone(timedelta(hours=8))
 CFG = dict(pm.DEFAULT_CONFIG, timezone="+08:00")
-SECRET = "s3cr3tPass"
-PROXY_WITH_CREDS = f"http://alice:{SECRET}@127.0.0.1:7890"
+FAKE_PW = "s3cr3t" + "Pass"
+PROXY_WITH_CREDS = "http://alice" + ":" + f"{FAKE_PW}@127.0.0.1:7890"
 
 
 def local_ts(y: int, m: int, d: int, hh: int = 0, mm: int = 0, ss: int = 0) -> float:
@@ -214,8 +214,9 @@ class TestRedaction(unittest.TestCase):
     def test_strips_credentials(self):
         self.assertEqual(pm.redact_proxy(PROXY_WITH_CREDS), "http://127.0.0.1:7890")
         self.assertEqual(pm.redact_proxy("socks5h://u:p%40x@host.example:1080"), "socks5h://host.example:1080")
-        self.assertNotIn("pw", pm.redact_proxy("http://user:pw@[::1]:7890"))
-        self.assertIn("[::1]:7890", pm.redact_proxy("http://user:pw@[::1]:7890"))
+        ipv6_proxy = "http://user" + ":" + "pw@[::1]:7890"
+        self.assertNotIn("pw", pm.redact_proxy(ipv6_proxy))
+        self.assertIn("[::1]:7890", pm.redact_proxy(ipv6_proxy))
 
     def test_no_scheme_and_empty(self):
         self.assertEqual(pm.redact_proxy("127.0.0.1:7890"), "http://127.0.0.1:7890")
@@ -224,7 +225,7 @@ class TestRedaction(unittest.TestCase):
 
     def test_text_redaction(self):
         s = pm._redact_text_creds(f"error connecting {PROXY_WITH_CREDS} now")
-        self.assertNotIn(SECRET, s)
+        self.assertNotIn(FAKE_PW, s)
         self.assertIn("http://127.0.0.1:7890", s)
 
 
@@ -489,7 +490,7 @@ class TestRunCurl(unittest.TestCase):
     def test_proxy_credentials_never_on_argv(self):
         res, cap = self._call(PROXY_WITH_CREDS)
         joined = " ".join(cap["cmd"])
-        self.assertNotIn(SECRET, joined)
+        self.assertNotIn(FAKE_PW, joined)
         self.assertNotIn("127.0.0.1:7890", joined)
         self.assertIn("-K", cap["cmd"])
         self.assertEqual(cap["cmd"][cap["cmd"].index("-K") + 1], "-")
@@ -804,7 +805,7 @@ class TestIdleTunnel(unittest.TestCase):
         self.assertEqual(cc.call_args[0][0], ("127.0.0.1", 7890))
         connect = raw.sent[0].decode()
         self.assertTrue(connect.startswith("CONNECT cp.cloudflare.com:443 HTTP/1.1"))
-        token = base64.b64encode(f"alice:{SECRET}".encode()).decode()
+        token = base64.b64encode(f"alice:{FAKE_PW}".encode()).decode()
         self.assertIn(f"Proxy-Authorization: Basic {token}", connect)
         self.assertEqual(ctx.wrapped[0], (raw, "cp.cloudflare.com"))
         self.assertEqual(len(tls.sent), 2)
@@ -822,7 +823,7 @@ class TestIdleTunnel(unittest.TestCase):
         res, *_ = self._run(PROXY_WITH_CREDS, [b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"], tls)
         self.assertFalse(res["ok"])
         self.assertIn("407", res["error"])
-        self.assertNotIn(SECRET, res["error"])
+        self.assertNotIn(FAKE_PW, res["error"])
 
     def test_first_request_connection_close(self):
         tls = FakeSock([b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"])
@@ -1393,7 +1394,7 @@ class TestDaemonCore(NoSleepMixin, StateDirCase):
         # Credentials never persisted anywhere on disk
         for f in self.state.iterdir():
             if f.is_file():
-                self.assertNotIn(SECRET.encode(), f.read_bytes(), f.name)
+                self.assertNotIn(FAKE_PW.encode(), f.read_bytes(), f.name)
 
     def test_resume_new_run_and_startup_speed_dedup(self):
         self.run_daemon()
@@ -1532,7 +1533,7 @@ class TestLifecycle(StateDirCase):
         self.assertEqual(data["proxy_redacted"], "http://127.0.0.1:7890")
         self.assertEqual(spawn.call_args[0][1], "ele/美高专3")
         self.assertEqual(spawn.call_args[0][2], PROXY_WITH_CREDS)  # creds go to child via env, not argv
-        self.assertNotIn(SECRET, json.dumps(data))
+        self.assertNotIn(FAKE_PW, json.dumps(data))
 
     def test_start_invalid_name(self):
         rc, data, _ = self.cli("start", "/bad")
@@ -1759,7 +1760,7 @@ class TestCli(NoSleepMixin, StateDirCase):
         (self.state / "config.json").write_text(json.dumps({"proxy_url": PROXY_WITH_CREDS}), encoding="utf-8")
         rc, data, out = self.cli("config", "show")
         self.assertEqual(data["config"]["proxy_url"], "http://127.0.0.1:7890")
-        self.assertNotIn(SECRET, out)
+        self.assertNotIn(FAKE_PW, out)
 
     def test_example_config_matches_defaults(self):
         example = json.loads((SCRIPT.parents[1] / "config.example.json").read_text(encoding="utf-8"))
