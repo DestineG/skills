@@ -47,13 +47,14 @@ Multi-skill repositories (such as `DestineG/skills`) may contain unrelated uncom
        temp Git snapshot (<tmp>/fixture-repo), commit inside <tmp>, and point a temp file:// catalog there
      - Run: shub catalog --catalog <tmp.toml> --json
      - Run isolated --user-home & --hub-home across the capability's effective supported-host matrix
-       (default agy,claude,codex; or restricted hosts per contract) and record unsupported hosts explicitly:
+       (default agy,claude,codex; or restricted hosts per contract) on supported OSes, and on any
+       unsupported OS verify install rejection (exit 2, zero residue) + bootstrap skip (REJECT-VERIFIED):
          install -> doctor --json -> revert --yes (confirm zero residue)
      - Delete <tmp> cleanly
 3. [If publishing authorized] Scoped commit & push source repo FIRST
 4. Verify remote revision & complete subtree exist on GitHub
-5. Update production skill-hub/catalog.toml (portable https:// URL, default_bootstrap = false
-   unless user requested otherwise, exact 40-hex commit & no ref for third_party)
+5. Update production skill-hub/catalog.toml (portable https:// URL, preserve platforms if OS-restricted,
+   default_bootstrap = false unless user requested otherwise, exact 40-hex commit & no ref for third_party)
 6. Run shub catalog --json on production catalog.toml + verify existing bootstrap defaults unchanged
 ```
 

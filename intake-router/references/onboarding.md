@@ -36,7 +36,7 @@ Present this compact card and **STOP** before mutating any file:
 
 ```markdown
 ### Gate A — Store Onboarding Plan: `<asset_name>`
-- **Source & State**: `<target_dir>` · Git: `<clean|dirty|untracked|non-git>` · Catalog: `<registered|unregistered|unknown>`
+- **Source & State**: `<target_dir>` · Git: `<clean|dirty|untracked|non-git>` · Catalog: `<registered|unregistered|unknown>` · Platforms: `<all|windows|linux|macos>` *(set `platforms` only when the skill fundamentally depends on a specific OS; leave all-platform and label untested OSes `UNVERIFIED`)*
 - **Advisory Tier**: `<T0|T1|T2|T3>` (`advisory — confirm at Gate A; validator: skill_hub`)
 - **Blockers (`N`)**: `<bullet list: missing files, uv.lock on T2, skill_hub check_skill/tree_check/runtime/manifest blockers, non-stdlib T2 scripts/run.py, symlink escapes>`
 - **Warnings (`M`)**: `<CRLF/BOM files, advisory third-party imports on T1, contaminated local dirs (metadata-only)>`
@@ -53,7 +53,7 @@ Attach the **SHA-256 Baseline Appendix** (tracked-file byte-exact SHA-256 map em
 
 ## 4. Clean-Env 3-Host Sandbox Verification Matrix (Gate ①)
 
-Before reporting Gate ① complete, run an isolated verification using disposable `--user-home`, `--hub-home`, and `--catalog` across the capability's declared hosts (`agy`, `claude`, `codex`, or the declared host subset when host-restricted, e.g., Codex-only HTTP `bearer_token_env_var` bundles) on **Windows + Linux** (explicitly label any OS not executed in the current environment as `UNVERIFIED`):
+Before reporting Gate ① complete, run an isolated verification using disposable `--user-home`, `--hub-home`, and `--catalog` across the capability's declared hosts (`agy`, `claude`, `codex`, or the declared host subset when host-restricted, e.g., Codex-only HTTP `bearer_token_env_var` bundles) on every supported OS (label any untested supported OS as `UNVERIFIED`). For OS-restricted capabilities (`platforms`), verify on each unsupported OS that `catalog` reports `supported: false`, `install` exits `2` with zero `<tmp_hub>`/host residue, and `bootstrap --select <name> --yes` exits `0` with `action: "skip"` (label as `REJECT-VERIFIED`, not `UNVERIFIED`):
 
 1. **Snapshot & Disposable Catalog Check**: Copy ONLY clean tracked/approved files into a disposable temp Git repo (`<tmp_repo>`), commit inside `<tmp_repo>`, generate `<file_uri>` via `Path("<tmp_repo>").resolve().as_uri()` (producing a canonical 3-slash `file:///` URI on both POSIX and Windows without `file:////`), and write a disposable `<tmp.toml>` catalog that **preserves the asset's real trust classification** (never blindly force `trust = "own"` on a third-party asset):
    ```toml
@@ -67,6 +67,7 @@ Before reporting Gate ① complete, run an isolated verification using disposabl
    trust = "own"
    description = "<summary>"
    # hosts = ["codex"] # preserve declared host restrictions (e.g. HTTP bearer_token_env_var)
+   # platforms = ["windows"] # preserve declared OS restriction (windows | linux | macos; omit for all)
    [capabilities.<name>.source]
    kind = "git"
    url = "<file_uri>" # Path("<tmp_repo>").resolve().as_uri()

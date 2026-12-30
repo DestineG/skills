@@ -214,7 +214,7 @@ def _run_tree_check(hub: Any, target_dir: Path, scan: _Scan, blockers: list[dict
 def _inspect_catalog(
     hub: Any, hub_dir: Path, skill_name: str, target_dir: Path, skills_dir: Path | None, warnings: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    out = dict.fromkeys(("capability_id", "trust", "type", "ref", "commit", "runtime", "manifest"), None)
+    out = dict.fromkeys(("capability_id", "trust", "type", "ref", "commit", "runtime", "manifest", "platforms"), None)
     out["registered"] = False
     catalog_path = hub_dir / "catalog.toml"
     if not catalog_path.is_file():
@@ -231,7 +231,8 @@ def _inspect_catalog(
         if cap_id == skill_name or src.get("skill_name") == skill_name or (rel_sub and sub == rel_sub):
             return {
                 "registered": True, "capability_id": cap_id, "trust": item.get("trust"), "type": item.get("type"),
-                "ref": src.get("ref"), "commit": src.get("commit"), "runtime": src.get("runtime"), "manifest": src.get("manifest"),
+                "ref": src.get("ref"), "commit": src.get("commit"), "runtime": src.get("runtime"),
+                "manifest": src.get("manifest"), "platforms": item.get("platforms"),
             }
     return out
 
