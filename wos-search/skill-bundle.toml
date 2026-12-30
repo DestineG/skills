@@ -1,0 +1,28 @@
+schema_version = 1
+name = "wos-search"
+version = "0.1.0"
+description = "Web of Science search skill and bundled Chrome-backed MCP server."
+
+[requires]
+binaries = ["uv", "npx"]
+
+[build]
+workdir = "."
+timeout_sec = 180
+venv = ".venv"
+steps = [
+  ["uv", "pip", "install", "--python", "${VENV_PYTHON}", "--no-cache", "--no-config", "--require-hashes", "--only-binary", ":all:", "--no-deps", "-r", "assets/wos-mcp/requirements.lock"],
+  ["uv", "pip", "install", "--python", "${VENV_PYTHON}", "--no-cache", "--no-config", "--no-deps", "--no-build-isolation", "./assets/wos-mcp"],
+]
+artifacts = ["assets/wos-mcp/src/wos_mcp/server.py"]
+
+[[skills]]
+name = "wos-search"
+path = "skills/wos-search"
+
+[[mcp_servers]]
+name = "wos-mcp"
+transport = "stdio"
+command = "${VENV_PYTHON}"
+args = ["-B", "-m", "wos_mcp"]
+smoke_expect_tool = "wos_search_capabilities"

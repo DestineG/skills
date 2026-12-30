@@ -144,7 +144,7 @@ Remove-Item Env:WOS_RUN_LIVE
 
 ## 参考
 
-- [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp)：下游浏览器工具（Apache-2.0）。
-- [wos-skills](https://github.com/cookjohn/wos-skills)：初始接口调用思路参考；本项目没有复制其技能包或反检测配置。
+- [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp) — 下游浏览器工具（Apache-2.0）。
+- [wos-skills](https://github.com/cookjohn/wos-skills) — 初始接口调用思路参考；本项目没有复制其技能包或反检测配置。
 
 网页内部接口可能变化。本项目不是 Clarivate 官方 API，也不会将学校的网页权限转换为官方 API 权限。

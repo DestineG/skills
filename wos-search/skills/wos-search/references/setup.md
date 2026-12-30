@@ -6,10 +6,18 @@ SKILL_ROOT是当前SKILL.md所在目录，不可硬编码作者的C/D盘路径�
 
 ## 安装连接器
 
-向用户说明将在随包assets/wos-mcp中创建.venv并联网安装锁定依赖，确认后执行：
+推荐通过 `skill-hub` 一键隔离构建与注册（会在不可变修订目录外侧创建 `.venv`、按 `assets/wos-mcp/requirements.lock` 纯 SHA-256 哈希安装依赖，并自动注册 `shub-wos-search--wos-mcp`）：
 
 ```text
-uv --directory SKILL_ROOT/assets/wos-mcp sync --locked
+shub install wos-search --to agy,claude,codex
+shub doctor --unit wos-search --mcp-smoke
+```
+
+手动离线/源码安装方式（仅在未用 `skill-hub` 时使用，须先经用户确认）：
+
+```text
+uv pip install --python .venv --no-cache --no-config --require-hashes --only-binary :all: --no-deps -r assets/wos-mcp/requirements.lock
+uv pip install --python .venv --no-cache --no-config --no-deps --no-build-isolation ./assets/wos-mcp
 ```
 
 Python锁定环境只在本机创建，不随技能分享。下游Chrome DevTools由npx启动固定版本1.13.0，首次运行会联网取得该包，也需告知用户。不要分享.node_modules、.browser-tools或浏览器数据。
@@ -32,11 +40,11 @@ codex mcp add wos-search -- uv --directory SKILL_ROOT/assets/wos-mcp run --locke
 
 ## 验证
 
-1. 内置连接器协议和单元测试：`uv --directory SKILL_ROOT/assets/wos-mcp run --locked pytest -q`。不要仅使用--project而忽略工作目录，否则可能收集其他项目测试。默认真实浏览器测试跳过，不代表真实搜索已验证。
+1. 内置连接器协议和单元测试：在隔离虚拟环境中运行 `pytest -q assets/wos-mcp/tests`（默认跳过 `@pytest.mark.live` 真实浏览器测试）。
 2. 新客户端会话中发现5个WoS工具，调用capabilities和session_status。
 3. 用户同意后以其关键词或一个DOI做一次最小真实搜索。不自动启用整套live测试或批量检索；验证码/登录/权限失败时停止并提示。
 
-随包可重复验证脚本：`uv --directory SKILL_ROOT/assets/wos-mcp run --locked python SKILL_ROOT/scripts/test_connection.py`只检查MCP协议和工具目录，不连接Chrome；用户允许真实搜索后加`--live`，会检查会话并检索一个固定DOI，不自动绕过验证。可加`--query`替换检索式。此脚本在同一个MCP会话中调用工具，结果仅打印总数及少量记录，不保存凭证。
+随包可重复验证脚本：使用 `skill-hub` 托管的 `.venv` Python 运行 `scripts/test_connection.py`（或 `shub doctor --unit wos-search --mcp-smoke`）只检查MCP协议和工具目录，不连接Chrome；用户允许真实搜索后加`--live`，会检查会话并检索一个固定DOI，不自动绕过验证。可加`--query`替换检索式。此脚本在同一个MCP会话中调用工具，结果仅打印总数及少量记录，不保存凭证。
 
 常见问题：chrome_unavailable=Chrome设置/连接；no_session/session_expired=请用户手动检索登录；verification_required=用户验证码；access_denied=机构订阅；rate_limited=停止稍后再试。安装成功、工具发现成功和真实检索成功是三种不同结果，分开报告。
 

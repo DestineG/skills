@@ -7,7 +7,9 @@ import zipfile
 EXCLUDED={'.git','.venv','__pycache__','.pytest_cache','.ruff_cache','.browser-tools','node_modules','dist','build'}
 
 def package(output):
-    root=Path(__file__).resolve().parents[1];output=Path(output).resolve()
+    here=Path(__file__).resolve()
+    root=here.parents[3] if (here.parents[3]/'skill-bundle.toml').is_file() else here.parents[1]
+    output=Path(output).resolve()
     if output.is_relative_to(root):raise ValueError('archive output must be outside the skill')
     if output.exists():raise ValueError('output exists; choose a new filename')
     output.parent.mkdir(parents=True,exist_ok=True)

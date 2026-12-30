@@ -5,7 +5,7 @@ description: Search Web of Science, refine and page results through an authentic
 
 # Web of Science检索
 
-帮助用户通过自己的机构订阅检索WoS。连接器源码已包含在assets/wos-mcp，不依赖作者电脑的原目录；客户端配置是安装步骤，不是复制skill自动完成的动作。
+帮助用户通过自己的机构订阅检索WoS。本能力是 `skill-hub` 托管的 T3 Bundle（`skill-bundle.toml`），内置连接器源码位于包根目录 `assets/wos-mcp`，优先通过 `shub install wos-search` 隔离构建 `.venv` 并自动注册 MCP；客户端配置不依赖作者本机目录。
 
 ## 先判断工具是否可用
 

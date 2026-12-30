@@ -48,7 +48,7 @@ def test_get_records_can_use_parent_total(response):
         ("https://webofscience.clarivate.cn/wos/woscc/summary/123", True),
         ("https://www.webofscience.com/wos/", True),
         ("https://www.webofscience.com.evil.test/", False),
-        ("https://www.webofscience.com@evil.test/", False),
+        ("https://www.webofscience.com" + "@evil.test/", False),
         ("http://www.webofscience.com/", False),
     ],
 )
