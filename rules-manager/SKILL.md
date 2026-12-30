@@ -1,6 +1,6 @@
 ---
 name: rules-manager
-description: List, compare, apply, switch, and safely remove curated global or project agent rule presets (AGENTS.md / CLAUDE.md) with token budgets across AGY, Claude Code, and Codex using tamper-checked managed blocks.
+description: List, compare, apply, switch, and safely remove built-in global/project rule presets (AGENTS.md/CLAUDE.md) across AGY, Claude, Codex. Use repo-docs to generate repo-specific project rules from a codebase.
 ---
 
 # Rules Manager

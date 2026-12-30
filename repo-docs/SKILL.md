@@ -1,6 +1,6 @@
 ---
 name: repo-docs
-description: Initialize, drift-check, and refresh repo docs (AGENTS.md, CLAUDE.md, .agents/verify.toml, docs/{PRODUCT,DESIGN,SECURITY}.md) using maturity-tiered templates, evidence anchors, and zero-token scripts/check.py.
+description: Generate, initialize, drift-check, and refresh project-specific rules and repo docs (AGENTS.md, CLAUDE.md, .agents/verify.toml, docs/) from real codebases ("生成/初始化项目规则"). Use rules-manager for generic rule presets.
 ---
 
 # `repo-docs` — 项目文档初始化、漂移检查与修剪
@@ -9,7 +9,7 @@ description: Initialize, drift-check, and refresh repo docs (AGENTS.md, CLAUDE.m
 
 ## 0. 准入边界（防污染红线）
 
-- **仅显式触发写入**：绝不静默创建或修改项目文档；仅在用户明确调用 `repo-docs init` / `repo-docs refresh` 时才写文件（全局规则只允许对白名单仓库 `DestineG/*` 或 `D:\Projects\` 路径做一句话建议）。
+- **仅显式触发写入**：绝不静默创建或修改项目文档；仅在用户明确要求生成/初始化或更新/刷新项目规则与文档（如“生成这个项目的规则”、`repo-docs init` / `repo-docs refresh`）时才写文件（全局规则只允许对白名单仓库 `DestineG/*` 或 `D:\Projects\` 路径做一句话建议）。
 - **外部 / 第三方开源仓库禁写**：严禁向第三方开源仓库写入 `AGENTS.md`、`CLAUDE.md`、`docs/*.md` 或 `.agents/verify.toml`。若确需个人本地笔记，只允许写入 `AGENTS.local.md` 并登记到 `.git/info/exclude`。
 - **宁留空不编造**：所有命令与约定必须来自仓库真实探测或用户回答，探测不到一律写 `> TODO(owner): ...`，严禁编造虚构命令、架构或安全假设。
 - **不覆盖已有内容**：生成前先检查目标文件是否存在，已有文件必须展示 diff 并征得用户同意后再改。
