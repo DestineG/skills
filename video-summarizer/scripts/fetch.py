@@ -13,14 +13,10 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from adapters import ADAPTER_BY_NAME, select_adapter
-from common import FetchOptions, compress_audio_to_speech_mp3
+from common import FetchOptions, UnavailablePageError, compress_audio_to_speech_mp3
 
 
-def main() -> int:
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
-
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Fetch video metadata and subtitle/audio using site-specific adapters."
     )
@@ -63,6 +59,15 @@ def main() -> int:
         default="24k",
         help="Target MP3 bitrate when compressing speech audio (default: 24k)",
     )
+    return parser
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+    parser = build_parser()
     args = parser.parse_args()
 
     out_dir = args.out_dir or tempfile.mkdtemp(prefix="video_summarizer_")
@@ -83,7 +88,7 @@ def main() -> int:
     try:
         result = adapter.fetch(args.url, opts)
     except Exception as exc:
-        if adapter.name == "generic" or args.site:
+        if isinstance(exc, UnavailablePageError) or adapter.name == "generic" or args.site:
             print(
                 json.dumps({"error": str(exc), "adapter": adapter.name}, ensure_ascii=False, indent=2),
                 file=sys.stderr,

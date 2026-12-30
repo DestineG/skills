@@ -1,13 +1,20 @@
 ---
 name: intake-router
-description: Triage external workflows, videos, X threads, articles, GitHub repos, or raw ideas against existing local skills, rules, and catalog assets into a 30-second anti-bloat proposal before landing approved changes. Use ONLY when evaluating, absorbing, adapting, or routing external AI practices into capability repos. Do NOT use for plain video summarization (video-summarizer), GitHub PR/CI tasks (gh-cli), installing or managing catalog units (skill-hub), switching rule presets (rules-manager), single-repo doc maintenance (repo-docs), or routine coding and verification (verify).
+description: Triage external AI practices (videos, repos, articles, ideas) into proposals, or onboard/standardize local skills/projects for skill-hub (add to store, 把这个加进我们的商店). Do NOT use for video-summarizer, gh-cli, shub ops, rules-manager, or repo-docs.
 ---
 
 # Intake Router
 
-Turn untrusted external sources into a concise, anti-bloat **Triage Proposal** grounded in your actual local inventory, then hand off only user-approved items to their canonical responsibility repo.
+Route external AI practices into a concise, anti-bloat **Triage Proposal**, OR audit and standardize an existing local skill/project for `skill-hub` onboarding before touching any file.
 
-> **Path rule**: Invoke `inventory.py` via `<skill_dir>/scripts/inventory.py`, where `<skill_dir>` is the directory containing this `SKILL.md`. Do not assume `CWD` is `<skill_dir>`.
+## Two-Path Routing
+
+| Path | Trigger | Next Action |
+|---|---|---|
+| **Path A — External Practice Intake** | External URLs, videos, X threads, articles, external GitHub repos, raw ideas | Follow **Stages 1–5** below (read-only `inventory.py` → 30-second Triage Proposal → User Gate). |
+| **Path B — Existing Local Asset Store Onboarding** | Existing local skill/project to standardize or add to store (*"把这个加进我们的商店"*, *"add to store"*, *"standardize for skill-hub"*) | **STOP here.** Run read-only `scripts/readiness.py`, read `<skill_dir>/references/onboarding.md`, and present a compact Gate A Standardization Plan (`<= 250` words) before touching any file. |
+
+> **Path rule**: Invoke scripts via `<skill_dir>/scripts/inventory.py` (Path A) or `<skill_dir>/scripts/readiness.py` (Path B), where `<skill_dir>` is the directory containing this `SKILL.md`. Do not assume `CWD` is `<skill_dir>`.
 
 ## Stage 1 — Normalize & Read-Only Inventory
 

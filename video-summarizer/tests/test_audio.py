@@ -87,3 +87,21 @@ def test_success_returns_mp3_even_if_cleanup_fails(tmp_path, monkeypatch, fake_f
     else:
         assert not warnings
         assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("filename", ["audio_dl_1234abcd.m4a", "audio_dl_5678ef01.mp3"])
+def test_unique_download_stem_preserves_preexisting_audio_mp3(tmp_path, fake_ffmpeg, filename):
+    existing = tmp_path / "audio.mp3"
+    existing.write_bytes(b"preexisting-audio")
+    downloaded = tmp_path / filename
+    downloaded.write_bytes(b"downloaded-audio")
+
+    path, before, after, compressed, warnings = compress_audio_to_speech_mp3(downloaded)
+
+    expected_out = downloaded.with_suffix(".mp3")
+    assert path == expected_out
+    assert path.read_bytes() == b"mp3"
+    assert compressed and not warnings
+    assert (before, after) == (len(b"downloaded-audio"), len(b"mp3"))
+    assert existing.read_bytes() == b"preexisting-audio"
+    assert set(tmp_path.iterdir()) == {existing, expected_out}

@@ -1,0 +1,6 @@
+schema_version = 1
+kind = "python-uv"
+python = ">=3.11"
+lock = "requirements.lock"
+verify_imports = ["httpx", "socksio", "socks", "imageio_ffmpeg", "yt_dlp", "youtube_transcript_api"]
+timeout_sec = 240

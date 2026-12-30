@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import time
 from urllib.parse import parse_qs, quote, urlencode, urlparse
+from uuid import uuid4
+import warnings as _py_warnings
 
 import httpx
 
@@ -14,10 +16,12 @@ from adapters.base import BaseAdapter
 from common import (
     FetchOptions,
     FetchResult,
+    UnavailablePageError,
     clean_bilibili_subtitle_json,
     default_headers,
     is_bilibili_url,
     normalize_lang,
+    pick_preferred_lang,
 )
 
 _BV_RE = re.compile(r"\b(BV[0-9A-Za-z]{10})\b")
@@ -30,6 +34,98 @@ _WBI_MIXIN_KEY_ENC_TAB = [
     37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
     22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
 ]
+
+
+def _select_bilibili_subtitle(
+    valid_tracks: list[dict],
+    preferred_langs: list[str] | None = None,
+) -> dict | None:
+    """Select the best Bilibili subtitle, ranking all matching manual regional variants before AI fallbacks."""
+    if not valid_tracks:
+        return None
+
+    manual_tracks: list[tuple[str, dict]] = []
+    ai_tracks: list[tuple[str, dict]] = []
+    for item in valid_tracks:
+        norm_lan = normalize_lang(str(item.get("lan", "")))
+        if norm_lan.startswith("ai-"):
+            ai_tracks.append((norm_lan[3:], item))
+        else:
+            manual_tracks.append((norm_lan, item))
+
+    def _match_pool(pool: list[tuple[str, dict]], langs: list[str]) -> dict | None:
+        codes = [code for code, _ in pool if code]
+        if not codes:
+            return None
+        chosen = pick_preferred_lang(codes, langs)
+        if chosen is None:
+            return None
+        return next((item for code, item in pool if code == chosen), None)
+
+    requested: list[str] = []
+    for lang in preferred_langs or []:
+        norm = normalize_lang(lang)
+        if norm and norm not in requested:
+            requested.append(norm)
+
+    explicit_ai_primaries = {
+        norm[3:].split("-", 1)[0]
+        for norm in requested
+        if norm.startswith("ai-") and len(norm) > 3
+    }
+
+    # Build ordered selection steps preserving explicit ai-* requests at their exact position,
+    # while grouping manual language-family variants ahead of implicit AI fallback for that family.
+    steps: list[tuple[str, list[str]]] = []
+    scheduled_families: set[str] = set()
+    for norm in requested:
+        if norm.startswith("ai-"):
+            base = norm[3:]
+            if base:
+                steps.append(("ai", [base]))
+            continue
+        primary = norm.split("-", 1)[0]
+        if primary in scheduled_families:
+            continue
+        scheduled_families.add(primary)
+        family_prefs = [
+            cand
+            for cand in requested
+            if not cand.startswith("ai-") and cand.split("-", 1)[0] == primary
+        ]
+        steps.append(("manual", family_prefs))
+        if primary not in explicit_ai_primaries:
+            steps.append(("ai", [primary]))
+
+    # Default language-family fallback order (manual regional variants before AI)
+    steps.extend(
+        [
+            ("manual", ["zh-cn", "zh-hans", "zh-hk", "zh-tw", "zh-hant", "zh"]),
+            ("ai", ["zh"]),
+            ("manual", ["en-us", "en"]),
+            ("ai", ["en"]),
+        ]
+    )
+
+    for kind, langs in steps:
+        pool = manual_tracks if kind == "manual" else ai_tracks
+        picked = _match_pool(pool, langs)
+        if picked is not None:
+            return picked
+
+    if manual_tracks:
+        return manual_tracks[0][1]
+    return valid_tracks[0]
+
+
+def _parse_positive_int(raw_value: object) -> int | None:
+    if isinstance(raw_value, bool) or raw_value is None:
+        return None
+    try:
+        parsed = int(raw_value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
 
 
 class BilibiliAdapter(BaseAdapter):
@@ -54,17 +150,23 @@ class BilibiliAdapter(BaseAdapter):
     def _parse_ids(self, url: str) -> tuple[str | None, int | None, int]:
         parsed = urlparse(url)
         qs = parse_qs(parsed.query)
-        page_num = int(qs.get("p", ["1"])[0] or 1)
+        raw_page = qs.get("p", ["1"])[0]
 
         bv_match = _BV_RE.search(url)
+        av_match = None if bv_match else _AV_RE.search(url)
+        if not bv_match and not av_match:
+            raise ValueError(f"Could not extract BV/av ID from Bilibili URL: {url}")
+
+        try:
+            page_num = int(raw_page) if raw_page else 1
+        except ValueError as exc:
+            raise UnavailablePageError(f"Invalid Bilibili page number p={raw_page!r}") from exc
+        if page_num <= 0:
+            raise UnavailablePageError(f"Invalid Bilibili page number p={page_num}")
+
         if bv_match:
             return bv_match.group(1), None, page_num
-
-        av_match = _AV_RE.search(url)
-        if av_match:
-            return None, int(av_match.group(1)), page_num
-
-        raise ValueError(f"Could not extract BV/av ID from Bilibili URL: {url}")
+        return None, int(av_match.group(1)), page_num
 
     def _load_cookies(self, opts: FetchOptions, warnings: list[str]) -> tuple[httpx.Cookies, bool]:
         cookies = httpx.Cookies()
@@ -73,14 +175,18 @@ class BilibiliAdapter(BaseAdapter):
         if opts.cookies:
             try:
                 jar = http.cookiejar.MozillaCookieJar(opts.cookies)
-                jar.load(ignore_discard=True, ignore_expires=True)
+                with _py_warnings.catch_warnings():
+                    _py_warnings.simplefilter("ignore", UserWarning)
+                    jar.load(ignore_discard=True, ignore_expires=True)
                 for c in jar:
                     if not c.domain or "bilibili.com" in c.domain:
                         cookies.set(c.name, c.value, domain=c.domain or ".bilibili.com", path=c.path or "/")
                         if c.name == "SESSDATA" and c.value:
                             has_sessdata = True
             except Exception as exc:
-                warnings.append(f"Failed to load Bilibili cookies file '{opts.cookies}': {exc}")
+                warnings.append(
+                    f"Could not load cookies file ({type(exc).__name__}); continuing without cookies."
+                )
 
         if opts.cookies_from_browser:
             try:
@@ -138,29 +244,7 @@ class BilibiliAdapter(BaseAdapter):
 
     def _pick_subtitle(self, sub_list: list[dict], preferred_langs: list[str] | None = None) -> dict | None:
         valid = [item for item in (sub_list or []) if str(item.get("subtitle_url") or "").strip()]
-        if not valid:
-            return None
-
-        ordered_prefs: list[str] = []
-        for lang in preferred_langs or []:
-            norm = normalize_lang(lang)
-            if norm and norm not in ordered_prefs:
-                ordered_prefs.append(norm)
-            if norm.startswith("zh") and "ai-zh" not in ordered_prefs:
-                ordered_prefs.append("ai-zh")
-            elif norm.startswith("en") and "ai-en" not in ordered_prefs:
-                ordered_prefs.append("ai-en")
-
-        for fallback in ("zh-cn", "zh-hans", "ai-zh", "zh-hk", "zh-tw", "zh-hant", "en-us", "en", "ai-en"):
-            if fallback not in ordered_prefs:
-                ordered_prefs.append(fallback)
-
-        for lang in ordered_prefs:
-            for item in valid:
-                if normalize_lang(str(item.get("lan", ""))) == lang:
-                    return item
-
-        return valid[0]
+        return _select_bilibili_subtitle(valid, preferred_langs)
 
     def _download_subtitle(
         self,
@@ -177,7 +261,7 @@ class BilibiliAdapter(BaseAdapter):
         cleaned = clean_bilibili_subtitle_json(sub_resp.json())
         if not cleaned.strip():
             return None
-        sub_path = out_dir / "subtitle.txt"
+        sub_path = out_dir / f"subtitle_{uuid4().hex[:8]}.txt"
         sub_path.write_text(cleaned, encoding="utf-8")
         return sub_path
 
@@ -221,22 +305,86 @@ class BilibiliAdapter(BaseAdapter):
             author = str(data.get("owner", {}).get("name", "")).strip()
             description = str(data.get("desc", "")).strip()
 
-            pages = data.get("pages") or []
-            if pages and 1 <= page_num <= len(pages):
-                page_info = pages[page_num - 1]
-                cid = int(page_info["cid"])
+            view_default_cid = _parse_positive_int(data.get("cid"))
+
+            if page_num is None or page_num <= 0:
+                raise UnavailablePageError(f"Invalid Bilibili page number p={page_num}")
+
+            raw_pages = data.get("pages")
+            page_entries = raw_pages if isinstance(raw_pages, list) else []
+            page_info: dict | None = None
+            has_explicit_page_nums = False
+            for item in page_entries:
+                if not isinstance(item, dict):
+                    continue
+                raw_page_idx = item.get("page")
+                if raw_page_idx is not None:
+                    has_explicit_page_nums = True
+                    if isinstance(raw_page_idx, bool):
+                        continue
+                    try:
+                        if int(raw_page_idx) == page_num:
+                            page_info = item
+                            break
+                    except (TypeError, ValueError):
+                        continue
+            if page_info is None and not has_explicit_page_nums and 1 <= page_num <= len(page_entries):
+                candidate = page_entries[page_num - 1]
+                if isinstance(candidate, dict):
+                    page_info = candidate
+
+            valid_page_count = sum(
+                1
+                for item in page_entries
+                if isinstance(item, dict) and _parse_positive_int(item.get("cid")) is not None
+            )
+            selected_page_cid = (
+                _parse_positive_int(page_info.get("cid")) if page_info is not None else None
+            )
+
+            def _cid_belongs_to_other_page(candidate_cid: int) -> bool:
+                for idx, item in enumerate(page_entries):
+                    if not isinstance(item, dict):
+                        continue
+                    item_cid = _parse_positive_int(item.get("cid"))
+                    if item_cid != candidate_cid:
+                        continue
+                    raw_p = item.get("page")
+                    if raw_p is not None and not isinstance(raw_p, bool):
+                        try:
+                            if int(raw_p) != page_num:
+                                return True
+                            continue
+                        except (TypeError, ValueError):
+                            pass
+                    if not has_explicit_page_nums and (idx + 1) != page_num:
+                        return True
+                return False
+
+            if page_info is not None and selected_page_cid is not None:
+                cid = selected_page_cid
                 duration_sec = int(page_info.get("duration") or data.get("duration") or 0)
-                if len(pages) > 1 and page_info.get("part"):
+                if len(page_entries) > 1 and page_info.get("part"):
                     title = f"{title} [P{page_num}: {page_info['part']}]"
-            else:
-                cid = int(data["cid"])
+            elif page_num > 1:
+                raise UnavailablePageError(
+                    f"Requested Bilibili page p={page_num} is unavailable (available pages: {valid_page_count})"
+                )
+            elif view_default_cid is not None and not _cid_belongs_to_other_page(view_default_cid):
+                cid = view_default_cid
                 duration_sec = int(data.get("duration") or 0)
+            else:
+                raise UnavailablePageError(
+                    f"Requested Bilibili page p={page_num} is unavailable (available pages: {valid_page_count})"
+                )
 
             referer = f"https://www.bilibili.com/video/{bvid}/" if bvid else "https://www.bilibili.com/"
 
             # 1. Try subtitles first unless --force-audio
             if not opts.force_audio:
-                # 1a. Primary: WBI-signed /x/player/wbi/v2 (returns AI subtitles ai-zh/ai-en when logged in)
+                candidates: list[dict] = []
+
+                # 1a. Collect WBI-signed /x/player/wbi/v2 tracks (includes AI subtitles when logged in)
                 try:
                     mixin_key, is_login = self._get_wbi_mixin_key(client)
                     if has_sessdata and not is_login:
@@ -259,37 +407,66 @@ class BilibiliAdapter(BaseAdapter):
                         wbi_resp.raise_for_status()
                         wbi_json = wbi_resp.json()
                         if wbi_json.get("code") == 0:
-                            wbi_subs = (
-                                wbi_json.get("data", {}).get("subtitle", {}).get("subtitles") or []
+                            wbi_data = wbi_json.get("data")
+                            wbi_sub_obj = (
+                                wbi_data.get("subtitle") if isinstance(wbi_data, dict) else None
                             )
-                            picked = self._pick_subtitle(wbi_subs, opts.lang)
-                            if picked:
-                                sub_path = self._download_subtitle(client, picked, referer, out_dir)
-                                if sub_path:
-                                    lan = str(picked.get("lan", "")).strip()
-                                    return FetchResult(
-                                        site=self.name,
-                                        url=resolved_url,
-                                        title=title,
-                                        author=author,
-                                        duration_sec=duration_sec,
-                                        description=description,
-                                        content_type="subtitle",
-                                        subtitle_path=str(sub_path),
-                                        subtitle_source=f"bilibili_wbi:{lan}" if lan else "bilibili_wbi",
-                                        warnings=warnings,
-                                    )
+                            raw_wbi_subs = (
+                                wbi_sub_obj.get("subtitles")
+                                if isinstance(wbi_sub_obj, dict)
+                                else None
+                            )
+                            wbi_subs = raw_wbi_subs if isinstance(raw_wbi_subs, list) else []
+                            for item in wbi_subs:
+                                if (
+                                    isinstance(item, dict)
+                                    and str(item.get("subtitle_url") or "").strip()
+                                ):
+                                    candidates.append({**item, "_source_prefix": "bilibili_wbi"})
                 except Exception as exc:
                     warnings.append(f"Bilibili WBI subtitle probe failed, continuing fallback: {exc}")
 
-                # 1b. Secondary: public subtitle list from /x/web-interface/view
-                sub_list = data.get("subtitle", {}).get("list") or []
-                picked = self._pick_subtitle(sub_list, opts.lang)
-                if picked:
+                # 1b. Collect public subtitle list from /x/web-interface/view (scoped to selected cid)
+                subtitle_obj = (
+                    data.get("subtitle") if isinstance(data.get("subtitle"), dict) else {}
+                )
+                raw_sub_list = subtitle_obj.get("list")
+                sub_list = raw_sub_list if isinstance(raw_sub_list, list) else []
+                selected_cid: int | None = cid
+                for item in sub_list:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_item_cid = item.get("cid")
+                    if raw_item_cid is not None:
+                        try:
+                            item_cid = int(raw_item_cid)
+                        except (TypeError, ValueError):
+                            continue
+                        if selected_cid is not None and item_cid != selected_cid:
+                            continue
+                    elif selected_cid is not None and selected_cid != view_default_cid:
+                        continue
+                    if str(item.get("subtitle_url") or "").strip():
+                        candidates.append({**item, "_source_prefix": "bilibili_view"})
+
+                # 1c. Rank eligible tracks from BOTH WBI and public view together
+                remaining = list(candidates)
+                tried_urls: set[str] = set()
+                while remaining:
+                    picked = self._pick_subtitle(remaining, opts.lang)
+                    if not picked:
+                        break
+                    remaining = [item for item in remaining if item is not picked]
+                    sub_url = str(picked.get("subtitle_url") or "").strip()
+                    norm_url = "https:" + sub_url if sub_url.startswith("//") else sub_url
+                    if norm_url in tried_urls:
+                        continue
+                    tried_urls.add(norm_url)
                     try:
                         sub_path = self._download_subtitle(client, picked, referer, out_dir)
                         if sub_path:
                             lan = str(picked.get("lan", "")).strip()
+                            source_prefix = str(picked.get("_source_prefix") or "bilibili_view")
                             return FetchResult(
                                 site=self.name,
                                 url=resolved_url,
@@ -299,11 +476,11 @@ class BilibiliAdapter(BaseAdapter):
                                 description=description,
                                 content_type="subtitle",
                                 subtitle_path=str(sub_path),
-                                subtitle_source=f"bilibili_view:{lan}" if lan else "bilibili_view",
+                                subtitle_source=f"{source_prefix}:{lan}" if lan else source_prefix,
                                 warnings=warnings,
                             )
                     except Exception as exc:
-                        warnings.append(f"Subtitle download failed, falling back to audio: {exc}")
+                        warnings.append(f"Subtitle download failed, continuing fallback: {exc}")
 
                 if not has_sessdata:
                     warnings.append(
@@ -333,7 +510,7 @@ class BilibiliAdapter(BaseAdapter):
 
             best_small = sorted(audios, key=lambda a: int(a.get("bandwidth", 0)))[0]
             audio_urls = [best_small["baseUrl"]] + list(best_small.get("backupUrl") or [])
-            audio_path = out_dir / "audio.m4a"
+            audio_path = out_dir / f"audio_dl_{uuid4().hex[:8]}.m4a"
 
             last_err: Exception | None = None
             for candidate in audio_urls:
@@ -351,6 +528,7 @@ class BilibiliAdapter(BaseAdapter):
                     last_err = exc
 
             if last_err is not None:
+                audio_path.unlink(missing_ok=True)
                 raise RuntimeError(f"Failed to download Bilibili audio stream: {last_err}") from last_err
 
             raw_size = audio_path.stat().st_size

@@ -3,11 +3,20 @@ from __future__ import annotations
 from pathlib import Path
 import re
 from urllib.parse import parse_qs, urlparse
+from uuid import uuid4
 
 import yt_dlp
 
 from adapters.base import BaseAdapter
-from common import FetchOptions, FetchResult, clean_vtt_or_srt, format_ts, pick_preferred_lang
+from common import (
+    FetchOptions,
+    FetchResult,
+    build_ytdlp_outtmpl,
+    clean_vtt_or_srt,
+    format_ts,
+    isolated_cookiefile,
+    pick_preferred_lang,
+)
 
 _YT_ID_RE = re.compile(r"^[0-9A-Za-z_-]{11}$")
 
@@ -36,15 +45,16 @@ class YouTubeAdapter(BaseAdapter):
             return parts[1]
         return None
 
-    def _base_ydl_opts(self, opts: FetchOptions) -> dict:
+    def _base_ydl_opts(self, opts: FetchOptions, *, cookiefile: str | None = None) -> dict:
         ydl_opts: dict = {
             "quiet": True,
             "no_warnings": True,
             "noprogress": True,
             "noplaylist": True,
+            "cachedir": False,
         }
-        if opts.cookies:
-            ydl_opts["cookiefile"] = opts.cookies
+        if cookiefile:
+            ydl_opts["cookiefile"] = cookiefile
         if opts.cookies_from_browser:
             ydl_opts["cookiesfrombrowser"] = (opts.cookies_from_browser,)
         if opts.proxy is not None:
@@ -166,37 +176,46 @@ class YouTubeAdapter(BaseAdapter):
             return None
         chosen_lang, is_auto = picked
 
-        sub_opts = self._base_ydl_opts(opts)
-        sub_opts.update(
-            {
-                "skip_download": True,
-                "writesubtitles": not is_auto,
-                "writeautomaticsub": is_auto,
-                "subtitleslangs": [chosen_lang],
-                "subtitlesformat": "vtt/srt/best",
-                "outtmpl": str(out_dir / "yt_sub.%(ext)s"),
-            }
-        )
-        with yt_dlp.YoutubeDL(sub_opts) as ydl:
-            ydl.extract_info(url, download=True)
+        probe_prefix = f"yt_sub_{uuid4().hex[:8]}"
 
-        sub_files = sorted(
-            list(out_dir.glob("yt_sub*.vtt")) + list(out_dir.glob("yt_sub*.srt"))
-        )
-        if not sub_files:
-            return None
+        def probe_files() -> list[Path]:
+            return sorted(
+                p
+                for p in out_dir.glob(f"{probe_prefix}.*")
+                if p.is_file() and p.suffix.lower() in {".vtt", ".srt"}
+            )
 
-        try:
-            raw = sub_files[0].read_text(encoding="utf-8", errors="replace")
-            cleaned = clean_vtt_or_srt(raw)
-        finally:
-            for sf in sub_files:
-                sf.unlink(missing_ok=True)
+        with isolated_cookiefile(opts.cookies, out_dir) as cookie_copy:
+            sub_opts = self._base_ydl_opts(opts, cookiefile=cookie_copy)
+            sub_opts.update(
+                {
+                    "skip_download": True,
+                    "writesubtitles": not is_auto,
+                    "writeautomaticsub": is_auto,
+                    "subtitleslangs": [chosen_lang],
+                    "subtitlesformat": "vtt/srt/best",
+                    "outtmpl": build_ytdlp_outtmpl(out_dir, f"{probe_prefix}.%(ext)s"),
+                }
+            )
+            try:
+                with yt_dlp.YoutubeDL(sub_opts) as ydl:
+                    ydl.extract_info(url, download=True)
 
-        if not cleaned.strip():
-            return None
-        kind = "auto" if is_auto else "manual"
-        return cleaned, f"youtube_ytdlp:{kind}:{chosen_lang}"
+                sub_files = probe_files()
+                if not sub_files:
+                    return None
+
+                for sf in sub_files:
+                    raw = sf.read_text(encoding="utf-8", errors="replace")
+                    cleaned = clean_vtt_or_srt(raw)
+                    if cleaned.strip():
+                        kind = "auto" if is_auto else "manual"
+                        return cleaned, f"youtube_ytdlp:{kind}:{chosen_lang}"
+                return None
+            finally:
+                for sf in out_dir.glob(f"{probe_prefix}.*"):
+                    if sf.is_file():
+                        sf.unlink(missing_ok=True)
 
     def fetch(self, url: str, opts: FetchOptions) -> FetchResult:
         out_dir = Path(opts.out_dir)
@@ -204,10 +223,11 @@ class YouTubeAdapter(BaseAdapter):
         warnings: list[str] = []
 
         # Extract metadata without downloading first
-        info_opts = self._base_ydl_opts(opts)
-        info_opts["skip_download"] = True
-        with yt_dlp.YoutubeDL(info_opts) as ydl:
-            info = ydl.extract_info(url, download=False) or {}
+        with isolated_cookiefile(opts.cookies, out_dir) as cookie_copy:
+            info_opts = self._base_ydl_opts(opts, cookiefile=cookie_copy)
+            info_opts["skip_download"] = True
+            with yt_dlp.YoutubeDL(info_opts) as ydl:
+                info = ydl.extract_info(url, download=False) or {}
 
         title = str(info.get("title") or "").strip()
         author = str(info.get("uploader") or info.get("channel") or "").strip()
@@ -222,7 +242,7 @@ class YouTubeAdapter(BaseAdapter):
                     api_res = self._try_transcript_api(video_id, opts.lang, opts.proxy)
                     if api_res:
                         transcript, source = api_res
-                        sub_path = out_dir / "subtitle.txt"
+                        sub_path = out_dir / f"subtitle_{uuid4().hex[:8]}.txt"
                         sub_path.write_text(transcript, encoding="utf-8")
                         return FetchResult(
                             site=self.name,
@@ -246,7 +266,7 @@ class YouTubeAdapter(BaseAdapter):
                 ydl_res = self._try_ytdlp_subtitles(url, info, opts, out_dir)
                 if ydl_res:
                     transcript, source = ydl_res
-                    sub_path = out_dir / "subtitle.txt"
+                    sub_path = out_dir / f"subtitle_{uuid4().hex[:8]}.txt"
                     sub_path.write_text(transcript, encoding="utf-8")
                     return FetchResult(
                         site=self.name,
@@ -261,28 +281,45 @@ class YouTubeAdapter(BaseAdapter):
                         warnings=warnings,
                     )
             except Exception as exc:
-                warnings.append(f"YouTube yt-dlp subtitle fallback failed, falling back to audio: {exc}")
+                warnings.append(
+                    f"YouTube yt-dlp subtitle fallback failed, falling back to audio: {exc}"
+                )
 
         # 2. Download smallest speech-friendly audio stream via yt-dlp
-        dl_opts = self._base_ydl_opts(opts)
+        dl_prefix = f"audio_dl_{uuid4().hex[:8]}"
         audio_fmt = (
             "worstaudio[abr>=24]/worstaudio/bestaudio/best"
             if opts.compress_audio
             else "worstaudio[ext=m4a]/bestaudio[ext=m4a]/worstaudio/bestaudio/best"
         )
-        dl_opts.update(
-            {
-                "format": audio_fmt,
-                "outtmpl": str(out_dir / "audio.%(ext)s"),
-            }
-        )
-        with yt_dlp.YoutubeDL(dl_opts) as ydl:
-            dl_info = ydl.extract_info(url, download=True) or {}
-            audio_file = ydl.prepare_filename(dl_info)
+        with isolated_cookiefile(opts.cookies, out_dir) as cookie_copy:
+            dl_opts = self._base_ydl_opts(opts, cookiefile=cookie_copy)
+            dl_opts.update(
+                {
+                    "format": audio_fmt,
+                    "outtmpl": build_ytdlp_outtmpl(out_dir, f"{dl_prefix}.%(ext)s"),
+                }
+            )
+            with yt_dlp.YoutubeDL(dl_opts) as ydl:
+                dl_info = ydl.extract_info(url, download=True) or {}
+                audio_file = ydl.prepare_filename(dl_info)
 
-        audio_path = Path(audio_file)
-        if not audio_path.exists():
-            matches = sorted(out_dir.glob("audio.*"))
+        audio_path: Path | None = None
+        if audio_file:
+            candidate = Path(audio_file)
+            if (
+                candidate.is_file()
+                and candidate.parent.resolve() == out_dir.resolve()
+                and candidate.name.startswith(f"{dl_prefix}.")
+            ):
+                audio_path = candidate
+
+        if audio_path is None:
+            matches = sorted(
+                p
+                for p in out_dir.glob(f"{dl_prefix}.*")
+                if p.is_file() and p.suffix.lower() not in {".part", ".ytdl"}
+            )
             if not matches:
                 raise RuntimeError("yt-dlp finished but no audio file was created")
             audio_path = matches[0]
