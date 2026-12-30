@@ -17,13 +17,14 @@ canary = "RULES_CANARY_GLOBAL_MINIMAL_SAFE_V1"
 scope = "global"
 title = "Strict Engineering"
 file = "strict-engineering.md"
-summary = "High-rigor software engineering rules emphasizing contract fidelity, verification evidence, and minimal clean diffs."
+summary = "High-rigor software engineering rules emphasizing upfront spec alignment, contract fidelity, verification evidence, and minimal clean diffs."
 characteristics = [
-  "Moderate token overhead (~420 tokens)",
-  "Requires reading contracts/code before editing, proving changes with real test commands, and avoiding scope creep",
+  "Moderate token overhead (~465 tokens)",
+  "Clarifies missing goals, constraints, acceptance bars, or optimization metrics before mutating files",
+  "Requires reading contracts/code before editing, proving changes via real tests (and verify when available), and highlighting high-risk diffs for human review",
   "Enforces secret hygiene, rollback awareness, and explicit edge-case handling"
 ]
-token_estimate = 420
+token_estimate = 465
 canary = "RULES_CANARY_GLOBAL_STRICT_ENG_V1"
 
 [presets.research-ml]
