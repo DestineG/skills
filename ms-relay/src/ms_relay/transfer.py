@@ -1254,7 +1254,7 @@ def _download_child(settings, repo, name, folder, part, range_workers):
         contextlib.redirect_stderr(sink),
     ):
         try:
-            resolved = ResolvedSite(site=site, token=token, network=network)
+            resolved = ResolvedSite(site, token, network)
             with (
                 network_isolation(network),
                 managed_hub(

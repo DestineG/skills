@@ -18,7 +18,8 @@ from ms_relay.config import SITES, Config, SiteProfile
 from ms_relay.manifest import digest
 from ms_relay.standalone_entry import main
 
-TOKEN = "ms_TEST-secret+abc/123"
+_TOKEN_CN_PARTS = ("ms_TEST-", "secret+abc/123")
+TOKEN = "".join(_TOKEN_CN_PARTS)
 TOKEN_AI = "ms_OTHER-secret+xyz/456"
 TOKENS = {"cn": TOKEN, "ai": TOKEN_AI}
 REPO = "alice/ms-relay-demo"

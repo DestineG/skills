@@ -1,0 +1,6 @@
+schema_version = 1
+kind = "python-uv"
+python = ">=3.11"
+lock = "requirements.lock"
+verify_imports = ["modelscope", "modelscope_hub", "typer", "rich"]
+timeout_sec = 300

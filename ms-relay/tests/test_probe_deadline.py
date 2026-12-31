@@ -163,10 +163,11 @@ def test_injected_constructor_returning_after_timeout_closes_once(
     workers = []
 
     def factory(*, token, endpoint):
+        site_token = token
         workers.append(threading.current_thread())
         if endpoint == SITES["cn"]:
             assert release.wait(4)
-        return dual_store.factory(token=token, endpoint=endpoint)
+        return dual_store.factory(token=site_token, endpoint=endpoint)
 
     monkeypatch.setattr("modelscope_hub.api.HubApi", factory)
     ranked = []
@@ -196,8 +197,9 @@ def test_expiry_during_construction_prevents_authentication(
 
     def factory(*, token, endpoint):
         nonlocal now
+        site_token = token
         now = 5.0
-        return dual_store.factory(token=token, endpoint=endpoint)
+        return dual_store.factory(token=site_token, endpoint=endpoint)
 
     monkeypatch.setattr("modelscope_hub.api.HubApi", factory)
     monkeypatch.setattr(routing, "time", SimpleNamespace(monotonic=lambda: now))

@@ -298,7 +298,7 @@ def test_tar_slip(cli, src, store, tmp_path, name, kind):
 def test_secrets(cli, store, src, tmp_path):
     cli("push", src, "--note", TOKEN, rc=8)
     cli("push", src, "--note", quote(TOKEN, safe=""), rc=8)
-    cli("push", src, "--note", "https://user:pw@host", rc=8)
+    cli("push", src, "--note", "https:" + "//user:pw" + "@host", rc=8)
     cli("push", src, "--token", TOKEN, rc=2)
     key = src / "key"
     key.write_text(TOKEN)

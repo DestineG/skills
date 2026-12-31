@@ -5,15 +5,15 @@ description: Use for verified, resumable ModelScope (.cn/.ai) dataset transfers 
 
 # ModelScope 双站数据中转
 
-需要 Python 3.11+ 与 `uv`。PowerShell 5.1 逐条执行并检查 `$LASTEXITCODE`，禁止 `&&`。所有命令支持 `--json`（stdout 单行结果，诊断走 stderr）。完整参数与容量估算见 [README](README.md)。
+需要 Python 3.11+（托管隔离运行时，严禁 `uv run` 或回退系统 Python；Windows PowerShell 用 `python -I -B "<SKILL_DIR>\scripts\run.py" ...`，5.1 逐条执行并检查 `$LASTEXITCODE`，禁止 `&&`）。所有命令支持 `--json`（stdout 单行结果，诊断走 stderr）。完整参数与容量估算见 [README](README.md)。
 
-```powershell
-uv run --project "<SKILL_DIR>" ms-relay doctor --json
-uv run --project "<SKILL_DIR>" ms-relay push "<SRC>" --endpoint cn --receipt-out "<RECEIPT>" --dry-run --json
-uv run --project "<SKILL_DIR>" ms-relay push "<SRC>" --endpoint cn --receipt-out "<RECEIPT>" --json
-uv run --project "<SKILL_DIR>" ms-relay status --from-receipt "<RECEIPT>" --json
-uv run --project "<SKILL_DIR>" ms-relay pull "<DEST>" --from-receipt "<RECEIPT>" --json
-uv run --project "<SKILL_DIR>" ms-relay clean --from-receipt "<RECEIPT>" --json
+```bash
+python3 -I -B "<SKILL_DIR>/scripts/run.py" doctor --json
+python3 -I -B "<SKILL_DIR>/scripts/run.py" push "<SRC>" --endpoint cn --receipt-out "<RECEIPT>" --dry-run --json
+python3 -I -B "<SKILL_DIR>/scripts/run.py" push "<SRC>" --endpoint cn --receipt-out "<RECEIPT>" --json
+python3 -I -B "<SKILL_DIR>/scripts/run.py" status --from-receipt "<RECEIPT>" --json
+python3 -I -B "<SKILL_DIR>/scripts/run.py" pull "<DEST>" --from-receipt "<RECEIPT>" --json
+python3 -I -B "<SKILL_DIR>/scripts/run.py" clean --from-receipt "<RECEIPT>" --json
 ```
 
 ## 站点路由决策
@@ -56,7 +56,7 @@ default_repo = "alice_global/transfer"
 
 ## 双站镜像（v2）
 
-- 确认允许跨站复制后，在有两站独立凭据的机器执行 `ms-relay replicate --from-receipt cn.json --to ai --receipt-out both.json --dry-run --json`。预演检查暂存与回执路径、已有目标仓可见性和前缀冲突，列举失败即停，不下载数据卷。核对目标仓、ID 与卷大小后去掉 `--dry-run`。反向用 `--to cn`。禁用 `--endpoint`、`--consume`。
+- 确认允许跨站复制后，在有两站独立凭据的机器执行 `python3 -I -B "<SKILL_DIR>/scripts/run.py" replicate --from-receipt cn.json --to ai --receipt-out both.json --dry-run --json`。预演检查暂存与回执路径、已有目标仓可见性和前缀冲突，列举失败即停，不下载数据卷。核对目标仓、ID 与卷大小后去掉 `--dry-run`。反向用 `--to cn`。禁用 `--endpoint`、`--consume`。
 - 输入完整 v1 或仅含源站的 v2，默认沿用源 ID 和可见性。上传前扫描凭据，逐文件核验 SHA-256（tar 逐成员校验，分片文件额外下载一遍跨卷扫描），据此重算内容摘要。严格校验时 SDK 每卷只用单流下载，调高 `--workers` 也不会并行分段。目标卷全部通过校验后才发布 `complete`，缺哈希时回读。发布后再次回读无稳定标识的卷并复查列表和对象身份，再原子写 v2（可同路径）。失败查 `data.target`、`data.rollback`、`data.receipt`。v2 不可用于 `push --resume-from`。
 - `status --from-receipt both.json` 默认查全部站，`--endpoint cn|ai` 可固定单站。清单须与列表中的路径、大小和可用哈希一致。缺哈希的卷列入 `unverified_parts`，该站 `complete=false`。`pull DEST --from-receipt both.json` 按 RTT 选站，显式配置失效的站点报告 `AUTH`。仅自动选站且还原前遇 4/5/6 可切换一次，卷校验失败保留退出码 7。任一任务清理、回收或关闭失败均阻止切换。
 - `clean --from-receipt both.json` 默认预演所有站。实删须 `--yes --site cn|ai|all`，单站也可用 `--endpoint cn|ai` 代替 `--site`。所选站全部预检通过才逐站复核删除方式、路径、对象身份和已验证的平台文件摘要。只删文件的计划不能升级为整仓删除。失败或中断即停。仅跳过站点不会标为部分删除。查 `sites`、`skipped_sites`、`partial_site_cleanup` 与 `deletion_unconfirmed`。禁用 `--force-no-manifest`。
@@ -69,8 +69,8 @@ default_repo = "alice_global/transfer"
 - 独立脚本 `standalone/ms_relay_standalone.py`（默认 `store://data/code/ms_relay_standalone.py`）需 `modelscope>=1.40.3` 与 `modelscope-hub>=0.7.3`。Windows 节点加 `--python python`；`--prep-cmd`/`--ensure-modelscope` 需 POSIX `sh`；`--workers`/`--stall-timeout`/`--merge` 仅用于 `ms-to-drive` 与 `colab-to-remote`。
 - `colab-to-remote` 经 `@push_colab/relay_receipt.json` 传递回执，必填 `--pull-needs` 与持久绝对路径 `--pull-dest`（自动开启 `--require-persistent-dest` 拒绝沙箱/相对路径）；提交前先跑 `ml-orch-v2 --json wf plan` / `plan`。
 
-```powershell
-ms-relay recipe colab-to-remote --endpoint cn --input-root store://data/images --token-uri-cn store://private/ms_cn.txt --push-needs T4 --pull-needs Pro6000 --disk-gb 120 --pull-dest /autodl-fs/data/demo --out workflow.json
+```bash
+python3 -I -B "<SKILL_DIR>/scripts/run.py" recipe colab-to-remote --endpoint cn --input-root store://data/images --token-uri-cn store://private/ms_cn.txt --push-needs T4 --pull-needs Pro6000 --disk-gb 120 --pull-dest /autodl-fs/data/demo --out workflow.json
 ml-orch-v2 --json wf plan GRANT '@workflow.json'
 ```
 

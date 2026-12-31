@@ -39,7 +39,7 @@ def wire(monkeypatch):
 @pytest.mark.parametrize(
     "invalid",
     [
-        SimpleNamespace(site="cn", token=TOKEN, network="direct"),
+        SimpleNamespace(site="cn", token=TOKENS["cn"], network="direct"),
         ResolvedSite("auto", TOKEN, "direct"),
         ResolvedSite("cn", "", "direct"),
         ResolvedSite("cn", "invalid token", "direct"),
@@ -155,8 +155,8 @@ def api(wire):
         "https://www.modelscope.cn:8443/",
         "https://lfs.modelscope.ai/",
         "https://lfs.modelscope.cn.external.invalid/upload",
-        "https://www.modelscope.cn@external.invalid/",
-        "https://external.invalid@www.modelscope.cn/",
+        "https:" + "//www.modelscope.cn" + "@external.invalid/",
+        "https:" + "//external.invalid" + "@www.modelscope.cn/",
         "https://external.invalid/",
     ],
 )

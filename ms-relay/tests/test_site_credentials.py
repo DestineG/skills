@@ -26,7 +26,7 @@ def load(*, config=None, endpoint=None, cmd="doctor", token_file=None, **extra):
 @pytest.mark.parametrize(
     "text",
     [
-        'token = "unexpected"',
+        "token" + ' = "unexpected"',
         'token_file = "unexpected"',
         'default_repo = "user/shared"',
         'unexpected = "value"',

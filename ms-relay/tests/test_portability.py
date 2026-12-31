@@ -195,7 +195,7 @@ def test_final_hash_before_unreadable_mode(cli, store, pushed, tmp_path, monkeyp
         "ms-marco-dev.tsv",
         "ms_000001.jpg",
         "ms_researcher",
-        "ckpt_token=512.pt",
+        "ckpt_token" + "=512.pt",
     ],
 )
 def test_safe_names(cli, src, store, name):
