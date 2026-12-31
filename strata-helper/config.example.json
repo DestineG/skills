@@ -3,7 +3,7 @@
   "profiles": {
     "<profile>": {
       "base_url": "http://127.0.0.1:8080/v1",
-      "api_key": "sk-strata-REPLACE_ME",
+      "api_key": "",
       "model": "",
       "timeout": 300,
       "ssh": {
@@ -34,7 +34,7 @@
     },
     "<other-profile>": {
       "base_url": "http://127.0.0.1:8081/v1",
-      "api_key": "REPLACE_ME",
+      "api_key": "",
       "model": "",
       "timeout": 300,
       "ssh": {

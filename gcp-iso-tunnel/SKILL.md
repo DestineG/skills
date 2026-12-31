@@ -801,7 +801,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Classify detach result before any write' }
 Assert-TierState D
 ```
 
-**S4　挂新 IP，强制核实新态 N。** [挂载映射](https://docs.cloud.google.com/sdk/gcloud/reference/compute/instances/add-access-config)时显式指定目标层级。`describe` 复核唯一 NAT 的名称、`natIP`、层级及新地址唯一 `users[0] == VM.selfLink`，旧地址保持 `RESERVED`。
+**S4　挂新 IP，强制核实新态 N。** [挂载映射](https://docs.cloud.google.com/sdk/gcloud/reference/compute/instances/add-access-config) 时显式指定目标层级。`describe` 复核唯一 NAT 的名称、`natIP`、层级及新地址唯一 `users[0] == VM.selfLink`，旧地址保持 `RESERVED`。
 
 ```powershell
 Assert-TierState D
@@ -1161,7 +1161,7 @@ ssh.exe -N -T -F $Fragment gcp-iso-tunnel
 使用单独的低权隧道私钥，禁止使用管理员私钥。**Mode B 的 `gcp-iso-tunnel.yaml` 含完整明文私钥**（`private-key` 为单行双引号标量，PEM 行以 `\n` 转义连接）。导入前先核对当前内核支持 [Mihomo SSH 的私钥与主机密钥字段](https://wiki.metacubex.one/en/config/proxies/ssh/)，并确认 Verge `profiles` 目录中的导入副本、生成的运行配置、缓存、备份、日志及剪贴板历史均不会扩大访问权限或进入云同步。任何一项无法保证时选 Mode A。
 
 - 必须已有可信 `known_hosts`。默认端口查 `<ip>`，非默认查 `[<ip>]:<port>`。`ssh-keygen.exe -F` 可精确定位哈希记录。拒绝 `@revoked`、`@cert-authority`、通配、冲突公钥、错误线格式。`-HostKey` 和 `-ExpectedHostKeyFingerprint` 是附加约束，均不能替代信任库。下例两项从独立可信来源取得。
-- 先用 `-DryRun` 检查路径、主机指纹和脱敏 YAML（`private-key: "[REDACTED_PRIVATE_KEY]"`）。此时未读私钥内容，正式写入还会验证单把完整、未加密的 PEM，含 OpenSSH 二进制头和非交互的 `ssh-keygen.exe -y` 解析。需要口令时保留加密保护，选 Mode A。
+- 先用 `-DryRun` 检查路径、主机指纹和脱敏 YAML（`private-key` 字段显示为 `[REDACTED_PRIVATE_KEY]`）。此时未读私钥内容，正式写入还会验证单把完整、未加密的 PEM，含 OpenSSH 二进制头和非交互的 `ssh-keygen.exe -y` 解析。需要口令时保留加密保护，选 Mode A。
 - 选择不存在的新目录最简单。既有目录及目标文件必须归当前用户所有、禁用继承且仅有当前用户 SID 一条完全控制 Allow ACE，目录还需对子目录和文件继承。`-Force` 不会修改宽 ACL。导出器受限创建同目录暂存文件，写前、写后、原子发布后均核验权限。输出为 UTF-8 无 BOM、LF 换行。
 - 读钥前和发布前，导出器都会从原始路径重新检查保护范围、仓库标记、物理目录和目标文件身份。受保护目录尚不存在时，按最近已有祖先的物理路径推算边界。权限拒绝或未知错误导致无法核实时返回 `5`。
 - 发布未成功时，仅清理 `CreateDirectoryW` 确认本次新建的空目录，逐层核对路径、身份和 ACL。若创建后首次固定目录失败，仅针对瞬态 I/O 或锁错误有限重试。无法安全清理时保留现场并返回 `7`，立即检查 `ErrorMessage` 列出的路径。

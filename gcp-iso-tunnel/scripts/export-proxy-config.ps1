@@ -1230,8 +1230,8 @@ function Publish-Configuration($Plan) {
                     if ([IO.FileInfo]::new($target.Stage).Length -ne 0) { throw 'Expected empty stage.' }
                     Assert-PublicationDestination $Plan $destination $target
                     $phase = 7
-                    $secret = Read-TunnelIdentity
-                    $body = New-ClashProfileYaml $secret
+                    $identity = Read-TunnelIdentity
+                    $body = New-ClashProfileYaml $identity
                 } else {
                     $body = $result.Preview[$target.Name]
                 }
