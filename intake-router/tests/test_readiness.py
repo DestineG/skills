@@ -168,6 +168,19 @@ class HardHubDependencyTests(unittest.TestCase):
             self.assertEqual(payload["error"], "skill_hub_unavailable")
             self.assertNotIn(fake_tok, proc.stdout + proc.stderr)
 
+    def test_store_without_check_command_asks_for_an_update(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "demo-skill"
+            _make_skill_md(target, "demo-skill")
+            old = Path(td) / "old-hub"
+            shutil.copytree(HUB_DIR / "src", old / "src")
+            cli = old / "src" / "skill_hub" / "cli.py"
+            cli.write_text(cli.read_text("utf-8").replace('sub("check")', 'sub("other")'), "utf-8")
+            rc, data = _run_json(target, hub=old)
+            self.assertEqual(rc, 2)
+            self.assertEqual(data["error"], "skill_hub_unavailable")
+            self.assertIn("update", data["detail"])
+
     def test_missing_target_exits_2(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rc, data = _run_json(Path(td) / "nope")
