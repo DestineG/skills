@@ -2,7 +2,7 @@
 
 > 单一事实源：`<VM_ISO_REPO>\iso.ps1`（`param` 块与 `switch ($Group)`）及 `lib\*.ps1`。本表只做索引，**以原仓源码为准**；工具升级后若行为不符，先读原仓 `iso.ps1` 再执行，不要凭本表猜参数。
 >
-> 调用形式：`powershell -NoProfile -ExecutionPolicy Bypass -File <VM_ISO_REPO>\iso.ps1 <Group> [<Action>] [-Param value ...]`
+> 调用形式：`powershell -NoProfile -ExecutionPolicy Bypass -File <VM_ISO_REPO>\iso.ps1 <Group> [<Action> [<SubAction>]] [-Param value ...]`
 
 ## 1. 命令总览
 
@@ -24,7 +24,7 @@
 | `verify` | — | ❌ | 独立验收 | ✅ | 0 / 1 / 2，写 `local\last-verify-<Ws>.json` |
 | `ops` | — | ❌ | — | 否 | 远端非零退出码 → 抛错（进程非零） |
 | `status` | — | 只读 | — | 否 | 打印 Bases / Exits / Gateways / Workstations / Last Preflight |
-| `backup` | `create` / `verify` / `restore` | 创建、恢复和 `-Recover` 默认预演，校验只读 | 独立离线检查 | 创建执行时持部署锁，恢复执行时互斥 | 见第 7 节，公开校验通过仍返回 2 |
+| `backup` | `secret init` / `create` / `verify` / `restore` | 初始化、创建、恢复和 `-Recover` 默认预演，校验只读 | 独立离线检查 | 创建执行时持部署锁，恢复执行时互斥 | 见第 7 节，公开校验通过仍返回 2 |
 
 以下通用规则适用于原有命令组。`backup` 单独按第 7 节处理。
 - `-Gw/-Tag` 和 `-Ws/-Name` 各自不能矛盾。单机操作从多机 Profile 中显式选机，`deploy` 禁止指定单台目标。
@@ -79,7 +79,7 @@
 | `-FetchProxy` | `""` | 拉取订阅用的宿主机代理 |
 | `-PinEntryIp` | `""` | 手动钉死 SubProxy 入口 IP |
 | `-RefreshSubscription` | off | 跳过本地订阅缓存强制重拉 |
-| `-Force` | off | `gw create` 重建 / `gw refresh` 强制 |
+| `-Force` | off | `gw create` 保留旧目录后重建（见下文） / `gw refresh` 强制 |
 
 - `gw switch -Profile` 与 `-Mode/-ExitName/-NodeName/-PinEntryIp/-ExpectedCountry` 混用 → `CONFLICT`。
 - `gw refresh -Profile` 时 `-Tag` / `-ExpectedCountry` 与 Profile 矛盾 → `CONFLICT`。
@@ -92,7 +92,7 @@
 | `-BaseOvaPath` | `<ASSET_DIR>\Ubuntu-26.04-Base.ova` | 桌面母版 OVA |
 | `-BaseVmxPath` | `<BASE_VMX>` | 母版 VMX（`base init` 新建时须位于同名专用子目录） |
 | `-BaseSnapshot` | `Clean-Base` | 母版快照名（须唯一） |
-| `-BootstrapKeyPath` | `<PRIVATE_KEY>` | 注入母版的引导公钥对应私钥 |
+| `-BootstrapKeyPath` | 按 VMX 解析（见下文） | 引导公钥对应私钥，Profile 键为 `base.bootstrapKeyPath` |
 | `-TextScale` | `1.4` | 桌面缩放 |
 | `-InputMethod` | `ibus-pinyin` / `none` | 输入法 |
 | `-VmxPath` | `""` | `ws migrate` 老机 VMX |
@@ -111,7 +111,15 @@
 | `-ClipboardOnly` | off | 仅 Harden，配合 `-Reboot`，不得同时传权限、轮换、UI、路径等配置 |
 | `-SkipFaultInjection` | off | 仅 verify。跳过故障注入无法通过，无其他违规时返回 2 |
 
-> `<ASSET_DIR>` / `<VM_ROOT>` 为源码 `param` 块中硬编码的作者机器路径。新机器务必通过 Profile（`host.vmRoot`、`base.*`、`gateway.ovaPath`）或显式参数覆盖。
+**路径默认值。** 表中为解析后的值，显式配置优先。`host.vmRoot` 和 `host.assetDir` 分别检查 `D:\Documents` 和 `D:\Download_Browser\vm-isolated-env`。对应目录存在或 D 盘为就绪固定盘时采用该目录，否则分别用 `%USERPROFILE%\Documents` 和 `%USERPROFILE%\Downloads\vm-isolated-env`。默认母版 VMX 是 `<VM_ROOT>\Ubuntu 64-bit.vmx`，新建仍需设置符合布局要求的目标。恢复的 `-VmRoot` 另见第 7 节。
+
+省略引导密钥时，按 VMX 规范路径查登记，命中则沿用记录。未登记的已有 VMX 或首次 `base adopt` 用 `%USERPROFILE%\.ssh\id_ed25519`，新建 `base init` / `deploy` 用 `local\keys\base_bootstrap`。链接克隆检查读取文本或 KDMV 内嵌描述符，解析 `parentFileNameHint` 后按规范全路径匹配，损坏的内嵌描述符边界会报错。
+
+**网关替换。** `gw create -Tag <GW_TAG> -Force -WhatIf` 仅预检，获准执行时去掉 `-WhatIf`。即使更换 VM 根目录，也按标签登记的 VMX 路径定位旧机。新旧目录不同时，新目录须未被占用，且两者不得相互包含。锁内验证旧机已停，无锁、挂起、重解析点、其他 VMX 或已有 `.vmx.retired`。将 VMX 后缀改成 `.vmx.retired`，再将旧目录移至同级 `<旧目录名>.replaced-<guid>`，随后导入。
+
+新机在 `Clean-GW` 快照前将原登记的 `sealGen` 写入来宾系统的 `/etc/iso-gw.seal.gen`，不允许代次回退。初始化和冷启动时均须读回相同代次。提交 `SEALED` 后保留旧目录。
+
+替换失败时，只有确认新机由本次操作导入并启动、仍在运行，且 `revision` 和 `sealGen` 无并发变化，才会尝试软关机。确认停机、锁已释放后，再次核对新机归属、`revision` 和 `sealGen`，通过后才可移开新机并回滚。原路径可用时，将已停的新机移至同级 `<新目录名>.failed-<guid>`，恢复旧机和登记。回滚未完成时提示 `Gateway rollback incomplete.`，按 `Gateway surviving path <path>` 保留现场。
 
 ## 3. Profile 要点（`lib\Profile.ps1`）
 - 顶层允许键：`schemaVersion`(=1) `name` `expectedCountry` `timezone` `host` `assets` `base` `gateway` `exits` `workstations`；必填：`schemaVersion` `name` `expectedCountry` `timezone` `gateway` `exits`；未知键报错，JSON 重复键报错。
@@ -182,13 +190,16 @@
 
 ## 7. 离线备份与恢复
 
-冷备份、归档校验、重装 C 盘、整盘迁移和事务恢复均走 SOP 7。下列为参数语法，方括号表示可选，竖线表示互斥选择。用 Windows PowerShell 5.1 在 `<VM_ISO_REPO>` 调用。所有备份路径使用本地 NTFS 绝对路径。
+冷备份、归档校验、重装 C 盘、整盘迁移和事务恢复均走 SOP 7。下列为参数语法，方括号表示可选，竖线表示互斥选择。用 Windows PowerShell 5.1 在 `<VM_ISO_REPO>` 调用。使用本地绝对路径。仅 `verify` / `restore` 可从就绪的固定盘或可移动盘只读访问 exFAT 密文归档（`-Archive`，自动识别）。创建归档、`-ScratchRoot`、`-VmRoot`、`-BaseRoot`、`-BaseVmxPath`、`local/`、日志、登记文件和口令文件仍须 NTFS。文件系统不支持时报 `NTFS_REQUIRED`（1）。
 
 ```text
+iso.ps1 backup secret init -PassphraseFile "<PROTECTED_PASSPHRASE_FILE>"
+  [-WhatIf | -DryRun | -Apply]
+
 iso.ps1 backup create -Archive "<ARCHIVE_DIR>"
   (-Ws "<WS_NAME>[,<WS_NAME>...]" | -All) -Mode (Linked | Full)
   [-IncludeGateway] [-IncludeBase] [-BaseVmxPath "<BASE_VMX>"]
-  [-StopVm] [-ScratchRoot "<SCRATCH_ROOT>"]
+  [-StopVm] [-ScratchRoot "<SCRATCH_ROOT>"] [-CapacityPolicy (Adaptive | Conservative)]
   [-PassphraseFile "<PROTECTED_PASSPHRASE_FILE>" | -UsePassphraseEnv]
   [-WhatIf | -DryRun | -Apply]
 
@@ -207,29 +218,48 @@ iso.ps1 backup restore -Archive "<ARCHIVE_DIR>"
 
 iso.ps1 backup (create | restore) -Archive "<ARCHIVE_DIR>"
   -Recover "<TXN_ID>" [-WhatIf | -DryRun | -Apply]
+
+iso.ps1 backup create -Archive "<ORIGINAL_ARCHIVE_DIR>"
+  -Recover "<TXN_ID>" -AbandonUnpublished [-WhatIf | -DryRun | -Apply]
 ```
 
 ### 7.1 操作和退出码
 
 | 入口 | 执行条件 | 结果解读 |
 |---|---|---|
+| `backup secret init` | 仅此命令有第三级动作 `init`。目标为新文件，父目录已存在，位于仓库、状态树、日志和用户临时目录之外 | 预演不提示输入、不写入，报 `WOULD_INITIALIZE_BACKUP_SECRET protection=DPAPI-CurrentUser`。执行成功报 `BACKUP_SECRET_INITIALIZED protection=DPAPI-CurrentUser`，均为 0。 |
 | `backup create` | 新归档目录的父目录已存在。`-Ws` 传一个不含空项、重复项的 CSV 字符串，或用 `-All` | 预演不要求口令。Full 预演可能显示 `archiveBytesExact=null`。执行后另存 `MANIFEST.sha256` 的 SHA-256。 |
 | `backup verify -PublicOnly` | 始终只读，不能传口令选项或 `-CheckLocal` | 公开结构及散列通过仍报 `NOT_AUTHENTICATED`，退出 **2**。 |
 | `backup verify` | 始终只读，使用口令，建议显式加 `-CheckLocal` | 验证清单 HMAC、每个加密对象、VM 和完整磁盘链。当前实现也检查本地绑定。只有带口令校验返回 **0** 才可依赖归档。 |
 | `backup restore` | 预演同样要求口令，完整检查归档、状态、冲突及依赖 | 离线恢复或仅登记，不能据此报告实机验收成功。 |
 | `-Recover` | 原操作、原归档绝对路径和 `transactionId`，32 位小写十六进制。不得混用普通创建或恢复选项 | 未提交则回滚归属可证的变更，已提交仅清理。使用原用户及原环境，保留日志、暂存和竞争文件。 |
 
-创建、恢复与 `-Recover` 默认预演。先用 `-WhatIf` 或 `-DryRun` 核对计划，经明确执行授权后以 `-Apply` 替换预演开关。三者互斥，`backup verify` 都不接受。无 `-Force`、明文口令、跳验、计费或特权选项。`backup` 独立于部署 Profile 和 `-Intent`。同名参数以本节为准，禁止跨组传递。
+`secret init`、创建、恢复与 `-Recover` 默认预演。先用 `-WhatIf` 或 `-DryRun` 核对计划，经明确执行授权后以 `-Apply` 替换预演开关。三者互斥，`backup verify` 都不接受。无 `-Force`、明文口令、跳验、计费或特权选项。`backup` 独立于部署 Profile 和 `-Intent`。同名参数以本节为准，禁止跨组传递。 在非备份命令上传入 `-CapacityPolicy` 或 `-AbandonUnpublished` 会报 `Unexpected -CapacityPolicy` 或 `Unexpected -AbandonUnpublished`。
 
 **0** 表示声明范围通过，**1** 表示确认失败（如认证失败、冲突或不兼容），**2** 表示证据不足、仅公开校验或回滚未决。逐次核对退出码和最终状态，汇总优先级 `1 > 2 > 0`。出现错误或未完成事务时停止后续操作。可选的 `-ExpectedManifestSha256` 为独立留存的 64 位十六进制摘要，不能用它替代认证。
 
 ### 7.2 冷态、口令与内容
 
-1. 确认相关 VM 和母版已停止、无锁、挂起、脏盘和活动写入者。`-StopVm` 在预演中仅报告 `WOULD_STOP`（2），仅授权创建 `-Apply` 才软关所选工作机和纳入的网关，每台最长 180 秒。不强停、不恢复挂起、不重启、不影响未选中的运行同伴。
+1. 确认相关 VM 和母版已停止、无锁、挂起、脏盘和活动写入者。选中 VM 在运行时不加 `-StopVm` 报 `VM_RUNNING`（1）。`-StopVm -WhatIf` 报 `WOULD_STOP`、`CAPACITY_DEFERRED_RUNNING_VM`、`sizing=DEFERRED_UNTIL_STOP`（2）。`archiveBytesBudget=deferred`，`scratchBytesBudget` 在 Full 为 `deferred`、Linked 为 `0`。`-StopVm -Apply` 先软关选中工作机再关纳入的网关，每台最多等 180 秒，冷态重新规划并显示后才克隆。母版预先停机，不强停、不自动重启。
 2. `Linked` 按原规范路径保留支持的快照链。`-IncludeBase` 纳入并去重关联母版，平铺仅收归属文件，专用目录核对完整清单。旧登记可用 `-BaseVmxPath` 定位。省略母版时校验和恢复都须用 `-BaseRoot` 授权读取原位母版，逐文件核对，不可仅凭 CID 复用。
-3. `Full` 从源 VMX 直接克隆当前工作机，复查源稳定性、独立磁盘和暂存 VMX 隔离，不继承原工作机快照。Fresh 恢复克隆无需原母版。仅 Full 创建可指定已有的 `-ScratchRoot`，默认使用归档同卷私有暂存目录，禁用用户临时目录。按两倍工作机虚拟容量加每台 1 GiB 预留克隆空间，另计归档和余量。同卷合计，卷加密未知只提示，空间不足或 ACL 不安全阻断。
+3. `Full` 从源 VMX 直接克隆当前工作机，复查源稳定性、独立磁盘和暂存 VMX 隔离，不继承原工作机快照。Fresh 恢复克隆无需原母版。仅 Full 创建可指定已有的 `-ScratchRoot`，默认使用归档同卷私有暂存目录，禁用用户临时目录。克隆 VMDK 独占句柄复用登记散列，崩溃恢复重新验哈希。流式处理优先用 `AesCng` / `SHA256Cng`，ZIP 校验用 IEEE CRC-32，`ISOBKP01` 格式不变。
 4. 两种模式用 `-IncludeGateway` 收录冷网关和内部快照。只允许 `backup create` 将受管的持久 `local/` 内容纳入认证加密的 `local.enc`。VM 对象和 `catalog.enc` 也加密认证。禁止手工打包、提交或上传状态。排除缓存、旧报告和外部密钥，另行保护外部依赖。历史不完整、未知持久文件或 pending 阻断。
-5. 交互输入 16–1,024 个 UTF-8 字节，创建执行时重复确认。自动化二选一使用 `-PassphraseFile` 或 `-UsePassphraseEnv`。`ISO_BACKUP_PASSPHRASE_FILE` 只存路径，文件为 CurrentUser DPAPI 保护的口令字节，1–16,384 字节，禁继承且严格限权，无宽泛授权、链接或重解析点。新建时建议由当前 SID 所有。已有文件的所有者仅限当前 SID、SYSTEM 或 Administrators。存放在仓库、源、目标、暂存树之外。原口令另行保管，旧 DPAPI 文件不能保证重装后可用。
+5. 交互输入 16–1,024 个 UTF-8 字节，禁 NUL。创建和初始化执行时重复确认。自动化创建、认证校验或恢复时二选一使用 `-PassphraseFile` 或 `-UsePassphraseEnv`。`ISO_BACKUP_PASSPHRASE_FILE` 只存路径，文件为 CurrentUser DPAPI 保护的口令字节，1–16,384 字节，禁继承且严格限权，无宽泛授权、链接或重解析点。新建时建议由当前 SID 所有。已有文件的所有者仅限当前 SID、SYSTEM 或 Administrators。存放在仓库、源、目标、暂存树之外。原口令另行保管，旧 DPAPI 文件不能保证重装后可用。
+
+`.\iso.ps1 backup secret init -PassphraseFile "<PROTECTED_PASSPHRASE_FILE>" -Apply` 在同目录写受限临时文件，回读后无覆盖发布并再校验。目标已存在报 `PATH_CONFLICT`（1）。
+
+**容量与运行同伴。** `-CapacityPolicy Adaptive|Conservative` 和 `-ScratchRoot` 仅限无 `-Recover` 的 Full 创建。在 Linked 上指定 `-CapacityPolicy` 会报 `BACKUP_FAILED`（1）。Linked 冷态显示 `capacityPolicy=Exact sizing=EXACT`。Full 克隆前 `archiveBytesExact=null`。以每个工作机磁盘头的虚拟字节数 V、该头可达的描述符、区段和父链文件按 ID 去重后的总字节数 P 计算。
+
+| 策略 | 预演输出 | 每个磁盘头的暂存预算 | 每个磁盘头的归档基数 |
+|---|---|---|---|
+| 默认 `Adaptive` | `sizing=ESTIMATED` | `min(2V, ceil(1.15P))` | `min(V, P)` |
+| `Conservative` | `sizing=VIRTUAL_BOUND` | `2V` | `V` |
+
+暂存与归档预算各加每台工作机 1 GiB。工作机归档基数合计另加 2%（向上取整），并计入其他对象和固定开销。同卷合计后另留 `max(1 GiB, ceil(5% × 预算))`。克隆后输出 `archiveBytesExact=<bytes> sizing=POST_CLONE`，仅按精确归档大小和余量复查归档卷。`CAPACITY_ESTIMATE_EXCEEDED exact=<bytes> budget=<bytes>` 仅提示。容量不足报 `INSUFFICIENT_CAPACITY volume=<X:> required=<bytes> available=<bytes>`（1）。
+
+有母版依赖时，检查其他运行 VM 的当前盘、快照、父链和区段。与母版 VMDK 规范路径或专用母版目录相交报 `SHARED_PARENT_PEER`（1），平铺母版不扩大到整个父目录。无交集放行。不可读或不透明时内部为 `UNKNOWN:PEER_DEPENDENCY`，CLI 报 `BACKUP_INCONCLUSIVE` 和 `DIAGNOSTIC reason=PEER_DEPENDENCY`（2）。
+
+**源网络。** `-IncludeGateway` 要求源 VMnet8 唯一可用，宿主 IPv4 与登记匹配且前缀为 `/24`。停机、克隆前检查，发布前复查。缺失或歧义报 `BACKUP_INCONCLUSIVE` 和 `DIAGNOSTIC reason=VMNET8_EVIDENCE`（2）。未纳入网关时允许缺证，已有证据仍检查。带口令校验输出 `VMNET8_SOURCE_EVIDENCE=COMPLETE|MISSING|NOT_REQUIRED`。旧归档缺证仍可认证成功（`MISSING`，0），未纳入网关为 `NOT_REQUIRED`。`-PublicOnly` 不输出此项。
 
 ### 7.3 恢复决策表
 
@@ -239,13 +269,41 @@ iso.ps1 backup (create | restore) -Archive "<ARCHIVE_DIR>"
 | VM 和安全状态均保留 | `-Strategy RegisterOnly` | 核验后仅更新 LAN Segment。相同名称和 ID 不写，双向冲突均拒绝。写入前关闭 VMware GUI 和托盘。 |
 | 整盘恢复或迁机 | `-Strategy Fresh`（默认） | 禁止覆盖或合并。VM 目标、平铺文件及 `local/` 必须不存在，空目标目录也拒绝。仅 Full 的 Fresh 可指定已有父目录 `-VmRoot`。 |
 | 现有母版与归档包含的母版完全一致 | `-Strategy Fresh -ReuseBase` | 逐文件验明后原位复用。不指定则按冲突处理。 |
-| 归档未含网关，原网关尚在 | `-OmittedGateway Existing` | 检查现存网关。省略的网关磁盘未受归档认证。 |
-| 归档未含网关且选择脱离 | `-OmittedGateway Detached` | 记录缺失依赖，`RESTORED_DETACHED`。禁止据此上线。 |
+| 归档未含网关，原网关尚在，所选工作机的 `gatewayTag` 均不在源端 `detachedGateways` 中 | `-OmittedGateway Existing` | 报 `OMITTED_GATEWAY_DISKS_NOT_AUTHENTICATED` 并检查现存网关。省略的网关磁盘未受归档认证。 |
+| 脱离网关，含网关的归档也可用 | `-Strategy Fresh -OmittedGateway Detached` | 先认证全部对象（含网关密文），再跳过网关 VM 和 VMnet8 匹配，可跨子网。成功报 `RESTORED_DETACHED`，禁止据此上线。 |
 
-归档未含网关时必须显式二选一，已包含时不传 `-OmittedGateway`。不要提前初始化 `local/`。恢复状态时版本保持 v3，修订号加一。按当前 SID 限权，保留 SSH 主机钉扎，重建 `ssh_config`。保持 `applied/` 字节、旧来源、`everNonStrict`、权限历史、`rebootPending` 和 `sealGen`。Full 改路径时同步重绑定匹配的历史。不得推断重启、降低权限或撤销较新的紧急封锁。
+未含网关时必须指定 `-OmittedGateway`。含网关时默认恢复网关。`Detached` 不适用于 Reattach / RegisterOnly，`-OmittedGateway Existing` 仅适用于上表所列条件，违规报 `RESTORE_OPTIONS`（1）。
 
-同子网 WAN 租约变化可报告 `LEASE_RECONCILIATION_PENDING`。VMnet8 宿主管理地址变化为 `VMNET8_HOST_IP_DRIFT`，子网变化或与 LAN 冲突为 `VMNET8_SUBNET_DRIFT`，非 `/24` 为 `VMNET8_PREFIX_UNSUPPORTED`，均阻断。缺证也须暂停。不会自动改 NAT、防火墙、出口或执行 `gw refresh`。
+脱离后 `detachedGateways` 记录保留工作机引用但缺失的网关标签。仅当任一所选工作机的 `gatewayTag` 位于源端 `detachedGateways` 中时，`backup create` 禁止 `-IncludeGateway`（否则 `DETACHED_GATEWAY_UNAVAILABLE`，1），归档记录 `LiveVerify` 外部依赖。此时禁止 `-OmittedGateway Existing`，带口令校验后必须用 `-Strategy Fresh -OmittedGateway Detached` 恢复。无关的脱离标签不限制所选工作机。`gw create` 成功登记同标签网关后移除对应标记。
 
-恢复时仅缺 VMnet8 证据且无其他明确冲突，返回 `2`（`BACKUP_INCONCLUSIVE`）。已提交但清理未完成时保留事务日志，返回单一退出码 `2`；已确认的安全违规仍返回 `1`。恢复成功提示仅在事务清理完成后输出。发现残留事务时，先按原操作、原归档路径和事务 ID 预演 `-Recover`，禁止重复普通恢复。
+不要提前初始化 `local/`。恢复状态时版本保持 v3，修订号加一。按当前 SID 限权，保留 SSH 主机钉扎，重建 `ssh_config`。保持 `applied/` 字节、旧来源、`everNonStrict`、权限历史、`rebootPending` 和 `sealGen`。Full 改路径时同步重绑定匹配的历史。不得推断重启、降低权限或撤销较新的紧急封锁。
+
+保留网关时，同子网 WAN 租约变化可报告 `LEASE_RECONCILIATION_PENDING`。VMnet8 宿主管理地址变化为 `VMNET8_HOST_IP_DRIFT`，子网变化或与 LAN 冲突为 `VMNET8_SUBNET_DRIFT`，非 `/24` 为 `VMNET8_PREFIX_UNSUPPORTED`，均阻断（1）。诊断字段 `expected` / `actual` 仅显示掩去主机位的 `/24` 子网、宿主 IPv4 或前缀长度。RFC 1918 和 TEST-NET 以外的地址显示 `REDACTED`。`AUTHENTICATION_FAILED` 不附加网络或容量诊断。缺证也须暂停。不会自动改 NAT、防火墙、出口或执行 `gw refresh`。
+
+恢复时仅缺 VMnet8 证据且无其他明确冲突，返回 `2`（`BACKUP_INCONCLUSIVE`）。已提交但清理未完成时保留事务日志，返回单一退出码 `2`；已确认的安全违规仍返回 `1`。恢复成功提示仅在事务清理完成后输出。发现残留事务（`RECOVERY_REQUIRED`，2）时，先按原操作、原归档路径和事务 ID 预演 `-Recover`，禁止重复普通恢复。
 
 `RESTORED_OFFLINE` 仅表示离线完成。另获实机授权后查 `status`，核对网关租约、SSH 和封锁代次，必要时预演 `gw refresh -Tag <GW_TAG>`。保留 `SEALED` 至明确授权激活。复核 PVN 后按 SOP 5 做 `preflight -Intent Verify` 和独立 `verify`，记录实际范围与退出码。
+
+### 7.4 中断恢复与日志
+
+若在输出 `transactionId=` 前崩溃，请查看原用户的 `%LOCALAPPDATA%\IsoBackupRecovery`（生产环境）或与 `ISO_TEST_LOCAL` 所指目录同级的 `.iso-recovery`（隔离环境）。从 `<id>.txn` 或 `<id>.txn.new` 文件名中取 `<id>` 作为 `<TXN_ID>`，不带后缀。首次写入 `Planned` 时可能只有 `.txn.new`。切勿手动编辑或删除日志文件。
+
+常规 `-Recover` 会核对暂存卷的序列号，即使暂存目录已不存在也会检查。卷未就绪、序列号无法核实或不匹配时，内部错误为 `UNKNOWN:VOLUME_MISMATCH`，CLI 输出 `BACKUP_INCONCLUSIVE` 和 `DIAGNOSTIC reason=VOLUME_MISMATCH`（退出码 2）。日志目录同级的 `.iso-recovery-evidence` 专用于保存证据，归档和暂存路径都不得与其重叠。
+
+载荷写入前先将文件身份以 `InProgress` 写入当前用户 DPAPI 日志，落盘校验后记为 `Complete`。前者禁止发布，仅在未提交、原受保护暂存目录、路径和文件身份均可验证时清理。后者恢复时还须核对 SHA-256。保留未知或变更的内容（`DIAGNOSTIC reason=UNOWNED_CONTENT` 或 `DIAGNOSTIC reason=OWNERSHIP_CHANGED`，2）。
+
+`-Recover` 校验 `.txn` 与 `.txn.new` 的事务绑定、代际关系及变更是否合法。预演只报告，`-Apply` 才执行。仅有有效主日志时直接使用。
+
+| 条件 | 输出与处理 |
+|---|---|
+| 仅有有效、空的首代 `Planned` 日志 | `JOURNAL_REPLACEMENT_INITIAL_ADOPT`，接纳为主日志 |
+| 后继日志与主日志衔接且变更合法，或符合旧版日志首次升级规则 | `JOURNAL_REPLACEMENT_PROMOTE`，原子替换 |
+| 主日志有效，副本重复或写残 | `JOURNAL_REPLACEMENT_DUPLICATE` 或 `JOURNAL_REPLACEMENT_RETIRE_TORN`，副本移入日志目录同级的 `.iso-recovery-evidence` |
+| 仅剩经验证的终态 `Cleaning` 副本，各暂存目录均已清除且无需回滚 | `JOURNAL_REPLACEMENT_FINALIZE_CLEANING`，仅将副本移入证据目录 |
+| 分叉、冲突或仅有损坏副本 | `BACKUP_INCONCLUSIVE` 和 `DIAGNOSTIC reason=JOURNAL_REPLACEMENT`（2），保留现场。主日志损坏则为 `BACKUP_FAILED`（1） |
+
+`-AbandonUnpublished` 仅供 `backup create -Archive "<ORIGINAL_ARCHIVE_DIR>" -Recover "<TXN_ID>"` 使用。须未提交、从未开始发布、无移动记录且未发布状态，并能证实至少一个暂存卷未就绪或卷序列号已变。使用原路径，卷可离线。预演报 `WOULD_ABANDON_UNPUBLISHED transactionId=<id> artifacts=UNTOUCHED`。`-Apply` 仅将日志移入受保护的证据目录，报 `ABANDONED_UNPUBLISHED transactionId=<id> artifacts=UNTOUCHED`，均为 0。归档、暂存和 VM 不动。条件不符报 `ABANDON_FORBIDDEN`（1），证据不足返回 2。
+
+### 7.5 离线回归
+
+Windows PowerShell 5.1 下分别运行 `tests\Test-Preflight.ps1`（20 项）、`tests\Test-PrivilegeClipboard.ps1`（89 项）、`tests\Test-BackupRestore.ps1`（196 项，含 84 个故障场景）和 `tests\Test-Opt6.ps1`（72 项），四套共 377 项。预期均 `FAIL=0`、退出 0，后两套还须 `TEMP_RESIDUALS=0`。
