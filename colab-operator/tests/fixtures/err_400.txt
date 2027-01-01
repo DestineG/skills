@@ -1,1 +1,0 @@
-Error: HTTP 400 Bad Request: Unable to assign backend for accelerator H100.

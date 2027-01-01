@@ -1,1 +1,0 @@
-Kernel dead/restarting before the code finished

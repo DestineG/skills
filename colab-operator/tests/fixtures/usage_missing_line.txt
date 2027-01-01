@@ -1,2 +1,0 @@
-Current balance: 1024.36 compute units
-Active assignments: 0
