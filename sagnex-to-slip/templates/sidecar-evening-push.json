@@ -1,0 +1,29 @@
+{
+  "builtin": "schedule",
+  "args": [
+    "CRON_TZ=Asia/Shanghai 0 22 * * *",
+    "agentapi",
+    "new-conversation",
+    "--",
+    "请加载已安装的 sagnex-to-slip 技能（阅读其 SKILL.md 与 templates/bridge.json），严格遵守前置能力检查、作用范围与红线，仅执行「一、Push 今日页」「二、收编随手记页」与「四、强制审计回执」（晚间 22:00 Push 与收编：不重刷今日页，不碰临时及其他页签，严格保留块级真实 updatedAt 时间戳，有争议项列入待裁决不擅自落盘）。"
+  ],
+  "restart_policy": "always",
+  "display_name": "Slip → Sagnex 晚间 Push 与随手记收编",
+  "description": "每天 22:00（Asia/Shanghai）按 sagnex-to-slip 技能与 templates/bridge.json 将 Slip「今日」页变动 Push 回 Sagnex，并收编「随手记」无争议项。",
+  "agent_permissions": {
+    "access_grants": [
+      "read_file(<SKILLS_DIR>/sagnex-to-slip/SKILL.md)",
+      "read_file(<SKILLS_DIR>/sagnex-to-slip/templates/bridge.json)",
+      "mcp(shub-sagnex--sagnex/today)",
+      "mcp(shub-sagnex--sagnex/list_cards)",
+      "mcp(shub-sagnex--sagnex/search)",
+      "mcp(shub-sagnex--sagnex/get_card)",
+      "mcp(shub-sagnex--sagnex/add_note)",
+      "mcp(shub-sagnex--sagnex/set_task_status)",
+      "mcp(shub-sagnex--sagnex/add_to_stream)",
+      "mcp(shub-slip--slip/notes_list)",
+      "mcp(shub-slip--slip/note_read)",
+      "mcp(shub-slip--slip/note_patch)"
+    ]
+  }
+}

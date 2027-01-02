@@ -1,0 +1,47 @@
+{
+  "$comment": "Single source of truth for Sagnex <-> Slip layout, quotas, push safety, and schedule defaults.",
+  "version": 1,
+  "pages": {
+    "today": "今日",
+    "scratch": "随手记"
+  },
+  "pull": {
+    "dueWithinDays": 14,
+    "maxChecksTotal": 7,
+    "mainLineMaxChars": 18,
+    "noteMaxChars": 22,
+    "maxNotesPerCheck": 1,
+    "dateSuffixFormat": " · M/D",
+    "sections": {
+      "top": {
+        "kind": "check",
+        "maxItems": 3,
+        "priorityOrder": ["overdue", "due_within_3d", "high_priority_doing_deliverable"]
+      },
+      "middle": {
+        "kind": "check",
+        "maxItems": 4,
+        "priorityOrder": ["dated_doing_deliverable", "other_doing_deliverable"]
+      },
+      "bottom": {
+        "kind": "text",
+        "maxLines": 2,
+        "sources": ["ongoing_habits", "upcoming_date_reminders"],
+        "joiner": " · ",
+        "omitDividerIfEmpty": true
+      }
+    }
+  },
+  "push": {
+    "preserveBlockTimestamps": true,
+    "timestampFormat": "[YYYY-MM-DD HH:MM]",
+    "ongoingHabitAction": "append_note_only",
+    "neverMarkOngoingDone": true,
+    "disputePolicy": "hold_and_report"
+  },
+  "schedule": {
+    "timezone": "Asia/Shanghai",
+    "morningPull": "0 5 * * *",
+    "eveningPush": "0 22 * * *"
+  }
+}
