@@ -1,0 +1,51 @@
+{
+  "$comment": "Raised priorities, a quieter task card and a compact open footer. Keep the global typeface, surfaces and margins.",
+  "common": {
+    "lineHeight": 1.6,
+    "noteLineHeight": 1.48,
+    "taskFontWeight": 400,
+    "section1FontWeight": 400,
+    "section2FontWeight": 400,
+    "section3FontOffsetPx": -2,
+    "rowGap": 3,
+    "groupGap": 10,
+    "dividerStyle": "solid",
+    "dividerHeight": 1,
+    "dividerGap": 8,
+    "indentRailWidth": 1
+  },
+  "paper": {
+    "bgSection1": "#ffffff",
+    "bgSection2": "rgba(255, 255, 255, 0.52)",
+    "bgSection3": "rgba(0, 0, 0, 0)",
+    "borderSection1": "rgba(28, 25, 23, 0.11)",
+    "borderSection2": "rgba(28, 25, 23, 0.075)",
+    "inkPrimary": "#18181b",
+    "inkSection2": "#3a3936",
+    "inkSecondary": "#8b8984",
+    "inkSection3": "#75736e",
+    "accent": "#c97a1a",
+    "dividerColor": "rgba(28, 25, 23, 0.18)",
+    "indentRail": "rgba(28, 25, 23, 0.12)",
+    "indentRailFocus": "rgba(28, 25, 23, 0.28)",
+    "checkboxBorderSection1": "#c97a1a",
+    "checkboxBorder": "#bfbdb7"
+  },
+  "charcoal": {
+    "bgSection1": "#26282e",
+    "bgSection2": "rgba(255, 255, 255, 0.035)",
+    "bgSection3": "rgba(0, 0, 0, 0)",
+    "borderSection1": "rgba(255, 255, 255, 0.11)",
+    "borderSection2": "rgba(255, 255, 255, 0.065)",
+    "inkPrimary": "#f0eee9",
+    "inkSection2": "#c6c3bc",
+    "inkSecondary": "#8a8780",
+    "inkSection3": "#84817a",
+    "accent": "#e39c42",
+    "dividerColor": "rgba(255, 255, 255, 0.18)",
+    "indentRail": "rgba(255, 255, 255, 0.12)",
+    "indentRailFocus": "rgba(255, 255, 255, 0.28)",
+    "checkboxBorderSection1": "#e39c42",
+    "checkboxBorder": "#5e5c57"
+  }
+}

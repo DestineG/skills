@@ -8,7 +8,7 @@ description: 作为 Sagnex 与 Slip（轻笺）之间的 Pull/Push 双向同步�
 ## 配置与模板（单源真值）
 
 - **布局与同步参数**：执行前先读取同目录下的 `templates/bridge.json`；页签名称、三段上限、字数限制、底栏与 Push 保护策略、默认早晚定时时间均以该配置为准，不再在正文重复写死。
-- **定时任务复现**：如需配置 Antigravity 早晚定时同步，直接套用 `templates/sidecar-morning-pull.json` 与 `templates/sidecar-evening-push.json`（将 `<SKILLS_DIR>` 替换为本机技能目录路径）。
+- **定时任务复现**：如需配置 Antigravity 早晚定时同步，套用 `templates/sidecar-morning-pull.json` 与 `templates/sidecar-evening-push.json`。将 `<SKILLS_DIR>` 替换为本机技能目录，将晨间命令和授权中的 `<LOCALAPPDATA>` 统一替换为当前用户 `%LOCALAPPDATA%` 的绝对路径。仅晨间 Pull 执行样式同步。
 
 ## 前置能力检查
 
@@ -20,6 +20,7 @@ description: 作为 Sagnex 与 Slip（轻笺）之间的 Pull/Push 双向同步�
 ## 作用范围与红线
 
 - 仅操作 `templates/bridge.json` 指定的两页（默认 `今日` 双向、`随手记` 单向收编）；严禁触碰 `临时` 及其他任何页签。
+- 所有便签内容只经 Slip MCP 读写。仅在 Pull 期间，允许通过下述脚本更新 Slip 官方热加载的 `style.json`，范围限于「今日」「随手记」的页级样式。严禁手改存储文件、通过样式同步改正文或重写用户全局样式。
 - 纯人话纸面：写回 Slip 时禁止 `#` 标题、`[标签]` 方括号前缀、UUID、任务编号、同步状态或任何机器指令。
 - 完整同步固定顺序：**1. Push `今日` → 2. 收编 `随手记` → 3. Pull 刷新 `今日` → 4. 输出全量操作审计清单**（早晚拆分定时任务各自仅执行分配的阶段）。
 - 所有时间前缀统一由 Slip 块自带的 `updatedAt` 转换为用户本地时间，严禁用定时任务触发时间覆盖真实操作时间。
@@ -42,6 +43,12 @@ description: 作为 Sagnex 与 Slip（轻笺）之间的 Pull/Push 双向同步�
 
 ## 三、Pull 刷新 `今日` 页（Sagnex → Slip `今日`）
 
+**先核页，再同步样式**。通过前置检查后，调用 Slip `notes_list`，按稳定 ID 核实两页均存在且未归档。默认 ID 为 `today` 和 `scratch`，改名后仍按 ID 认页，禁止按同名猜测。若用户已明确指定其他对应页，核实后在 PowerShell 中调用脚本时传 `-PageIdMap @{today=$todayId; scratch=$scratchId}`。任一归属不明就跳过样式并报告，「今日」未确认时也停止正文写入。
+
+- 确认 Slip MCP 和脚本指向同一获准存储后，从技能根目录执行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\reconcile-style.ps1`，保存标准输出的 JSON 回执和退出码。脚本按显式 `-TargetPath`、`SLIP_DATA_DIR\style.json`、展开后的 `style.targetPath` 依次取值。晨间定时 Pull 只允许默认 ID，必须显式传入 `-TargetPath "<LOCALAPPDATA>\Slip\style.json"` 固定到默认存储，避免继承的 `SLIP_DATA_DIR` 改变目标。
+- `style.sync` 为 `enforce` 时，按技能根目录解析 `style.templates`，仅补建缺失或替换偏离模板的受管页。全局设置和其余页面保留。设为 `off` 可关闭同步。`-CheckOnly` 只预览，按 `mutated` 区分预计动作和实际写入。
+- 退出码 1 表示拒绝目标，2 表示安全中止。记录原因，禁止强写或绕过检查。样式失败时仍可继续已核准的正文 Pull，禁止因样式失败重复写入正文。晨间不读取或修改「随手记」正文，不操作「临时」。
+
 1. **取数**：先拉 Sagnex 今日近况（`today`）筛选候选；再对入池任务所属卡片逐张拉取详情（`get_card`），读取最新备注与任务说明。
 2. **按任务性质分流（禁止按具体标签名写死过滤）**：
    - **不进**：`已暂停`、`已完成`、`待开始` 的任务。
@@ -58,4 +65,4 @@ description: 作为 Sagnex 与 Slip（轻笺）之间的 Pull/Push 双向同步�
 
 1. **已写入 Sagnex 的操作**（无则写「无」）：逐条列 `来源页 | 原文 | 真实操作时间 | 目标卡片/流/任务 | 执行动作`；
 2. **待用户裁决 / 已跳过项**（无则写「无」）：逐条列 `来源页 | 原文 | 写入时间 | 争议点与候选去向 | 建议`；
-3. **`今日` 页刷新摘要**：简述更新了哪些项、保留了哪些手写或已勾选项。
+3. **`今日` 页刷新摘要**：简述更新了哪些项、保留了哪些手写或已勾选项。Pull 时按样式回执的 `pages`、`overallAction`、`mutated` 和 `error` 分别说明两页样式已补建、已修复、保持原样、仅预览、关闭或跳过及原因。

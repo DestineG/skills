@@ -1,0 +1,51 @@
+{
+  "$comment": "Open capture sheet with violet cues. Keep the global typeface, surfaces and margins.",
+  "common": {
+    "lineHeight": 1.72,
+    "noteLineHeight": 1.56,
+    "taskFontWeight": 400,
+    "section1FontWeight": 400,
+    "section2FontWeight": 400,
+    "section3FontOffsetPx": 0,
+    "rowGap": 5,
+    "groupGap": 12,
+    "dividerStyle": "dotted",
+    "dividerHeight": 1,
+    "dividerGap": 12,
+    "indentRailWidth": 1
+  },
+  "paper": {
+    "bgSection1": "rgba(0, 0, 0, 0)",
+    "bgSection2": "rgba(0, 0, 0, 0)",
+    "bgSection3": "rgba(0, 0, 0, 0)",
+    "borderSection1": "rgba(0, 0, 0, 0)",
+    "borderSection2": "rgba(0, 0, 0, 0)",
+    "inkPrimary": "#2d2a35",
+    "inkSection2": "#3f3a4a",
+    "inkSecondary": "#7d7789",
+    "inkSection3": "#6b6577",
+    "accent": "#7b6ec2",
+    "dividerColor": "rgba(123, 110, 194, 0.24)",
+    "indentRail": "rgba(123, 110, 194, 0.18)",
+    "indentRailFocus": "rgba(123, 110, 194, 0.42)",
+    "checkboxBorder": "#a79cc9",
+    "checkboxBorderSection1": "#8f81c7"
+  },
+  "charcoal": {
+    "bgSection1": "rgba(0, 0, 0, 0)",
+    "bgSection2": "rgba(0, 0, 0, 0)",
+    "bgSection3": "rgba(0, 0, 0, 0)",
+    "borderSection1": "rgba(0, 0, 0, 0)",
+    "borderSection2": "rgba(0, 0, 0, 0)",
+    "inkPrimary": "#edeaf4",
+    "inkSection2": "#d7d2e4",
+    "inkSecondary": "#9a94aa",
+    "inkSection3": "#a8a2b8",
+    "accent": "#9d92de",
+    "dividerColor": "rgba(157, 146, 222, 0.24)",
+    "indentRail": "rgba(157, 146, 222, 0.18)",
+    "indentRailFocus": "rgba(157, 146, 222, 0.45)",
+    "checkboxBorder": "#7e769c",
+    "checkboxBorderSection1": "#9d92de"
+  }
+}

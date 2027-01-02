@@ -5,7 +5,7 @@
     "agentapi",
     "new-conversation",
     "--",
-    "请加载已安装的 sagnex-to-slip 技能（阅读其 SKILL.md 与 templates/bridge.json），严格遵守前置能力检查、作用范围与红线，仅执行「三、Pull 刷新今日页」与「四、强制审计回执」（晨间 05:00 Pull：仅从 Sagnex 刷新 Slip 今日页，原样保留手写临时项与未完成的已勾选项，不改 Sagnex，不碰随手记与临时页）。"
+    "请加载已安装的 sagnex-to-slip 技能（阅读其 SKILL.md 与 templates/bridge.json），严格遵守前置能力检查与红线，仅执行「三、Pull 刷新今日页」与「四、强制审计回执」。通过 Slip MCP notes_list 核实 today、scratch 和默认存储后，执行 powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"<SKILLS_DIR>/sagnex-to-slip/scripts/reconcile-style.ps1\" -TargetPath \"<LOCALAPPDATA>\\Slip\\style.json\"，仅允许同步 <LOCALAPPDATA>\\Slip\\style.json 内这两页的样式，并按回执报告结果。正文只用 Slip MCP 刷新「今日」，原样保留手写临时项与待裁决的已勾选项。禁止改 Sagnex、读取或修改「随手记」正文、操作「临时」或其他页。"
   ],
   "restart_policy": "always",
   "display_name": "Sagnex → Slip 晨间 Pull",
@@ -14,6 +14,12 @@
     "access_grants": [
       "read_file(<SKILLS_DIR>/sagnex-to-slip/SKILL.md)",
       "read_file(<SKILLS_DIR>/sagnex-to-slip/templates/bridge.json)",
+      "read_file(<SKILLS_DIR>/sagnex-to-slip/templates/style-today.json)",
+      "read_file(<SKILLS_DIR>/sagnex-to-slip/templates/style-scratch.json)",
+      "read_file(<SKILLS_DIR>/sagnex-to-slip/scripts/reconcile-style.ps1)",
+      "command(powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"<SKILLS_DIR>/sagnex-to-slip/scripts/reconcile-style.ps1\" -TargetPath \"<LOCALAPPDATA>\\Slip\\style.json\")",
+      "read_file(<LOCALAPPDATA>\\Slip\\style.json)",
+      "write_file(<LOCALAPPDATA>\\Slip\\style.json)",
       "mcp(shub-sagnex--sagnex/today)",
       "mcp(shub-sagnex--sagnex/get_card)",
       "mcp(shub-slip--slip/notes_list)",

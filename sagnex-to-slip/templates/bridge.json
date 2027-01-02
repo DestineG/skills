@@ -5,6 +5,14 @@
     "today": "今日",
     "scratch": "随手记"
   },
+  "style": {
+    "sync": "enforce",
+    "targetPath": "%LOCALAPPDATA%\\Slip\\style.json",
+    "templates": {
+      "today": "templates/style-today.json",
+      "scratch": "templates/style-scratch.json"
+    }
+  },
   "pull": {
     "dueWithinDays": 14,
     "maxChecksTotal": 7,
